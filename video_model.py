@@ -994,6 +994,55 @@ def _sanitize_fig_blend(obj):
     return out or None
 
 
+def _sanitize_bg_transition(raw):
+    """背景转场载体（工程级，视频导出专用）。返回 dict 或 None。
+
+    v3.7.1/v3.7.2：与 _sanitize_transition（WebGAL 引擎转场）是两套东西 ——
+    这个只在**视频导出**里生效（背景层交叉/黑场/滑入/推拉/模糊/冲击波）。
+    None = 未设置 -> 导出零介入，老工程逐像素不变。
+
+    形态：{"kind", "duration_ms", "slide_dir", "name", "video_kind", "at"}
+    """
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind not in ("crossfade", "black", "slide", "zoom", "blur",
+                    "shockwave"):
+        return None
+    try:
+        dur = int(_num(raw.get("duration_ms"), 600.0))
+    except Exception:
+        dur = 600
+    dur = max(50, min(5000, dur))
+    out = {"kind": kind, "duration_ms": dur,
+           "at": str(raw.get("at") or "clip")}
+    sdir = str(raw.get("slide_dir") or "").strip().lower()
+    if sdir in ("left", "right", "bottom", "top"):
+        out["slide_dir"] = sdir
+    nm = str(raw.get("name") or "")
+    if nm:
+        out["name"] = nm
+    vk = str(raw.get("video_kind") or "").strip().lower()
+    if vk:
+        out["video_kind"] = vk
+    return out
+
+
+def _sanitize_bgm_fade(raw):
+    """BGM 淡入淡出（工程级）。返回 dict 或 None。
+
+    只作用于 BGM/音乐轨（不碰配音）。单位毫秒，夹到 [0, 10000]。
+    两值都为 0 -> None（不写键，保持老工程零 diff）。
+    """
+    if not isinstance(raw, dict):
+        return None
+    fi = int(max(0.0, min(10000.0, _num(raw.get("fade_in"), 0.0))))
+    fo = int(max(0.0, min(10000.0, _num(raw.get("fade_out"), 0.0))))
+    if fi <= 0 and fo <= 0:
+        return None
+    return {"fade_in": fi, "fade_out": fo}
+
+
 def _sanitize_transition(raw):
     """转场载体（工程级，全片统一）。返回规范化 dict 或 None。
 
@@ -1320,6 +1369,10 @@ def sanitize_project(obj, warn=None):
         if not proj["acts"]: return None
         _tr = _sanitize_transition(obj.get("transition"))
         if _tr is not None: proj["transition"] = _tr      # 工程级转场（未设不写键，老工程零 diff）
+        _bt = _sanitize_bg_transition(obj.get("bg_transition"))
+        if _bt is not None: proj["bg_transition"] = _bt   # 背景转场（视频导出生效）
+        _bf = _sanitize_bgm_fade(obj.get("bgm_fade"))
+        if _bf is not None: proj["bgm_fade"] = _bf        # BGM 淡入淡出
         _pb = _sanitize_fig_blend(obj)
         if _pb: proj.update(_pb)                          # 立绘边界淡入（同上）
         return proj
@@ -1338,6 +1391,10 @@ def sanitize_project(obj, warn=None):
     proj["effects"] = _sanitize_effects(obj.get("effects"))
     _tr = _sanitize_transition(obj.get("transition"))
     if _tr is not None: proj["transition"] = _tr      # 工程级转场（未设不写键，老工程零 diff）
+    _bt = _sanitize_bg_transition(obj.get("bg_transition"))
+    if _bt is not None: proj["bg_transition"] = _bt   # 背景转场（视频导出生效，未设不写键）
+    _bf = _sanitize_bgm_fade(obj.get("bgm_fade"))
+    if _bf is not None: proj["bgm_fade"] = _bf        # BGM 淡入淡出（同上）
     _pb = _sanitize_fig_blend(obj)
     if _pb: proj.update(_pb)                          # fig_blend_ms/fig_enter_ms（同上：未设不写键）
     return proj

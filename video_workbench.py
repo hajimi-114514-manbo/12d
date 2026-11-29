@@ -3918,23 +3918,98 @@ class VideoWorkbench(QWidget):
         if wv is not None:
             with contextlib.suppress(Exception): wv._send("setCamera", {"active": False})
     def _rebuild_transition_cards(self):
-        """转场页：列出引擎真实支持的转场预设（点卡片=设为全片转场）。
+        """转场页：引擎预设 + **背景转场**（点卡片=设为全片转场）。
 
         转场是**工程级**选择（WebGAL 的 setTransition 一次设置全程生效），
         所以这里不是逐 clip 应用，而是写 proj["transition"]；导出侧
         （WebGAL + 视频）据此还原。当前已选中的预设卡片高亮。
+
+        v3.7.1：顶部新增三张「背景转场」卡片（渐变交叉 / 渐变黑场 / 关闭），
+        写的是 proj["bg_transition"] —— 这是**视频导出专用**的背景层转场，
+        与下面引擎预设是两套东西（引擎预设走 WebGAL setTransition，视频侧
+        只做近似）。用户要「导出视频里有效」的是前者。
         """
         import transitions as TR
+        import bg_transition as BT
         cur = (self.proj or {}).get("transition") or {}
         cur_name = str(cur.get("name") or "")
+        cur_bg = BT.config(self.proj)          # (kind,秒) 或 None
         sel = self._tree_selected()
         if sel is not None and not any(p["name"] == sel for p in TR.catalog()):
             sel = None
             self._tree_sel["transition"] = None
+
+        # ---- 背景转场（视频导出生效）----
+        bg_opts = (
+            ("背景渐变", "旧背景淡出、新背景淡入，同时可见（交叉渐变）",
+             BT.KIND_CROSSFADE),
+            ("背景渐变黑场", "先淡到全黑，再从黑淡出新背景（时间跳跃/换场景）",
+             BT.KIND_BLACK),
+            ("背景转场：关", "背景硬切，不做任何过渡", BT.KIND_NONE),
+        )
+        for title, desc, kind in bg_opts:
+            on = (cur_bg is not None and cur_bg[0] == kind) or \
+                 (cur_bg is None and kind == BT.KIND_NONE)
+            card = _TemplateCard(
+                ("✓ " if on else "") + title,
+                desc + ("　【导出视频有效】" if kind != BT.KIND_NONE else ""),
+                (lambda k=kind: self._apply_bg_transition(k)),
+                self.asset_host)
+            self.asset_flow.addWidget(card)
+
+        # ---- v3.7.2：五种引擎转场在视频侧的真实还原 ----
+        # 滑入/推拉/模糊/冲击波原来只在 WebGAL 导出里有效、视频侧退化成
+        # 交叉渐变；现在视频侧也真做了，所以这里单独列一块，点卡片同时写
+        # bg_transition（视频）与 transition（WebGAL），一个选择两边都对。
+        cur_bg_name = ""
+        try:
+            cb = (self.proj or {}).get("bg_transition") or {}
+            cur_bg_name = str(cb.get("name") or "")
+        except Exception:
+            cur_bg_name = ""
+        for preset_name in ("左侧滑入", "右侧滑入", "底部滑入",
+                            "模糊过渡", "推拉", "冲击波"):
+            p = TR.by_name(preset_name)
+            if not p:
+                continue
+            on = (cur_bg_name == p["name"])
+            card = _TemplateCard(
+                ("✓ " if on else "") + p["name"],
+                (p.get("desc") or "") + "　【导出视频有效】",
+                (lambda pn=preset_name: self._apply_transition_effect(pn)),
+                self.asset_host)
+            self.asset_flow.addWidget(card)
+
+        # ---- v3.7.2：BGM 淡入淡出（导出视频/仅音轨都生效）----
+        cur_fade = (self.proj or {}).get("bgm_fade") or {}
+        fi = int(cur_fade.get("fade_in") or 0)
+        fo = int(cur_fade.get("fade_out") or 0)
+        enabled = (fi > 0 or fo > 0)
+        fade_opts = (
+            ("BGM 淡入淡出：开（2s）",
+             "每段 BGM 起点淡入 2 秒、收尾淡出 2 秒　【导出有效】",
+             {"fade_in": 2000, "fade_out": 2000}),
+            ("BGM 淡入淡出：开（0.8s）",
+             "短促一点的淡入淡出，适合快节奏　【导出有效】",
+             {"fade_in": 800, "fade_out": 800}),
+            ("BGM 淡入淡出：关",
+             "BGM 直接切入切出（默认）",
+             None),
+        )
+        for title, desc, cfg in fade_opts:
+            on = (enabled and cfg is not None and
+                  fi == cfg["fade_in"] and fo == cfg["fade_out"]) or \
+                 (not enabled and cfg is None)
+            card = _TemplateCard(
+                ("✓ " if on else "") + title, desc,
+                (lambda c=cfg: self._apply_bgm_fade(c)),
+                self.asset_host)
+            self.asset_flow.addWidget(card)
+
+        # ---- 引擎原生转场预设（仅 WebGAL；已在上面的块里给了视频侧入口）----
         for p in TR.catalog():
             if sel is not None and p["name"] != sel:
                 continue
-            # 已选中：标题加 ✓ 前缀（_TemplateCard 无选中态，文字前缀最稳）
             title = p["name"]
             if cur_name and cur_name == p["name"]:
                 title = "✓ " + p["name"]
@@ -3944,6 +4019,93 @@ class VideoWorkbench(QWidget):
                 self.asset_host)
             self.asset_flow.addWidget(card)
         self.asset_empty.setVisible(False)
+
+    def _apply_bgm_fade(self, cfg):
+        """设置 BGM 淡入淡出（v3.7.2）。cfg=None 表示关闭（删键）。
+
+        写 proj["bgm_fade"]，单位毫秒；只作用于 BGM/音乐轨（见
+        video_export._fade_of），不碰配音。
+        """
+        if cfg is None:
+            self.proj.pop("bgm_fade", None)
+            msg = "BGM 淡入淡出已关闭（直接切入切出）"
+        else:
+            self.proj["bgm_fade"] = {"fade_in": int(cfg["fade_in"]),
+                                    "fade_out": int(cfg["fade_out"])}
+            msg = ("BGM 淡入 %dms / 淡出 %dms（导出视频与仅音轨都生效）"
+                   % (int(cfg["fade_in"]), int(cfg["fade_out"])))
+        self.push_history()
+        self._after_edit()
+        if self._asset_tab == "transition":
+            self._rebuild_asset_cards()
+        TOAST.toast_ok(self, "BGM 淡入淡出", msg, duration=3000)
+
+
+    def _apply_transition_effect(self, preset_name):
+        """点引擎预设卡片：**同时**写 WebGAL 转场与视频侧背景转场（v3.7.2）。
+
+        为什么两处都写：用户点一张卡片，期望的是「这个转场在游戏和视频里
+        都生效」。原来只写 proj["transition"]（仅 WebGAL），视频侧完全没反应。
+        现在写两处，一个选择两边一致。
+        """
+        import transitions as TR
+        p = TR.by_name(preset_name)
+        if not p:
+            TOAST.toast_warn(self, "转场不可用", "找不到该预设。", duration=2500)
+            return
+        t = TR.to_proj_transition(preset_name)
+        if t is None:
+            TOAST.toast_warn(self, "转场不可用", "引擎不支持该转场动画。",
+                             duration=2500)
+            return
+        self.proj["transition"] = t
+        # 视频侧：滑入方向/时长都从预设派生
+        self._apply_bg_transition(None, preset=preset_name)
+        if self._asset_tab == "transition":
+            self._rebuild_asset_cards()
+
+    def _apply_bg_transition(self, kind, preset=None):
+        """设置背景/全片转场（v3.7.1/v3.7.2）。
+
+        kind = crossfade/black/none（基础两档），或传 preset（引擎预设名，
+        用于 slide/zoom/blur/shockwave —— 方向、时长都从预设派生）。
+        写 proj["bg_transition"]，**导出视频生效**。
+        """
+        import bg_transition as BT
+        import transitions as TR
+        if preset:
+            p = TR.by_name(preset)
+            if not p:
+                TOAST.toast_warn(self, "转场不可用", "找不到该预设。", duration=2500)
+                return
+            vk = p["video_kind"]
+            kind_map = {"slide": "slide", "zoom": "zoom", "blur": "blur",
+                        "engine_only": "shockwave", "fade": BT.KIND_CROSSFADE}
+            eff = kind_map.get(vk, BT.KIND_CROSSFADE)
+            self.proj["bg_transition"] = {
+                "kind": eff, "duration_ms": int(p["duration_ms"] or 600),
+                "slide_dir": p.get("slide_dir") or "",
+                "name": p["name"], "video_kind": vk, "at": "clip",
+            }
+            msg = ("%s（%dms，仅导出视频；背景片段边界自动过渡）"
+                   % (p["name"], int(p["duration_ms"] or 600)))
+        elif kind == BT.KIND_NONE:
+            self.proj.pop("bg_transition", None)
+            msg = "背景转场已关闭（硬切）"
+        else:
+            cur = BT.config(self.proj)
+            dlg_ms = int(cur[1] * 1000) if cur else BT.DEFAULT_MS
+            self.proj["bg_transition"] = {
+                "kind": kind, "duration_ms": int(dlg_ms), "at": "clip",
+            }
+            msg = ("%s（%dms，仅导出视频；背景片段边界自动过渡）"
+                   % ("背景渐变" if kind == BT.KIND_CROSSFADE
+                      else "背景渐变黑场", dlg_ms))
+        self.push_history()
+        self._after_edit()
+        if self._asset_tab == "transition":
+            self._rebuild_asset_cards()
+        TOAST.toast_ok(self, "转场已设置", msg, duration=3000)
 
     def _apply_transition(self, name):
         """把某预设写入工程转场（None/无效名 = 恢复默认淡入淡出）。"""

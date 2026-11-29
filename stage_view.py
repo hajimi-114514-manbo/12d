@@ -413,30 +413,75 @@ class StageView(QWidget):
 
     def _wrap_text(self, painter, text, max_w):
         """QFontMetrics 手算自动换行（禁 QGraphicsTextItem 场景层）。
-        逐字符累积贪心断行；超长无空格中文串也能断。返回行列表。
+        超长无空格中文串也能断。返回行列表。
 
         v3.5.2：结果按 (text, max_w, fontpx) 缓存。台词 300 字时原实现
         每帧要做 300 次 horizontalAdvance（字体度量不便宜）；拖动播放头/
-        播放时同一句台词会被重算几十次。缓存后只在换句或改窗口宽时重算。"""
+        播放时同一句台词会被重算几十次。缓存后只在换句或改窗口宽时重算。
+
+        v3.7.1：与导出（video_export._dialog_layout）对齐三条规则 ——
+          · 避头尾：标点不落行首、左括号不留在行尾
+          · 拉丁单词整词不拆（Nice 不会被劈成 Ni/ce）
+        两侧必须是同一套断行，否则预览与成片观感不一致。"""
         if not text: return [""]
         fm = painter.fontMetrics()
         fpx = self._dialog_font().pointSize()
         key = (text, int(max_w), fpx)
         cache = getattr(self, "_wrap_cache", None)
         if cache is not None and cache[0] == key: return cache[1]
-        lines, cur, cur_w = [], "", 0
+
+        def _is_word(ch):
+            return ch.isascii() and (ch.isalnum() or ch in "'-_")
+
+        # 切单元：中文单字 / 拉丁整词 / 避头标点吸附前一个单元
+        raw, buf = [], []
         for ch in text:
-            w = fm.horizontalAdvance(ch)
             if ch == "\n":
-                lines.append(cur)
-                cur, cur_w = "", 0
+                if buf:
+                    raw.append("".join(buf)); buf = []
+                raw.append("\n")
                 continue
-            if cur and cur_w + w > max_w:
-                lines.append(cur)
-                cur, cur_w = ch, w
+            if _is_word(ch):
+                buf.append(ch)
             else:
-                cur += ch
-                cur_w += w
+                if buf:
+                    raw.append("".join(buf)); buf = []
+                raw.append(ch)
+        if buf:
+            raw.append("".join(buf))
+        no_start = set("，。、；：？！）】》」』”’,.;:?!)]}>…～·%")
+        no_end = set("（【《「『“‘([{<")
+        units = []
+        for u in raw:
+            if units and u != "\n" and len(u) == 1 and u in no_start:
+                units[-1] = units[-1] + u
+            else:
+                units.append(u)
+
+        lines, cur, cur_w = [], "", 0
+
+        def _push():
+            nonlocal cur, cur_w
+            lines.append(cur)
+            cur, cur_w = "", 0
+
+        for u in units:
+            if u == "\n":
+                _push()
+                continue
+            w = fm.horizontalAdvance(u)
+            if cur and cur_w + w > max_w:
+                # 避尾：行末是左括号类 -> 一起挪到下一行
+                if len(cur) > 1 and cur[-1] in no_end:
+                    moved = cur[-1]
+                    cur = cur[:-1]
+                    _push()
+                    cur = moved
+                    cur_w = fm.horizontalAdvance(moved)
+                else:
+                    _push()
+            cur += u
+            cur_w += w
         lines.append(cur)
         out = lines or [""]
         self._wrap_cache = (key, out)
@@ -467,7 +512,10 @@ class StageView(QWidget):
         if not text: return
         painter.setFont(self._dialog_font())
         fm = painter.fontMetrics()
-        line_h = fm.height()
+        # v3.7.1：行高与导出一致（1.55em）。原来用 fm.height()（≈1.02em），
+        # 上下行描边几乎相接，读起来糊成一片；导出侧同步改成同一系数，
+        # 预览与成片观感才对得上。
+        line_h = int(round(fm.height() * 1.52))
         cw = max(1, self.width())
         ch = max(1, self.height())
         pad_x = self._SUB_PAD_X
