@@ -10,6 +10,13 @@ WebGAL 运行时，临时素材库跑不起来（实测报 boot_failed:
     python tests/test_render_thumb.py
 
 不在常规回归里跑（会动用户素材库）。CI/普通开发跑 tests/ 下其余脚本。
+
+v3.7.10（3.6-b）**从常规回归剔除**：本文件是模块级执行的「脚本式」验证，
+在 pytest 收集期就会真的建 QApplication + QtWebEngine，无头环境下会以
+rc=0xC0000005 访问冲突退出（不是断言失败），而且它必须拿到真实素材库、
+跑完还要手工回滚用户库 —— 放在回归里只会制造假红灯。所以：pytest 收集时
+默认整体 skip（`MUPPET_RUN_THUMB_TESTS=1` 可强制跑）；手工验证照旧直接
+`python tests/test_render_thumb.py`，行为不变。
 """
 import io
 import json
@@ -18,6 +25,12 @@ import shutil
 import sys
 import tempfile
 import traceback
+
+if "pytest" in sys.modules and not os.environ.get("MUPPET_RUN_THUMB_TESTS"):
+    import pytest
+    pytest.skip("手工验证脚本（需真实素材库 + WebGAL 运行时，跑完须回滚），"
+                "不在常规回归内跑；要跑请设 MUPPET_RUN_THUMB_TESTS=1",
+                allow_module_level=True)
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # offscreen 出真画面需要 swiftshader 软渲染（见 webgal_preview

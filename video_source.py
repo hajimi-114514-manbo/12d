@@ -149,6 +149,101 @@ class ImageSource(FrameSource):
         self._img = None
 
 
+# ---------------- 纯色源（color: 前缀，v3.7.10 / 3.6-c）----------------
+_NAMED_COLORS = {
+    "black": (0, 0, 0), "white": (255, 255, 255), "red": (255, 0, 0),
+    "lime": (0, 255, 0), "green": (0, 128, 0), "blue": (0, 0, 255),
+    "yellow": (255, 255, 0), "cyan": (0, 255, 255), "aqua": (0, 255, 255),
+    "magenta": (255, 0, 255), "fuchsia": (255, 0, 255),
+    "gray": (128, 128, 128), "grey": (128, 128, 128),
+    "silver": (192, 192, 192), "orange": (255, 165, 0),
+    "purple": (128, 0, 128), "pink": (255, 192, 203),
+    "brown": (165, 42, 42), "navy": (0, 0, 128),
+}
+
+
+def _parse_color_spec(spec):
+    """'color:black' / 'color:#112233' / '#11223344' / 'color:255,0,0[,128]'
+    -> (r, g, b, a)。认不出的按纯黑不透明（宁可见黑，不抛异常）。"""
+    s = str(spec or "").strip()
+    if s[:6].lower() == "color:":
+        s = s[6:].strip()
+    low = s.lower()
+    if low in ("", "black"):
+        return (0, 0, 0, 255)
+    if low in ("transparent", "none"):
+        return (0, 0, 0, 0)
+    if low.startswith("#"):
+        hx = low[1:]
+        if len(hx) in (3, 4):
+            hx = "".join(c * 2 for c in hx)
+        if len(hx) == 6:
+            hx += "ff"
+        if len(hx) == 8:
+            try:
+                return (int(hx[0:2], 16), int(hx[2:4], 16),
+                        int(hx[4:6], 16), int(hx[6:8], 16))
+            except ValueError:
+                return (0, 0, 0, 255)
+    if "," in s:
+        try:
+            v = [int(round(float(p))) for p in s.split(",") if p.strip() != ""]
+        except ValueError:
+            v = []
+        if len(v) == 3:
+            v = v + [255]
+        if len(v) == 4:
+            return tuple(max(0, min(255, int(x))) for x in v)   # type: ignore[return-value]
+    if low in _NAMED_COLORS:
+        return _NAMED_COLORS[low] + (255,)
+    return (0, 0, 0, 255)
+
+
+class ColorSource(FrameSource):
+    """纯色源：`{"kind":"image", "path":"color:black", "w":…, "h":…}`。
+
+    为什么需要（3.6-c）：工程背景轨里存在 `path="color:black"` 的纯色 clip，
+    旧版 open_source 按 kind=image 直接丢给 ImageSource 解码 ->
+    `ValueError: 无法解码图片: color:black`（与 cv::findDecoder 警告同源）。
+    导出主链路对纯色另有填充分支，所以成片没暴露问题；但任何「取背景轨
+    第一帧」的验证脚本都会当场崩，只能在脚本里手动跳过 color: 源。
+
+    这里补一个真源：恒返回同一张纯色 RGBA（is_static=True，贴层可缓存），
+    尺寸取 source 的 w/h（缺省 1920×1080，钳在 1~8192），无帧率/时长。
+    """
+
+    is_static = True
+
+    def __init__(self, spec, w=0, h=0):
+        self.path = str(spec)
+        self.rgba = _parse_color_spec(self.path)
+        try:
+            w = int(w or 0)
+            h = int(h or 0)
+        except (TypeError, ValueError):
+            w = h = 0
+        self.width = max(1, min(w if w > 0 else 1920, 8192))
+        self.height = max(1, min(h if h > 0 else 1080, 8192))
+        r, g, b, a = self.rgba
+        self._img = np.empty((self.height, self.width, 4), np.uint8)
+        self._img[:, :, 0] = r
+        self._img[:, :, 1] = g
+        self._img[:, :, 2] = b
+        self._img[:, :, 3] = a
+        self.fps = 0.0
+        self.src_dur = 0.0
+        self._closed = False
+
+    def frame(self, t=0.0):
+        if self._closed:
+            raise SourceClosed("ColorSource 已关闭: %s" % self.path)
+        return self._img
+
+    def close(self):
+        self._closed = True
+        self._img = None
+
+
 # ---------------- 视频文件 ----------------
 class VideoSource(FrameSource):
     """cv2.VideoCapture 封装：顺序读优先 + 近邻 seek 兜底 + LRU 帧缓存。
@@ -660,16 +755,22 @@ _KIND_FACTORY = {"image": ImageSource, "video": VideoSource, "puppet": PuppetSou
 
 def open_source(source):
     """source = video_model 的 clip["source"] dict：{"kind","path","w","h","fps","src_dur"}。
-    尺寸/帧率一律以实际解码为准（dict 里的只是缓存值）。audio 无画面帧 -> ValueError。"""
+    尺寸/帧率一律以实际解码为准（dict 里的只是缓存值）。audio 无画面帧 -> ValueError。
+    v3.7.10（3.6-c）：`path` 以 `color:` 开头时返回纯色源 ColorSource（背景轨
+    的 `color:black` 就是这种），不再误当成图片路径去解码报错。"""
     if not isinstance(source, dict):
         raise ValueError("source 必须是 dict")
     kind = source.get("kind")
     if kind == "audio":
         raise ValueError("audio 素材没有视频帧（请用 AudioLoader 取波形/采样）")
+    path = source.get("path")
+    if kind == "color" or (isinstance(path, str)
+                           and path.strip().lower().startswith("color:")):
+        return ColorSource(path, w=source.get("w"), h=source.get("h"))
     fac = _KIND_FACTORY.get(kind)
     if fac is None:
         raise ValueError("未知素材 kind: %r" % (kind,))
-    return fac(source.get("path"))
+    return fac(path)
 
 
 # ---------------- 音频探测辅助 ----------------

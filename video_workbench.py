@@ -3917,6 +3917,76 @@ class VideoWorkbench(QWidget):
         wv = getattr(self, "_webview", None)
         if wv is not None:
             with contextlib.suppress(Exception): wv._send("setCamera", {"active": False})
+
+    # ---------- v3.7.10（3.4）：背景转场时长可调 ----------
+    def _bg_ms_bounds(self):
+        """(最小, 最大, 默认) 毫秒，直接取导出侧常量，避免两处各写一套。"""
+        import bg_transition as BT
+        return (int(getattr(BT, "_MS_MIN", 50)),
+                int(getattr(BT, "_MS_MAX", 5000)),
+                int(getattr(BT, "DEFAULT_MS", 600)))
+
+    def _bg_transition_ms(self):
+        """当前该用的背景转场时长（ms）：工程已配 > 本次会话暂存 > 默认。"""
+        lo, hi, dflt = self._bg_ms_bounds()
+        bt = (self.proj or {}).get("bg_transition") or {}
+        v = 0
+        if isinstance(bt, dict):
+            try:
+                v = int(bt.get("duration_ms") or 0)
+            except (TypeError, ValueError):
+                v = 0
+        if v <= 0:
+            v = int(getattr(self, "_bg_tr_ms", 0) or dflt)
+        return max(lo, min(hi, int(v)))
+
+    def _build_bg_transition_ms_row(self):
+        """转场页顶部一行：背景转场时长（ms）输入框（v3.7.10 / 3.4）。
+
+        绑定 `proj["bg_transition"]["duration_ms"]`：
+          · 打开/重刷本页时回显工程里已有的时长（选中已有转场 = 看到它的
+            真实时长，而不是永远显示卡片写死的那个数）；
+          · 改这里 => 立即写回工程（已有转场时），随后点任意转场卡片都用
+            这个值（`_bg_ms_user_set` 标记「用户亲手动过」，卡片预设自带的
+            时长只在没动过时生效）；
+          · 保存重开不丢：duration_ms 在 video_model._sanitize_bg_transition
+            白名单里，范围 50~5000 与本控件完全一致。
+        """
+        lo, hi, dflt = self._bg_ms_bounds()
+        box = QFrame(self.asset_host)
+        # FlowLayout 按 sizeHint 排布，不给宽度会缩成一条；跨两张卡片的宽度
+        box.setFixedWidth(348)
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 6, 0, 2)
+        lay.addWidget(StrongBodyLabel("转场时长", box))
+        spin = TH.fix_spinbox(SpinBox(box))
+        spin.setRange(lo, hi)
+        spin.setSingleStep(50)
+        spin.setValue(self._bg_transition_ms())
+        lay.addWidget(spin, 1)
+        tip = CaptionLabel("%d~%d ms　作用于背景转场" % (lo, hi), box)
+        tip.setStyleSheet("color:%s;" % TH.t("text_dim"))
+        lay.addWidget(tip)
+        spin.valueChanged.connect(self._on_bg_transition_ms)
+        self.asset_flow.addWidget(box)
+        self._bg_tr_spin = spin
+        return box
+
+    def _on_bg_transition_ms(self, ms):
+        """SpinBox 改了时长：记住（点卡片时用），已有转场则立即写回工程。"""
+        lo, hi, _ = self._bg_ms_bounds()
+        ms = max(lo, min(hi, int(ms)))
+        self._bg_tr_ms = ms
+        self._bg_ms_user_set = True
+        bt = (self.proj or {}).get("bg_transition")
+        if not isinstance(bt, dict) or not bt:
+            return                       # 还没选转场：只暂存，等点卡片
+        if int(bt.get("duration_ms") or 0) == ms:
+            return
+        bt["duration_ms"] = ms
+        self.push_history()
+        self._after_edit()
+
     def _rebuild_transition_cards(self):
         """转场页：引擎预设 + **背景转场**（点卡片=设为全片转场）。
 
@@ -3938,6 +4008,9 @@ class VideoWorkbench(QWidget):
         if sel is not None and not any(p["name"] == sel for p in TR.catalog()):
             sel = None
             self._tree_sel["transition"] = None
+
+        # ---- v3.7.10（3.4）：转场时长（ms）可调，回显工程现值 ----
+        self._build_bg_transition_ms_row()
 
         # ---- 背景转场（视频导出生效）----
         bg_opts = (
@@ -4082,13 +4155,18 @@ class VideoWorkbench(QWidget):
             kind_map = {"slide": "slide", "zoom": "zoom", "blur": "blur",
                         "engine_only": "shockwave", "fade": BT.KIND_CROSSFADE}
             eff = kind_map.get(vk, BT.KIND_CROSSFADE)
+            # v3.7.10（3.4）：用户在 SpinBox 里亲手动过时长就用它，否则沿用
+            # 预设自带时长（点「模糊过渡」仍是 800ms，不会被默认 600 顶掉）
+            p_ms = int(p["duration_ms"] or 600)
+            ms = self._bg_transition_ms() if getattr(self, "_bg_ms_user_set", False) \
+                else p_ms
             self.proj["bg_transition"] = {
-                "kind": eff, "duration_ms": int(p["duration_ms"] or 600),
+                "kind": eff, "duration_ms": int(ms),
                 "slide_dir": p.get("slide_dir") or "",
                 "name": p["name"], "video_kind": vk, "at": "clip",
             }
             msg = ("%s（%dms，仅导出视频；背景片段边界自动过渡）"
-                   % (p["name"], int(p["duration_ms"] or 600)))
+                   % (p["name"], int(ms)))
         elif kind == BT.KIND_NONE:
             # v3.7.8 修复：这里原来是 pop("bg_transition")，于是
             # bg_transition.config() 会回退去读老字段 transition.video_kind，
@@ -4103,12 +4181,17 @@ class VideoWorkbench(QWidget):
         else:
             cur = BT.config(self.proj)
             dlg_ms = int(cur[1] * 1000) if cur else BT.DEFAULT_MS
+            # v3.7.10（3.4）：SpinBox 里手动设过时长则以它为准
+            if getattr(self, "_bg_ms_user_set", False):
+                dlg_ms = self._bg_transition_ms()
             self.proj["bg_transition"] = {
                 "kind": kind, "duration_ms": int(dlg_ms), "at": "clip",
             }
             msg = ("%s（%dms，仅导出视频；背景片段边界自动过渡）"
                    % ("背景渐变" if kind == BT.KIND_CROSSFADE
                       else "背景渐变黑场", dlg_ms))
+        # 时长已落盘：后续以工程回显为准，别再让「用户改过」标记覆盖预设时长
+        self._bg_ms_user_set = False
         self.push_history()
         self._after_edit()
         if self._asset_tab == "transition":

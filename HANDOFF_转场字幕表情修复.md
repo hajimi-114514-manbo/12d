@@ -3,25 +3,26 @@
 > 交接时间：2026-11-30 01:52（最后由 Marvis 于 2026-11-30 更新验证结论）
 > 交接人：DSH（上一轮 Agent）
 > 接手人：Marvis（file-agent）
-> 仓库：`D:\work\puppet\muppet_studio`（分支 `geek-compact`；已提交 `6033b7f`、`f734363`，**未 push**）
+> 仓库：`D:\work\puppet\muppet_studio`（分支 `geek-compact`；已提交 `6033b7f`、`f734363`、`ae5c0c0` 与本次 `v3.7.10`，**未 push**）
 
 ---
 
 ## 一、当前状态总览
 
-**状态：3.1 / 3.2 / 3.3 三项待办全部验证通过并已提交，遗留只剩 3.4、3.5 与新增发现（见 3.6）。**
+**状态：3.1 / 3.2 / 3.3 / 3.4 / 3.5 五项待办全部验证通过；3.6 中 b（缩略图回归跳过）、c（`color:` 纯色源）已修，仅剩 a（真机口型复测，环境限制）与 d（工作区遗留）未处理。**
 
-分支 `geek-compact`（无远端跟踪，**未 push**），两次提交：
+分支 `geek-compact`（无远端跟踪，**未 push**），三次提交：
 
 | commit | 标题 | 涉及文件 | 行数 |
 |---|---|---|---|
 | `6033b7f` | 转场/字幕/表情修复：背景转场 6 种、字幕行距与避头尾、表情硬切、BGM 淡入淡出 | bg_transition.py(新增) / stage_view.py / video_export.py / video_model.py / video_workbench.py | +1216 / −52 |
 | `f734363` | v3.7.9 多幕 aid 贯通与「背景转场：关」落盘修复 | transitions.py / video_export.py / video_model.py / video_workbench.py / remote_control.py | +140 / −45 |
-| 本次 | docs: 交接文档更新 3.1/3.2/3.3 验证结论与新增遗留 | HANDOFF_转场字幕表情修复.md | 本文档 |
+| `ae5c0c0` | docs: 交接文档更新 3.1/3.2/3.3 验证结论与新增遗留 | HANDOFF_转场字幕表情修复.md | 本文档 |
+| 本次 `v3.7.10` | 转场时长 SpinBox / 字幕日文避头尾 / 缩略图回归跳过 / `color:` 纯色源 | video_workbench.py / video_export.py / stage_view.py / video_source.py / tests/test_render_thumb.py | 见 `git show --stat HEAD` |
 
-回归：`tests/` 共 26 个 `test_*.py`，**25 项通过、1 项失败**（`test_render_thumb.py`，需真实素材库的渠道脚本，注释自带「不在常规回归里跑」，git 干净状态下同样失败，**非本轮改动引入**，详见 3.6）。
+回归：`tests/` 共 27 个 `test_*.py`（本轮新增后仍为 27），逐文件子进程跑 **26 通过 / 1 失败**（`test_render_thumb.py`，需真实素材库的渠道脚本，直跑仍失败属预期；`pytest` 下已改为自动跳过，记 `1 skipped`，详见 3.6-b）。本轮四项改动均未引入新失败。
 
-未提交的遗留改动（与本轮无关）：`templates/webgal/网页端AI提示词包.md`（素材库计数 299→295 等统计数字更新）。仓库根目录另有垃圾文件 `_tmp_diff_small.txt` 待清理。
+仍未提交的遗留改动（与本轮无关）：`templates/webgal/网页端AI提示词包.md`（素材库计数 299→295 等统计数字更新）。仓库根目录另有垃圾文件 `_tmp_diff_small.txt` 待清理。
 
 ---
 
@@ -234,39 +235,65 @@
 
 ---
 
-### 3.4 【低优先级】转场时长无法在 UI 调
+### 3.4 【低优先级】转场时长无法在 UI 调（**已完成并通过验证，2026-11-30**）
 
-现在卡片是固定的（2s / 0.8s / 预设自带时长），**没有自定义时长的输入框**。用户如果要精确控制（比如 1.2s），只能改 JSON。
+原状：卡片是固定的（2s / 0.8s / 预设自带时长），**没有自定义时长的输入框**，要精确控制只能改 JSON。
 
-**建议**：在转场页加一个 SpinBox 绑 `proj["bg_transition"]["duration_ms"]`（范围 50~5000）。
+**已实现**（`video_workbench.py`，v3.7.10）：
+
+| 新增 | 作用 |
+|---|---|
+| `_bg_ms_bounds()` | 返回 `(50, 5000)` 时长边界，与 `video_model._sanitize_bg_transition` 的钳位一致 |
+| `_bg_transition_ms()` | 读当前 SpinBox 值（`int`） |
+| `_build_bg_transition_ms_row()` | 转场页顶部插一行「转场时长」SpinBox（范围 50~5000、步进 50、宽 348）+ 提示「50~5000 ms 作用于背景转场」，初值取工程现值（无则 `DEFAULT_MS`=600） |
+| `_on_bg_transition_ms(v)` | 用户手改时置 `_bg_ms_user_set=True`，仅改控件不动工程（避免滚动就改配置） |
+
+联动规则（`_apply_bg_transition`）：
+
+- **改过 SpinBox 再点卡片** → 用 SpinBox 的时长（覆盖预设自带时长）；
+- **没改就点卡片** → 沿用预设自带时长（点「模糊过渡」仍是 300ms，不会被默认 600 顶掉）；
+- **基础两档（渐变/渐变黑场）** → `BT.config()` 读出的当前秒数 ×1000 作为回填值，SpinBox 手动设置优先；
+- **落盘后重置 `_bg_ms_user_set=False`**，避免「用户改过一次」永久顶掉后续预设时长；
+- **选中已有转场时**：重建卡片即回显 `proj["bg_transition"]["duration_ms"]`。
+
+**验证**（`temp\ui34b.py`，0 失败）：控件存在/范围 50~5000/初值回显；改 1500 点「背景渐变」→ `duration_ms=1500` 且标记被消费；未改点「推拉」→ 1000ms（预设自带）、重刷后 SpinBox 回显 1000；手动改 1600 点「推拉」→ 1600；下钳 50、上钳 5000、2345 正常写入；`save_project` 落盘 2345 → `load_dir` 重开回显 2345。预设自带时长以 `transitions.catalog()` 为准：淡入淡出 300 / 无转场 0 / 三种滑入 500 / 模糊 300 / 推拉 1000 / 冲击波 2000。
 
 ---
 
-### 3.5 【低优先级】字幕竖排/日文标点未处理
+### 3.5 【低优先级】字幕竖排/日文标点未处理（**已完成并通过验证，2026-11-30**）
 
-避头尾集合目前是中文标点：
+原状：避头尾集合只有中文标点，`々`、`ゝ`、`ー`（长音符）等日文行首禁则符号没有处理；工程里存在日文台词，断行会出现禁则符号跑到行首。
 
-```python
-_NO_LINE_START = set("，。、；：？！）】》」』”’,.;:?!)]}>…～·%")
-```
+**已实现**（预览侧与导出侧共用同一份规则，不可能再走两套）：
 
-**日文特有标点**（如 `、`已包含，但 `々`、`ゝ`、`ー` 长音符行首规则）没有单独处理。工程里有日文台词（`voice` 字段能看到日文），如果用户反馈日文断行难看，需要扩展这个集合。
+- `video_export.py` 的 `_NO_LINE_START` 并入日文行头禁则：`々〻ゝゞヽヾ`、长音符 `ー`、平假名小字 `ぁぃぅぇぉっゃゅょゎゕゖ`、片假名小字 `ァィゥェォッャュョヮヵヶ`、中点与间隔符 `・‥〳〴〵゠`；
+- `_NO_LINE_END` 补 `〈〔［｛`（行尾不可留左括号）；
+- **破折号 `—` 明确不入行首禁则集合**（行首破折号属正确中文排版，代码注释里写明，防止后人"顺手"加进去）；
+- `stage_view.py`（预览侧 `_wrap_text()`）删掉原来的硬编码集合，改为直接引用 `VE._NO_LINE_START` / `VE._NO_LINE_END`。
+
+**验证**：
+
+1. 排版体检 `D:\scripts\temp\check_sub_layout.py` 遍历 `projects` 下 3 个工程（`video_project.json` 48 条 / `hspdz_uika_mv` 37 条 / `hspdz_mv` 37 条）逐行检查行首标点、行尾左括号、拆词、超框、行高：1080p 与 720p 均 **0 问题**（改动前后都是 0）。
+2. **零副作用验证**：`temp\sub_layout_fp.py` 输出每工程 1080p/720p 逐行断行字符串作为指纹，改动前存 `temp\sub_fp_before.json`（3 工程共 122 条台词），改动后 `temp\sub_fp_after.json` 逐条 diff → **122 条 diff = 0**，中文台词断行与改动前逐条一致。
+3. 断点扫描 `temp\scan_jp_kind.py`：178 例边界样本（日文小字/长音符/中点接在行末）违规 **0 例**。
 
 ---
 
-### 3.6 【新增发现】本轮验证中暴露的遗留问题（**未修**）
+### 3.6 【新增发现】本轮验证中暴露的遗留问题（**b/c 已修，a/d 仍留**）
 
 **a) 真机像素级口型复测未做（环境限制，非缺陷）**
 无头环境下 l2d 泵 `enabled=False`、`renderer.stats().ready=False`（QtWebEngine live2d 页面 boot 失败，`boot_wait` 极短即放弃），`PuppetSource` 一律回退剪影占位卡，**任何依赖真实立绘出图的像素级口型验证都拿不到证据**。本轮用记录型 stub 泵证明链路贯通（见 3.3 ⑤），但「真人镜头前嘴型是否对得上」必须在有图形界面时启动工作台、导出成片后按 MOUTH ROI 逐帧差分复测。
 
-**b) `tests/test_render_thumb.py` 回归失败（非本轮引入）**
-失败点「3:4 竖幅：(360, 481)」断言不成立，进程 rc=3221225477（0xC0000005 访问冲突）。该脚本是渠道①缩略图验证脚本，需要真实素材库并在跑完后完整回滚（删导入目录 + 索引还原 + 清 `.mtn_exp` 共享池），脚本注释里写明「不在常规回归里跑」。git 干净状态下同样失败，**与本轮改动无关**。建议：从 `tests/` 移出到手工验证目录，或加 `pytest.mark.skipif`（缺素材库/未设环境变量时跳过）。
+**b) `tests/test_render_thumb.py` 回归失败 → 已处理：pytest 下跳过**
+失败点「3:4 竖幅：(360, 481)」断言不成立，进程 rc=3221225477（0xC0000005 访问冲突）。该脚本是渠道①缩略图验证脚本，需要真实素材库并在跑完后完整回滚（删导入目录 + 索引还原 + 清 `.mtn_exp` 共享池），脚本注释里写明「不在常规回归里跑」，git 干净状态下同样失败，与本轮改动无关。  
+**处理方式**：文件保留在 `tests/`（不移动，避免破坏既有手工验证路径），在模块顶部加模块级跳过 —— `if "pytest" in sys.modules and not os.environ.get("MUPPET_RUN_THUMB_TESTS"): pytest.skip(..., allow_module_level=True)`。取舍说明：①`pytest tests` 会把它记为 `1 skipped`，不再污染常规回归结论；②直接 `python tests/test_render_thumb.py` 照旧完整执行，手工验证流程零改动；③确需在 pytest 里真跑时设 `MUPPET_RUN_THUMB_TESTS=1`，逃生口保留。实测 `pytest tests/test_render_thumb.py -q` → `1 skipped in 0.03s`；逐文件直跑仍会失败（预期，需真实素材库），故子进程回归清单里它仍记为 FAIL。
 
-**c) 背景轨存在 `color:black` 纯色 clip，`VideoSource` 无法按路径打开**
-工程里背景轨有 `source.path="color:black"` 的纯色 clip，`VS.open_source("color:black")` 会走 `ImageSource` → 解码抛 `ValueError: 无法解码图片: color:black`（`cv::findDecoder` 警告同源）。正常导出链路对纯色源另有填充分支，不影响出片；但**任何「取背景轨第一个 clip 的帧」的验证脚本都会崩**，写脚本时要跳过 `path.startswith("color:")` 的源（`final_aid6.py` 已按此处理）。若后续要让 `open_source` 支持纯色源，需在 `video_source.open_source` 加 `color:` 前缀分支返回纯色帧。
+**c) 背景轨存在 `color:black` 纯色 clip，`VideoSource` 无法按路径打开 → 已修**
+工程里背景轨有 `source.path="color:black"` 的纯色 clip，`VS.open_source("color:black")` 会走 `ImageSource` → 解码抛 `ValueError: 无法解码图片: color:black`（`cv::findDecoder` 警告同源）。正常导出链路对纯色源另有填充分支，不影响出片；但任何「取背景轨第一个 clip 的帧」的验证脚本都会崩。  
+**已修**：`video_source.py` 新增 `_NAMED_COLORS` / `_parse_color_spec(spec)` / `ColorSource(FrameSource)`（`is_static=True`，RGBA 恒帧，尺寸取 source 的 w/h，缺省 1920×1080、钳 1~8192）；`open_source()` 在 audio 判断之后、`_KIND_FACTORY` 之前加 `color:` 前缀分支。支持命名色 `color:black`、十六进制 `color:#ff0000`、RGB 三元组 `color:0,128,255`。实测四种写法分别得到 `(0,0,0,255)` / `(255,0,0,255)` / `(0,128,255,255)` / `(255,255,255,255)`；工程内 `color:` 源共 1 个（`projects/video_project.json`），现在可直接 `open_source` 取帧，验证脚本不必再手工跳过。
 
 **d) 工作区遗留**
-`templates/webgal/网页端AI提示词包.md` 有未提交改动（素材库统计 299→295 等），与本轮转场修复无关，未一并提交；仓库根目录 `_tmp_diff_small.txt` 是历史重定向残留的垃圾文件，可直接删。
+`templates/webgal/网页端AI提示词包.md` 有未提交改动（素材库统计 299→295 等），与本轮转场修复无关，**仍未提交**；仓库根目录 `_tmp_diff_small.txt` 是历史重定向残留的垃圾文件，仍未清理。
 
 ---
 
@@ -343,7 +370,7 @@ if isinstance(g, dict) and ("BGM" in name or "音乐" in name):
 | `check_5trans.py` | 转场生效 + 窗口外零副作用（含滤镜分层路径，边界 92.10s、时长 800ms） | **全过**（本轮 aid 改动后重跑仍全过） |
 | `check_bg_tr_e2e.py` | 真实 mp4 导出后转场生效 | 全过 |
 | `check_bgm_fade.py` | BGM 淡入淡出形状/优先级/零回归 | 全过 |
-| `check_sub_layout.py` | 全工程台词排版体检 | 全过 |
+| `check_sub_layout.py` | 全工程台词排版体检（含日文禁则） | 全过（1080p/720p 均 0 问题） |
 | `check_expr_stale.py` | 表情残留复现（**检测逻辑有误伤，见 2.5**） | 需按轨道隔离 |
 
 **B. 本轮（2026-11-30）新增的临时验证脚本**（在 Marvis 会话 temp 目录，可复制出来复用）：
@@ -352,7 +379,11 @@ if isinstance(g, dict) and ("BGM" in name or "音乐" in name):
 |---|---|---|
 | `ui31b.py` | 3.1 转场页 20 张卡片控件级点击 + 保存重开往返 | `ui31_result.txt`（PASS） |
 | `final_aid6.py` | 3.3 双幕工程 aid 贯通 7 项检查（含 stub 泵） | `final_aid6.txt`（PASS 7/NA 1） |
-| `run_each.py` | 回归逐进程跑（规避 pytest 收集期 `sys.exit`） | 25/26 |
+| `run_each.py` | 回归逐进程跑（规避 pytest 收集期 `sys.exit`） | 26/27（仅 test_render_thumb 失败） |
+| `ui31c.py` | 3.1 转场页卡片点击复验（按 index 定位，规避同名 key 冲突） | `ui31c_result.txt`（0 失败） |
+| `ui34b.py` | 3.4 转场时长 SpinBox 六组场景（回显/覆盖/预设优先/钳位/落盘往返） | `ui34b_result.txt`（0 失败） |
+| `sub_layout_fp.py` | 全工程台词断行指纹导出（改动前后逐条 diff） | `sub_fp_before.json` / `sub_fp_after.json`（diff 0） |
+| `scan_jp_kind.py` | 日文禁则边界样本扫描（178 例） | 违规 0 例 |
 
 **C. 回归怎么跑**（重要，直接 `pytest tests` 会崩）：
 
@@ -362,19 +393,19 @@ if isinstance(g, dict) and ("BGM" in name or "音乐" in name):
 d:\Python312\python.exe <temp>\run_each.py
 ```
 
-`tests/` 共 26 个 `test_*.py`，结果 **25 通过 / 1 失败**（`test_render_thumb.py`，见 3.6-b，非本轮引入）。
+`tests/` 共 27 个 `test_*.py`，结果 **26 通过 / 1 失败**（`test_render_thumb.py`，见 3.6-b，非本轮引入；`pytest tests/test_render_thumb.py -q` → `1 skipped`）。
 
 **跑测试的坑**：
 - 本机 CPU 常年 ~100% 被其它程序占（QQ/微信/wps/DSH），**单次 wall-clock 测量是噪声**，改性能相关代码要 A/B 多轮取中位数
 - 本地 `D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe` 是 `--disable-everything` 精简构建，**没有视频编码器、没有 PNG 编码器**，解帧必须走 `cv2`
 - mp4v 是**有损编码**，验转场不能用成片的逐帧跳变（会被抹平到同一量级），要用合成层验证
-- 取背景轨帧的脚本要跳过 `color:` 前缀源（见 3.6-c）
+- 取背景轨帧的脚本原本要跳过 `color:` 前缀源；3.6-c 修完后 `open_source("color:...")` 已可直接返回纯色帧，老脚本仍保留跳过判断也无害
 
 ---
 
 ## 七、一句话总结
 
-> 3.1 / 3.2 / 3.3 三项待办**已全部验证通过并提交**（`6033b7f` 主修复 + `f734363` v3.7.9 aid 贯通与「背景转场：关」落盘修复，分支 `geek-compact`，**未 push**）。回归 25/26（唯一失败 `test_render_thumb.py` 需真实素材库、非本轮引入）。剩余只有低优先级的 3.4（转场时长 UI 可调）、3.5（日文标点避头尾）和 3.6 的四个遗留（真机像素级口型复测、缩略图脚本从回归剔除、`color:` 源 open_source 支持、工作区清理），都等用户提再说。
+> 3.1 / 3.2 / 3.3 三项待办**已全部验证通过并提交**（`6033b7f` 主修复 + `f734363` v3.7.9 aid 贯通与「背景转场：关」落盘修复，分支 `geek-compact` 未 push）；3.4（转场时长 SpinBox）、3.5（日文标点避头尾，预览/导出共用一套规则，122 条中文台词断行零变化）已实现并验证通过，3.6-b（缩略图脚本 pytest 下跳过）、3.6-c（`color:` 纯色源）已修，全量回归 26/27，仅剩 3.6-a（真机像素级口型复测，受无头环境限制）与 3.6-d（工作区遗留）未做。
 
 ---
 

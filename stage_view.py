@@ -449,8 +449,10 @@ class StageView(QWidget):
                 raw.append(ch)
         if buf:
             raw.append("".join(buf))
-        no_start = set("，。、；：？！）】》」』”’,.;:?!)]}>…～·%")
-        no_end = set("（【《「『“‘([{<")
+        # v3.7.10（3.5）：避头尾集合**直接引用导出侧常量**（同一对象），
+        # 日文行头禁则只改一处，预览与导出永远同步，不再各自维护一份。
+        no_start = VE._NO_LINE_START
+        no_end = VE._NO_LINE_END
         units = []
         for u in raw:
             if units and u != "\n" and len(u) == 1 and u in no_start:
