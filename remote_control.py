@@ -541,7 +541,8 @@ def _cmd_snapshot(wb, args):
     except Exception as e:
         return False, "视频导出模块不可用: %s" % e, None
     try:
-        arr = VE.compose_frame(wb.proj, wb._t, wb._sources.get)
+        arr = VE.compose_frame(wb.proj, wb._t, wb._sources.get,
+                               aid=getattr(wb, "_cur_aid", None))
     except Exception as e:
         return False, "合成失败: %s" % e, None
     try:

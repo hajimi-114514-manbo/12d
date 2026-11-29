@@ -4090,7 +4090,15 @@ class VideoWorkbench(QWidget):
             msg = ("%s（%dms，仅导出视频；背景片段边界自动过渡）"
                    % (p["name"], int(p["duration_ms"] or 600)))
         elif kind == BT.KIND_NONE:
-            self.proj.pop("bg_transition", None)
+            # v3.7.8 修复：这里原来是 pop("bg_transition")，于是
+            # bg_transition.config() 会回退去读老字段 transition.video_kind，
+            # 导出**仍然按交叉渐变过渡**（实测 pop 后 config 返回
+            # ('crossfade', 0.3)）；而且「关」卡片永远打不上勾，用户点了
+            # 没有任何反馈。改为显式写 kind="none"：config() 遇 none 返回
+            # None（导出零介入），同时把「明确关闭」的意图持久化下来。
+            self.proj["bg_transition"] = {"kind": BT.KIND_NONE,
+                                          "duration_ms": int(BT.DEFAULT_MS),
+                                          "at": "clip"}
             msg = "背景转场已关闭（硬切）"
         else:
             cur = BT.config(self.proj)
@@ -4887,7 +4895,8 @@ class VideoWorkbench(QWidget):
             pass
 
     def seek(self, t):
-        self._t = float(max(0.0, min(t, V.project_duration(self.proj))))
+        self._t = float(max(0.0, min(
+            t, V.project_duration(self.proj, getattr(self, "_cur_aid", None)))))
         self.timeline.set_time(self._t)
         self.render_frame(self._t)
         self._update_transport()
@@ -4910,9 +4919,11 @@ class VideoWorkbench(QWidget):
         try:
             step = 1.0 / float(self.proj["fps"])
             nt = self._t + step
-            if nt >= V.project_duration(self.proj):
+            _dur = V.project_duration(self.proj,
+                                      getattr(self, "_cur_aid", None))
+            if nt >= _dur:
                 self.stop_play()
-                self.seek(V.project_duration(self.proj))
+                self.seek(_dur)
                 return
             self._t = nt
             self.timeline.set_time(nt)
@@ -4988,9 +4999,11 @@ class VideoWorkbench(QWidget):
         if self._playing:
             self.stop_play()
         else:
-            if V.project_duration(self.proj) <= 0:
+            _dur = V.project_duration(self.proj,
+                                      getattr(self, "_cur_aid", None))
+            if _dur <= 0:
                 return
-            if self._t >= V.project_duration(self.proj) - 1e-6:
+            if self._t >= _dur - 1e-6:
                 self.seek(0.0)
             self._playing = True
             self.btn_play.setIcon(FluentIcon.PAUSE.icon())
@@ -5006,7 +5019,7 @@ class VideoWorkbench(QWidget):
         self._stop_mix()
 
     def _update_transport(self):
-        dur = V.project_duration(self.proj)
+        dur = V.project_duration(self.proj, getattr(self, "_cur_aid", None))
         self.time_lbl.setText("%s / %s" % (fmt_time(self._t), fmt_time(dur)))
         self.sld_pos.setValue(int(round(self._t / dur * 1000)) if dur > 0 else 0)
         self.dur_lbl.setText("总时长：%s" % fmt_time(dur))
@@ -5072,7 +5085,8 @@ class VideoWorkbench(QWidget):
         def work():
             with contextlib.suppress(Exception):
                 import video_export as _VE
-                buf = _VE.mix_audio(self.proj, 44100)
+                buf = _VE.mix_audio(self.proj, 44100,
+                                    getattr(self, "_cur_aid", None))
                 if buf is not None and len(buf) > 0:
                     p = os.path.join(self._mix_cache_dir(), "mix_%s.wav" % fp)
                     _VE.write_wav(p, buf, 44100)
@@ -5521,7 +5535,8 @@ class VideoWorkbench(QWidget):
             if kind == "srt":
                 ok, msg, n = VE.export_srt(self.proj, path, aid=aid)
             else:
-                ok, msg, real = VE.export_audio_only(self.proj, path)
+                ok, msg, real = VE.export_audio_only(
+                    self.proj, path, aid=getattr(self, "_cur_aid", None))
                 path = real
         except Exception as e:
             ok, msg = False, "导出失败：%s" % e
@@ -5609,6 +5624,7 @@ class VideoWorkbench(QWidget):
                                                    fps=fps, workers=workers,
                                                    l2d_animate=self._export_animate,
                                                    codec=codec,
+                                                   aid=getattr(self, "_cur_aid", None),
                                                    parent=self)
         self._export_worker.progress.connect(self._export_progress)
         self._export_worker.done.connect(self._export_done)

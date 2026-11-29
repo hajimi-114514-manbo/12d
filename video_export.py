@@ -1632,12 +1632,33 @@ def _bg_layer_xform(proj, clip, t, src_get, H, W, tr, aid, dx=0.0, dy=0.0,
     return np.ascontiguousarray(out), valid
 
 
-def _compose_bg_motion(canvas, proj, t, aid, tr, mo, src_get, H, W):
+def _bg_layer_filtered(layer, layer_fx):
+    """把一层（uint8 RGB）过一遍滤镜链，返回 float32（已裁到 0..255）。
+
+    v3.7.6：滤镜分层路径下的转场要用 —— 两层**各自**过滤镜链再混合，
+    结果才等于「单层画面过滤镜」，转场期间色彩不会跳变。
+    """
+    if layer is None:
+        return None
+    if layer_fx is None:
+        return layer.astype(np.float32)
+    out = layer.astype(np.float32)
+    layer_fx(out)
+    np.clip(out, 0, 255, out=out)
+    return out
+
+
+def _compose_bg_motion(canvas, proj, t, aid, tr, mo, src_get, H, W,
+                       layer_fx=None):
     """按 motion() 指令组装背景两层（v3.7.2）。
 
     支持：交叉渐变 / 渐变黑场 / 左·右·底滑入 / 推拉 / 模糊 / 冲击波。
     两层各按自己的 alpha/位移/缩放/模糊画好，再按 alpha 叠起来。
     返回 True=已接管背景层，False=没做成（调用方回落原路径）。
+
+    v3.7.6 `layer_fx`：可选的「单层滤镜回调」（接收 float32 RGB 数组就地
+    修改）。滤镜分层路径（有 setTransform 时）传它进来，让这里的五种
+    转场在滤镜路径下同样成立，且两层用的是同一条滤镜链。
     """
     import bg_transition as BT
     wins = BT.plan(proj, aid)
@@ -1662,7 +1683,16 @@ def _compose_bg_motion(canvas, proj, t, aid, tr, mo, src_get, H, W):
                                      mo["b_dx"], mo["b_dy"], mo["b_scale"],
                                      mo["b_blur"])
     if A is None and B is None:
+        # v3.7.6 真 bug 修复：黑场正中（raw=0.5）两层权重同时为 0 —— 这一帧
+        # 本来就该是**全黑**。旧实现直接 return False，调用方回落到「原样
+        # 直贴新背景」，于是黑场正中闪一下满亮（实测 92.1s 帧均值 133.0，
+        # 两侧是 52.1 / 71.9）。黑场类型自己接管，涂黑返回。
+        if str(mo.get("kind") or "") == BT.KIND_BLACK:
+            canvas[...] = 0
+            return True
         return False
+    A = _bg_layer_filtered(A, layer_fx)
+    B = _bg_layer_filtered(B, layer_fx)
     if A is None:
         # 只有新层：按 alpha 与「有效区域」压暗（外部保持黑）
         canvas[...] = (B.astype(np.float32) * mo["b_alpha"]).astype(np.uint8)
@@ -1712,6 +1742,10 @@ def _draw_bg_transition(canvas, proj, t, aid, tr, bg_tr, src_get, H, W):
     A = _bg_layer(proj, pc, t, src_get, H, W, tr, aid) if wp > 1e-6 else None
     B = _bg_layer(proj, nc, t, src_get, H, W, tr, aid) if wn > 1e-6 else None
     if A is None and B is None:
+        # v3.7.6：黑场正中（wp=wn=0）本来就该全黑，别回落成「原样直贴」
+        if kind == BT.KIND_BLACK:
+            canvas[...] = 0
+            return True
         return False
     # v3.7.1 修：单层可用时**也要乘自己的权重**（原来直接返回该层，导致
     # 黑场淡出段/淡入段亮度恒定不变，只剩中点一帧全黑——实测 91.7~92.0
@@ -2059,8 +2093,12 @@ def _lip_seq_for(proj, clip, aid=None, track=None):
         sig.append((str(vc.get("id") or ""), round(offset, 3),
                     str(vc.get("path") or "")))
 
-    key = (cid, mode, round(start, 3), round(dur, 3), round(gain, 3),
-           round(fps, 3), round(src_in, 3), tuple(sig))
+    # v3.7.7：key 里带幕标识。多幕工程的语音 id 是「本幕 dialogue 的序号」
+    # （vc:0/vc:1…），两幕的 id 会撞；旧 key 不含 aid，同 id + 同 offset +
+    # 同素材路径时可能吃到另一幕烘焙的包络（实测威胁很小但不该存在）。
+    key = ((str(aid) if aid else ""), cid, mode, round(start, 3),
+           round(dur, 3), round(gain, 3), round(fps, 3), round(src_in, 3),
+           tuple(sig))
     cache = _LIP_SEQ_CACHE
     hit = cache.get(key)
     if hit is not None:
@@ -2357,30 +2395,54 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         # v3.7.1 背景转场（滤镜分层路径）：窗口内背景层要混「旧+新」两层。
         # 做法与无滤镜路径一致，但两帧都要**各自过一遍 bg 滤镜链**再混合
         # ——否则旧画面没滤镜、新画面有滤镜，交叉期间会看到色彩跳变。
-        bg_tr_layers = None
-        if bg_tr is not None:
-            try:
-                import bg_transition as BT
-                for (t0, t1, pc, nc) in BT.plan(proj, aid):
-                    if t0 - 1e-9 <= t <= t1 + 1e-9:
-                        A = _bg_layer(proj, pc, t, src_get, H, W, tr, aid) \
-                            if bg_tr[1] > 1e-6 else None
-                        B = _bg_layer(proj, nc, t, src_get, H, W, tr, aid) \
-                            if bg_tr[2] > 1e-6 else None
-                        bg_tr_layers = (A, B)
-                        break
-            except Exception:
-                bg_tr_layers = None
+        # v3.7.6：改成**惰性**计算（原来在这里无条件算两层，与下面
+        # _bg_pass 里的 motion 组装重复取帧）。tr 也不再沿用循环残留值。
+        _lay = {}
+
+        def _bg_tr_layers():
+            if "v" in _lay:
+                return _lay["v"]
+            v = None
+            if bg_tr is not None:
+                try:
+                    import bg_transition as BT
+                    for (t0, t1, pc, nc) in BT.plan(proj, aid):
+                        if t0 - 1e-9 <= t <= t1 + 1e-9:
+                            v = (_bg_layer(proj, pc, t, src_get, H, W,
+                                           None, aid)
+                                 if bg_tr[1] > 1e-6 else None,
+                                 _bg_layer(proj, nc, t, src_get, H, W,
+                                           None, aid)
+                                 if bg_tr[2] > 1e-6 else None)
+                            break
+                except Exception:
+                    v = None
+            _lay["v"] = v
+            return v
         bg_fx = fx_map.get("bg-main") or fx_map.get("bg")
         fig_fx = None
         for k, v in fx_map.items():
             if k.startswith("fig"): fig_fx = v
 
         def _bg_pass():
-            # v3.7.1 背景转场优先：窗口内不查缓存（两层混合结果逐帧不同，
+            # v3.7.6 真 bug 修复：有 motion 指令时优先走 _compose_bg_motion。
+            # 旧实现只会按 (wp, wn) 做线性混合，于是**滑入/推拉/模糊/冲击波
+            # 在滤镜分层路径里全被退化成交叉渐变**（实测 slide fx 与 nofx
+            # 逐帧均差 28~53、差异像素 190 万+；blur 丢模糊、shockwave 丢
+            # 放大压暗）。这里把单层滤镜回调传进去，两层各自过滤镜链再混，
+            # 色彩与「单层画面过滤镜」一致，转场期间不跳变。
+            if bg_mo is not None:
+                def _layer_fx(arr):
+                    if bg_fx:
+                        _fx_chain(arr, bg_fx, ctx)
+                if _compose_bg_motion(canvas, proj, t, aid, None, bg_mo,
+                                      src_get, H, W, layer_fx=_layer_fx):
+                    return
+            # v3.7.1 背景转场回落：窗口内不查缓存（两层混合结果逐帧不同，
             # 缓存键也表达不了），直接把两层各自过滤镜再按权重混。
-            if bg_tr_layers is not None:
-                A, B = bg_tr_layers
+            layers0 = _bg_tr_layers()
+            if layers0 is not None:
+                A, B = layers0
                 kind, wp, wn = bg_tr
                 layers = []
                 for L in (A, B):
@@ -2767,7 +2829,7 @@ def _fade_env(n, sr, fade_in, fade_out):
     return env
 
 
-def mix_audio(proj, sr=44100):
+def mix_audio(proj, sr=44100, aid=None):
     """整工程混音 -> int16 ndarray（时长=project_duration）。无音频返回 None。
 
     **每个 clip 只取它自己那一段**（v3.6.1 修 BGM 串音）：
@@ -2780,13 +2842,16 @@ def mix_audio(proj, sr=44100):
     配音轨的 clip.dur 可能比真实 wav 短（实测 75%~91%），照它切片会把
     每句话的尾巴切掉；而 voice.dur 是合成后实测的，与口型取包络同源。
     """
-    dur = V.project_duration(proj)
+    dur = V.project_duration(proj, aid)
     if dur <= 0: return None
     total = int(dur * sr) + sr // 2
     buf = np.zeros(total, np.int16)
     any_a = False
-    vdur_map = _voice_dur_map(proj)
-    for tr in proj.get("tracks", []):
+    vdur_map = _voice_dur_map(proj, aid)
+    # v3.7.7 多幕修复：原来直接遍历 proj["tracks"]（v2 多幕工程顶层没有
+    # tracks -> 空列表 -> 整条音轨静默丢失）。改为按当前幕取轨（aid=None
+    # 时与旧版完全一致）。
+    for tr in V._tracks_of(proj, aid):
         if tr.get("hidden"):          # 隐藏轨不参与混音（与画面一致）
             continue
         for c in (tr.get("clips") or []):
@@ -2879,7 +2944,7 @@ def write_wav(path, samples, sr=44100):
 
 
 # ---------------- 仅音轨导出 / SRT 字幕导出（v3.6.2） ----------------
-def export_audio_only(proj, path, sr=44100, fmt=None):
+def export_audio_only(proj, path, sr=44100, fmt=None, aid=None):
     """只导出整工程混音，不做任何视频合成。
 
     复用 mix_audio()（已按 clip 语义切片、修过 BGM 串音），所以产物与
@@ -2891,7 +2956,7 @@ def export_audio_only(proj, path, sr=44100, fmt=None):
 
     返回 (ok, msg, real_path)。无音频轨时 ok=False，不产出空文件。
     """
-    samples = mix_audio(proj, sr=sr)
+    samples = mix_audio(proj, sr=sr, aid=aid)
     if samples is None or not len(samples): return False, "工程里没有可用的音频轨（或全部静音）", path
     ext = os.path.splitext(str(path))[1].lower()
     want = (fmt or ext.lstrip(".") or "wav").lower()
@@ -3221,10 +3286,14 @@ try:
 
         def __init__(self, proj, out_path, preview_scale=1.0, fps=None,
                      quality=None, workers=None, l2d_animate=None, parent=None,
-                     codec=None):
+                     codec=None, aid=None):
             super().__init__(parent)
             self.proj = proj
             self.path = out_path
+            # v3.7.7 多幕：导出**当前幕**（与预览一致）。vid=None/单幕工程
+            # 与旧版逐位一致；多幕工程原来恒按第一幕导出（时长、画面、
+            # 混音全部取第一幕，且在第二幕点导出还是第一幕的画面）。
+            self.aid = aid
             self.scale = float(preview_scale)
             # v3.5.8 导出参数（剪映式）：fps=None 跟工程帧率；否则按新帧率
             # 采样（帧数=时长×fps，t=i/fps 照常取时间线时刻，快放/慢放感
@@ -3271,7 +3340,7 @@ try:
                 sm = _TLS.sm = SourceManager()
                 with _TLS_LOCK:
                     _TLS_SMS.append(sm)
-            return compose_frame(self.proj, t, sm.get)
+            return compose_frame(self.proj, t, sm.get, aid=self.aid)
 
         def run(self):
             import cv2
@@ -3287,7 +3356,8 @@ try:
                 W = max(2, int(round(self.proj["width"] * self.scale)) & ~1)
                 H = max(2, int(round(self.proj["height"] * self.scale)) & ~1)
                 fps = self.fps_override or float(self.proj["fps"])
-                n = max(1, int(round(V.project_duration(self.proj) * fps)))
+                n = max(1, int(round(
+                    V.project_duration(self.proj, self.aid) * fps)))
                 vw = cv2.VideoWriter(self.path,
                                      cv2.VideoWriter_fourcc(
                                          *_pick_video_codec(self.codec)),
@@ -3312,7 +3382,7 @@ try:
                 nxt = 0
                 written = 0
                 # 方案 A：立绘边界交叉淡入（写循环里顺序执行，见 fig_blend_plan）
-                blend_plan = fig_blend_plan(self.proj, fps, n)
+                blend_plan = fig_blend_plan(self.proj, fps, n, self.aid)
                 prev_out = None
                 # ---- v3.7.5 编码与合成**重叠** ----
                 # 原来编码（vw.write）在写循环里**同步**做，编码耗时
@@ -3365,7 +3435,7 @@ try:
                 # `mix_audio(...) if self.scale >= 1.0 else None`，导致所有
                 # 非「跟工程」档位（720p/540p/480p）导出**静默无声**——
                 # 混音与画面缩放毫无关系，缩放只影响编码分辨率。
-                audio = mix_audio(self.proj)
+                audio = mix_audio(self.proj, 44100, self.aid)
                 if audio is None or not np.any(audio):
                     self.done.emit(True, self.path)
                     return

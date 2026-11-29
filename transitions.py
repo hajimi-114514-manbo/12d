@@ -175,8 +175,13 @@ def to_proj_transition(name):
     """预设名 -> 写入 proj["transition"] 的 dict；无效名返回 None。
 
     「无转场」返回 {"name":..., "enter":"", "exit":"", "duration_ms":0}
-    （导出据此不插 setTransition）。引擎表里没有的预设也返回带
-    available=False 的项，由导出侧决定退回默认。"""
+    （导出据此不插 setTransition）。
+
+    v3.7.9：不再把 available 写进工程 —— 它是 catalog() 里的派生字段
+    （由 enter/exit 是否在引擎动画表内当场算出），不属于工程数据。
+    写进去的后果是「保存前有、sanitize 重开后没有」，工程往返比对不一致
+    （实测 3.1 转场页保存/重开比对：available 单边存在）。全仓无一处读
+    proj["transition"]["available"]，删掉不影响置灰判定（UI 用 catalog）。"""
     p = by_name(name)
     if p is None: return None
     return {
@@ -186,7 +191,6 @@ def to_proj_transition(name):
         "duration_ms": int(p["duration_ms"]),
         "video_kind": p["video_kind"],
         "slide_dir": p["slide_dir"],
-        "available": bool(p["available"]),
     }
 
 

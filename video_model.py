@@ -1006,7 +1006,11 @@ def _sanitize_bg_transition(raw):
     if not isinstance(raw, dict):
         return None
     kind = str(raw.get("kind") or "").strip().lower()
-    if kind not in ("crossfade", "black", "slide", "zoom", "blur",
+    # v3.7.8：允许 "none" 落盘。UI 的「背景转场：关」现在写的是
+    # {"kind":"none"}（而不是删键），这里若把它当脏值丢掉，键会消失，
+    # 于是 bg_transition.config() 又回退去读 transition.video_kind，
+    # 「关掉转场」保存重开后就变成「又开了交叉渐变」。
+    if kind not in ("none", "crossfade", "black", "slide", "zoom", "blur",
                     "shockwave"):
         return None
     try:
