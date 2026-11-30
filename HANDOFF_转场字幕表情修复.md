@@ -384,6 +384,7 @@ if isinstance(g, dict) and ("BGM" in name or "音乐" in name):
 | `ui34b.py` | 3.4 转场时长 SpinBox 六组场景（回显/覆盖/预设优先/钳位/落盘往返） | `ui34b_result.txt`（0 失败） |
 | `sub_layout_fp.py` | 全工程台词断行指纹导出（改动前后逐条 diff） | `sub_fp_before.json` / `sub_fp_after.json`（diff 0） |
 | `scan_jp_kind.py` | 日文禁则边界样本扫描（178 例） | 违规 0 例 |
+| `ui311.py` | v3.7.11 素材面板：滤镜/转场页去左侧分类列表 + 卡片铺满 + 转场时长行整宽 + 逐张点击 + 保存重开；同脚本可在 HEAD 工作树跑一遍做基线 diff（`MST_ROOT`/`MST_OUT`/`MST_TAG` 三个环境变量） | `ui311_after.json`（0 失败）/ `ui311_base.json`（8 失败＝预期改动点） |
 
 **C. 回归怎么跑**（重要，直接 `pytest tests` 会崩）：
 
@@ -410,3 +411,38 @@ d:\Python312\python.exe <temp>\run_each.py
 ---
 
 *文档结束。当前工作区除 `templates/webgal/网页端AI提示词包.md`（无关改动）与垃圾文件 `_tmp_diff_small.txt` 外干净。*
+
+## 八、v3.7.11：素材面板「滤镜 / 转场」页去掉左侧分类列表
+
+### 8.1 需求与边界
+
+- 滤镜页、转场页**只要右侧卡片区**，左侧分类列表（滤镜 17 项 + 「全部」、转场 9 项）整列移除，卡片区占满面板宽度。
+- **只改这两页**：背景 / 立绘（角色）/ 语音（音频）/ 模板 / 文本页的树列、内边距、卡片宽度一律保持原样。
+- 不改任何取数与应用逻辑（`_apply_film_filter` / `_apply_transition` / `_apply_bg_transition` / `_apply_bgm_fade` 未动）。
+
+### 8.2 实现要点（`video_workbench.py`）
+
+| 位置 | 改动 |
+|---|---|
+| `_apply_tree_visibility()` | 新增：按 `self._asset_tab` 隐藏 `tree_host`；`filter`/`transition` 额外把内容区左内边距 8→0（文本页本来就无树，但保留 8px，属本次刻意区别对待）；隐藏后 `updateGeometry()` + `asset_flow.invalidate()` 强制重排 |
+| `_rebuild_tree()` | 滤镜/转场页直接返回，不建树项（树列隐藏后 `_tree_sel` 残留也一并清空） |
+| `_rebuild_filter_cards()` / `_rebuild_transition_cards()` | 不再按 `sel` 过滤，卡片全量按原分类顺序连续排列（不加分组标题）；末尾调用 `_fit_asset_card_widths()` |
+| `_fit_asset_card_widths()`（新增） | 最小卡宽 168，列数 = `avail // (168 + gap)`，卡宽 = `avail // cols - gap`；只处理 `_TemplateCard`，`_FullWidthRow` 自己跟随宽度 |
+| 同函数末尾 | `lay.setGeometry(self.asset_host.rect())` + `host.updateGeometry()`。**关键**：页面重建后 FlowLayout 几何可能还是 `0×0`（host 尚未 resize），`_doLayout` 会误判「每张都超右边界」而排成一列巨卡，必须显式按内容区宽度重排一次 |
+| `eventFilter()`（新增分支） | `asset_host` 尺寸变化（拖分栏、树列显隐）→ 重新 `_fit_asset_card_widths()`；`QTimer.singleShot(0, ...)` 补一次，避免首帧尺寸未定 |
+| `_build_bg_transition_ms_row()` | 由固定宽度 `QFrame` 改为 `_FullWidthRow`，`setContentsMargins(0, 6, 0, 2)`、`setSpacing(8)`，随卡片区整宽；SpinBox 仍固定 150 宽 |
+
+### 8.3 验证（`ui311.py`，0 失败）
+
+- 滤镜页：`tree_host` 不可见、树项 0、内边距 0、卡片 17 张（= `_filter_presets()` 全量）、2 列 × 246px、`2×256 = 512 = avail`、宽度利用率 100%、横向溢出 0、17 张逐张点击均有 TOAST。
+- 转场页：树项 0、卡片 20 张（与改动前一致）、2 列铺满、20 张逐张点击有 TOAST 且每次恰好 1 张自身打勾（打勾总数恒为 3：转场 + BGM 淡入淡出 + 引擎原生）。
+- 转场时长行：`row_w=510 / host_w=512`、`row_y=0 / card_y=51`（间距 10，无空槽）、左缘与卡片对齐、SpinBox 仍 150 宽。
+- 保存重开：`transition.name`、`bg_transition.duration_ms=1234` 往返不丢，重开后 SpinBox 回显 1234、打勾状态正确、两页仍无分类树。
+- **基线 diff**（同一脚本跑 `git worktree add <temp>\base311 HEAD`）：media / audio / bg / template / text 五页的 `tree_visible / tree_items / card_count / host_w / margin_left / cols / rows / overflow` **全等**；仅 filter / transition 三处差异（树消失、树项 0、内边距 8→0）＝本次需求本身。
+- 回归：`run_each.py` 逐文件子进程 **26 通过 / 1 失败**，失败仍是 `test_render_thumb.py`（需真实素材库，见 3.6-b，非本轮引入）。
+- 像素级抽检：滤镜/转场页面板截图整行非背景像素占比 100%，右侧 0 留白（`output\v3711_filter.png` / `v3711_transition.png`）。
+
+### 8.4 遗留
+
+- 「滤镜页卡片按分类分组连续排列但不加分组标题」是本次取的简洁方案；若之后想加分组标题，需要另做分组容器，不能往 FlowLayout 里塞标题卡（会被当成普通卡片参与列宽计算）。
+- 面板宽度过窄（`avail <= 120`）时 `_fit_asset_card_widths()` 直接 return，保持 168 固定宽度并允许横向滚动，不会崩也不会裁切。

@@ -354,6 +354,35 @@ class _FullWidthCard(CardWidget):
             pass
 
 
+class _FullWidthRow(QFrame):
+    """铺满内容区宽度的一行控件（转场页顶部的「转场时长」）。
+
+    v3.7.11：原来这一行是 `QFrame` + `setFixedWidth(348)` 塞进 FlowLayout 的
+    （宽度按「跨两张 168px 卡片」硬算）。滤镜/转场页去掉左侧分类列表后卡片
+    区变宽，写死的 348 会独占一行、右边留半行空槽。改成和 `_FullWidthCard`
+    同款：宽度跟随 host，整行由 label + 输入框 + 提示组成，不留空位。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._host = None
+
+    def attach_host(self, host):
+        self._host = host
+
+    def sync_width(self):
+        h = self._host
+        if h is None:
+            return
+        try:
+            w = h.width()
+            if w <= 0:
+                return
+            self.setFixedWidth(max(120, w - 2))
+        except Exception:
+            pass
+
+
 class _RoleHeaderCard(_FullWidthCard):
     """角色页的角色标题卡：中文名 + 模型数，点击展开/收起该角色的模型。"""
 
@@ -1393,6 +1422,10 @@ class VideoWorkbench(QWidget):
         _ch = QVBoxLayout(self._content_host)
         _ch.setContentsMargins(8, 0, 0, 0)
         _ch.setSpacing(8)
+        # v3.7.11：树列隐藏时（滤镜/转场页）要把左侧 8px 内边距归零，
+        # 否则卡片区看着「贴不满」素材面板（见 _rebuild_tree）。
+        self._content_lay = _ch
+        self._content_margins = (8, 0, 0, 0)
         # 内容区标题行：左边标题、右边「导入模型」（角色页才出现）。
         # 参考产品里标题和动作按钮都在**内容区**，左树只有分类项。
         lh = QHBoxLayout()
@@ -2376,6 +2409,33 @@ class VideoWorkbench(QWidget):
         self._tree_items[key] = it
         return it
 
+    def _apply_tree_visibility(self):
+        """按当前页签决定左侧分类树是否显示（v3.7.11）。
+
+        滤镜页 / 转场页**不显示**分类树：这两页是用户明确要求「只保留
+        右侧卡片区」，树列隐藏后内容区随之占满整栏，同时把内容区左侧
+        8px 内边距归零，否则看着贴不满。文本页本来就没有分类树，但它的
+        表单需要保留原有 8px 内边距，因此不参与归零。其它页签（角色 /
+        音频 / 背景 / 特效）原样恢复。
+
+        返回 True 表示本页签没有分类树。
+        """
+        tab = self._asset_tab
+        no_tree = tab in ("text", "filter", "transition")
+        wide = tab in ("filter", "transition")
+        with contextlib.suppress(Exception):
+            self.tree_host.setVisible(not no_tree)
+        with contextlib.suppress(Exception):
+            m = self._content_margins
+            self._content_lay.setContentsMargins(
+                0 if wide else m[0], m[1], m[2], m[3])
+        # 树列显隐是宽度突变，布局必须重算，否则卡片列数停在旧值
+        with contextlib.suppress(Exception):
+            self._content_host.updateGeometry()
+        with contextlib.suppress(Exception):
+            self.asset_flow.invalidate()
+        return no_tree
+
     def _rebuild_tree(self):
         """按当前页签重建左侧分类树。
 
@@ -2388,11 +2448,18 @@ class VideoWorkbench(QWidget):
         """
         self._tree_clear()
         tab = self._asset_tab
+        # v3.7.11：滤镜页 / 转场页**不要**左侧分类列表（用户要求「只保留右侧
+        # 卡片区」）——整列隐藏，卡片区占满素材面板整宽；左内边距一并归零，
+        # 否则隐藏树列后会留下 8px 空边。文本页本来就没有分类概念（单页表单）。
+        _no_tree = self._apply_tree_visibility()
         if tab == "text":
             # 文本页没有分类概念（剧情编辑器是单页表单），树隐藏
-            self.tree_host.setVisible(False)
             return
-        self.tree_host.setVisible(True)
+        if _no_tree:
+            # 分类列表已取消：清掉可能残留的选中项，让卡片全量展示
+            # （历史状态 / 命令面板可能留下 filter/transition 的分类键）
+            self._tree_sel[tab] = None
+            return
         # 顶层「全部」：不选任何分类 = 显示该页签的所有内容
         self._tree_add("__all__", "全部",
                        on_click=lambda _w, s="__all__": self._tree_pick(s))
@@ -3006,6 +3073,69 @@ class VideoWorkbench(QWidget):
         self._asset_tab = was
 
     # ---------- 滤镜页 ----------
+    def _fit_asset_card_widths(self):
+        """滤镜页 / 转场页：卡片横向铺满可用宽度（v3.7.11）。
+
+        这两页去掉左侧分类列表后内容区变宽，若继续用写死的 168px 卡片，
+        右侧会空出大半列（视觉上像没生效）。这里按当前可用宽度重算列数，
+        再把卡片拉到「列宽 = (可用宽 - 间距×(列数-1)) / 列数」：
+
+          · 列数由最小卡宽 168 决定，所以永远不会横向溢出 / 被裁切；
+          · 面板变窄（拖分栏）时列数自动减少、卡宽收回，仍然不溢出；
+          · 只处理 `_TemplateCard`，整宽行（转场时长）由 `_FullWidthRow`
+            自己跟随宽度，不参与这里。
+
+        其它页签（角色/音频/背景/特效）布局不变，直接返回。
+        """
+        if self._asset_tab not in ("filter", "transition"):
+            return
+        lay = self.asset_flow
+        cs = []
+        with contextlib.suppress(Exception):
+            for i in range(lay.count()):
+                it = lay.itemAt(i)
+                w = it.widget() if it else None
+                if isinstance(w, _TemplateCard):
+                    cs.append(w)
+        if not cs:
+            return
+        host_w = int(self.asset_host.width())
+        gap = 10
+        with contextlib.suppress(Exception):
+            gap = int(lay.horizontalSpacing())
+        m = self.asset_flow.contentsMargins()
+        avail = host_w - m.left() - m.right()
+        if avail <= 120:
+            return
+        min_w = 168
+        # FlowLayout 折行判据是「x + 卡宽 + 间距 > 可用宽」，所以每列实际
+        # 占位是 (卡宽 + 间距)；按这个口径反算列数，保证既铺满又不折行。
+        cols = max(1, min(len(cs), avail // (min_w + gap)))
+        w = max(min_w, avail // cols - gap)
+        for c in cs:
+            if int(c.width()) != int(w):
+                with contextlib.suppress(Exception):
+                    c.setFixedSize(int(w), 148)
+        with contextlib.suppress(Exception):
+            lay.invalidate()
+        # 关键：页面重建后 FlowLayout 的几何可能还是 0×0（host 尚未 resize），
+        # 此时 _doLayout 会以为每张卡都超出右边界，把卡片排成一整列。这里
+        # 显式按内容区宽度重排一次，并让 host 重新上报尺寸（外层 ScrollArea
+        # 与 heightForWidth 会跟上），避免「一列巨卡 + 右侧大片空白」。
+        with contextlib.suppress(Exception):
+            rect = self.asset_host.rect()
+            if rect.width() > 0:
+                lay.setGeometry(rect)
+                self.asset_host.updateGeometry()
+
+    def _watch_asset_host_resize(self):
+        """让 asset_host 的尺寸变化触发卡片重排（只装一次）。"""
+        if getattr(self, "_asset_host_watched", False):
+            return
+        with contextlib.suppress(Exception):
+            self.asset_host.installEventFilter(self)
+            self._asset_host_watched = True
+
     def _rebuild_filter_cards(self):
         """滤镜页：列出画面滤镜预设（点卡片=应用到选中 clip / 整片）。
 
@@ -3013,16 +3143,19 @@ class VideoWorkbench(QWidget):
         WebGAL 的 setTransform 行；预览侧走 video_export 的合成。
         """
         presets = self._filter_presets()
-        sel = self._tree_selected()
-        if sel is not None and not any(p[0] == sel for p in presets):
-            sel = None
-            self._tree_sel["filter"] = None
+        # v3.7.11：本页不再有左侧分类列表（用户要求「只保留右侧卡片区」）——
+        # 卡片按 `_filter_presets()` 的原始顺序**全量**展示。取数逻辑与每张卡
+        # 的应用回调完全不变，只是不再有这个页签的分类筛选。
+        self._tree_sel["filter"] = None
         for name, desc, fn in presets:
-            if sel is not None and name != sel:
-                continue
             card = _TemplateCard(name, desc, fn, self.asset_host)
             self.asset_flow.addWidget(card)
         self.asset_empty.setVisible(False)
+        # v3.7.11：无分类列表后卡片区占满面板宽度——按当前宽度重算列数并拉伸
+        self._watch_asset_host_resize()
+        self._fit_asset_card_widths()
+        with contextlib.suppress(Exception):
+            QTimer.singleShot(0, self._fit_asset_card_widths)
 
     def _filter_presets(self):
         """滤镜预设表：(名字, 说明, 应用回调)。
@@ -3953,22 +4086,29 @@ class VideoWorkbench(QWidget):
             白名单里，范围 50~5000 与本控件完全一致。
         """
         lo, hi, dflt = self._bg_ms_bounds()
-        box = QFrame(self.asset_host)
-        # FlowLayout 按 sizeHint 排布，不给宽度会缩成一条；跨两张卡片的宽度
-        box.setFixedWidth(348)
+        # v3.7.11：本页去掉左侧分类列表后卡片区变宽，原来写死的 348px
+        # （按跨两张 168px 卡片算的）会独占一行、右边留半行空槽。改成
+        # `_FullWidthRow`：宽度跟随内容区，整行由 label + 输入框 + 提示组成。
+        box = _FullWidthRow(self.asset_host)
         lay = QHBoxLayout(box)
         lay.setContentsMargins(0, 6, 0, 2)
+        lay.setSpacing(8)
         lay.addWidget(StrongBodyLabel("转场时长", box))
         spin = TH.fix_spinbox(SpinBox(box))
         spin.setRange(lo, hi)
         spin.setSingleStep(50)
         spin.setValue(self._bg_transition_ms())
-        lay.addWidget(spin, 1)
+        # 不再横向拉伸：整行变宽后一个 300+px 的输入框很难看，固定 150 更稳
+        spin.setFixedWidth(150)
+        lay.addWidget(spin)
         tip = CaptionLabel("%d~%d ms　作用于背景转场" % (lo, hi), box)
         tip.setStyleSheet("color:%s;" % TH.t("text_dim"))
         lay.addWidget(tip)
+        lay.addStretch(1)
         spin.valueChanged.connect(self._on_bg_transition_ms)
         self.asset_flow.addWidget(box)
+        # 登记到 host：resize 时按内容区宽度同步（与 _FullWidthCard 同机制）
+        self.asset_host.register_card(box)
         self._bg_tr_spin = spin
         return box
 
@@ -4004,10 +4144,9 @@ class VideoWorkbench(QWidget):
         cur = (self.proj or {}).get("transition") or {}
         cur_name = str(cur.get("name") or "")
         cur_bg = BT.config(self.proj)          # (kind,秒) 或 None
-        sel = self._tree_selected()
-        if sel is not None and not any(p["name"] == sel for p in TR.catalog()):
-            sel = None
-            self._tree_sel["transition"] = None
+        # v3.7.11：本页不再有左侧分类列表（用户要求「只保留右侧卡片区」），
+        # 下面所有卡片一律全量展示；残留的分类选中项清掉，避免卡片被过滤。
+        self._tree_sel["transition"] = None
 
         # ---- v3.7.10（3.4）：转场时长（ms）可调，回显工程现值 ----
         self._build_bg_transition_ms_row()
@@ -4081,8 +4220,6 @@ class VideoWorkbench(QWidget):
 
         # ---- 引擎原生转场预设（仅 WebGAL；已在上面的块里给了视频侧入口）----
         for p in TR.catalog():
-            if sel is not None and p["name"] != sel:
-                continue
             title = p["name"]
             if cur_name and cur_name == p["name"]:
                 title = "✓ " + p["name"]
@@ -4092,6 +4229,11 @@ class VideoWorkbench(QWidget):
                 self.asset_host)
             self.asset_flow.addWidget(card)
         self.asset_empty.setVisible(False)
+        # v3.7.11：无分类列表后卡片区占满面板宽度——按当前宽度重算列数并拉伸
+        self._watch_asset_host_resize()
+        self._fit_asset_card_widths()
+        with contextlib.suppress(Exception):
+            QTimer.singleShot(0, self._fit_asset_card_widths)
 
     def _apply_bgm_fade(self, cfg):
         """设置 BGM 淡入淡出（v3.7.2）。cfg=None 表示关闭（删键）。
@@ -4834,6 +4976,11 @@ class VideoWorkbench(QWidget):
         if obj is getattr(self, "_badge_host", None) \
                 and ev.type() == QEvent.Resize:
             self._place_preview_badge()
+        # v3.7.11：滤镜页 / 转场页卡片随内容区宽度重算列宽（拖分栏也跟手）
+        if obj is getattr(self, "asset_host", None) \
+                and ev.type() == QEvent.Resize:
+            with contextlib.suppress(Exception):
+                self._fit_asset_card_widths()
         return super().eventFilter(obj, ev)
 
     def keyPressEvent(self, ev):
