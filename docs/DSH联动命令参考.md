@@ -519,7 +519,25 @@ layout 原样继承，动作与构图在切点前后连续。
 | 参数 | 说明 |
 |---|---|
 | list | `true` 列出全部 |
-| name | 转场名 |
+| name | 转场名（如「淡入淡出」「左侧滑入」，**同时写 WebGAL 与视频导出两侧**） |
+| kind | 直接设视频侧背景转场：`crossfade`（渐变）/ `black`（渐变黑场）/ `none`（关） |
+
+> v3.7.12 修复：原来本命令只写 `proj["transition"]`（WebGAL 侧），视频导出
+> 读的 `proj["bg_transition"]` 没动 —— 于是「联动设了转场，导出的视频没变」。
+> 现在 `name` 走工作台同款 `_apply_transition_effect`（两侧一起写）；只想改
+> 视频侧场景转场时用 `kind`，例如把场景改成渐变：
+> `{"cmd":"transition.set","args":{"kind":"crossfade"}}`
+
+### `bgm.fade`
+设置 BGM 淡入淡出（导出视频与「仅音轨」都生效；只作用于 BGM/音乐轨，不碰配音）。
+
+| 参数 | 说明 |
+|---|---|
+| fade_in | 淡入毫秒（默认 2000，0~10000） |
+| fade_out | 淡出毫秒（默认 2000，0~10000） |
+| enable | `false` 关闭（删掉配置，回到直接切入切出） |
+
+例：`{"cmd":"bgm.fade","args":{"fade_in":2000,"fade_out":2000}}`
 
 ---
 

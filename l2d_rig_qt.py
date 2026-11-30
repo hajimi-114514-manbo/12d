@@ -89,6 +89,31 @@ def _dsh_port():
         return 8765
 
 
+def _dsh_memo_path():
+    """DSH 联动开关的记忆文件（与 ui_theme.json 同目录）。"""
+    return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
+                        "MuppetStudio", "dsh_link.json")
+
+
+def _dsh_memo(on):
+    """记录联动开关状态（容错：写不了就忽略，功能不受影响）。"""
+    try:
+        p = _dsh_memo_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf8") as f:
+            json.dump({"on": bool(on)}, f)
+    except Exception:
+        pass
+
+
+def _dsh_memo_read():
+    try:
+        with open(_dsh_memo_path(), encoding="utf8") as f:
+            return bool(json.load(f).get("on"))
+    except Exception:
+        return False          # 没有记录 = 默认不自动开（保守）
+
+
 def _current_video_wb():
     """最近打开的视频窗工作台（DSH 联动的接管对象）。"""
     for _win, wb in reversed(_VIDEO_WINS):
@@ -2265,23 +2290,52 @@ class AssetMenuMixin:
             TOAST.toast_warn(self, "语音外置目录", "打开失败：%s" % e, duration=4000)
 
     def _dsh_link_toggle(self):
-        """切换 DSH 联动：开启则接管当前视频窗工作台，关闭则停服务。"""
+        """切换 DSH 联动：开启则接管当前视频窗工作台，关闭则停服务。
+
+        v3.7.16：开关状态持久化（%APPDATA%/MuppetStudio/dsh_link.json）——
+        每次会话都要重新点一遍很烦；且**工程加载完成**时若记忆为开，自动
+        重启服务接管新工程（见 video_workbench.load_dir 完成信号的处理）。
+        """
         if RC is None:
             TOAST.toast_warn(self, "DSH 联动", "remote_control 模块缺失，无法开启", duration=3500)
             return
         if _dsh_running():
             RC.stop()
+            _dsh_memo(False)
             TOAST.toast_info(self, "DSH 联动", "已关闭远程命令通道", duration=2000)
             return
         wb = _current_video_wb()
         if wb is None:
-            TOAST.toast_warn(self, "DSH 联动", "请先打开视频工程")
+            TOAST.toast_warn(self, "DSH 联动", "请先打开视频工程", duration=3500)
             return
         try:
             port = RC.start(wb)
+            _dsh_memo(True)
             TOAST.toast_ok(self, "DSH 联动", "远程命令通道已开启：127.0.0.1:%d（POST /cmd，仅本机）" % port, duration=3500)
         except Exception as e:
             TOAST.toast_err(self, "DSH 联动", "启动失败：%s" % e, duration=4000)
+
+    def _dsh_link_resume(self):
+        """工程加载后若联动记忆为开（或服务还活着），把服务重新接到当前工作台。
+
+        v3.7.16：服务本身是进程级单例，关闭工作台/重新加载工程后 _WB 还指向
+        旧工作台 —— 命令会打到失效对象上。这里无条件重新 start（幂等），
+        保证联动永远接管「最近打开的视频窗」。
+        """
+        if RC is None:
+            return
+        try:
+            wb = _current_video_wb()
+            if wb is None:
+                return
+            if _dsh_running():
+                RC.stop()          # 重接前先停，_WB 换新
+            if not _dsh_memo_read():
+                return             # 用户上次明确关了联动：不自动开
+            RC.start(wb)
+            _dsh_memo(True)
+        except Exception:
+            pass                   # 自动恢复失败不打扰（菜单里可手动开）
 
     def _add_asset_action(self, a, done, menu=None):
         """往指定菜单加一条资产项：已装显示 ✔+占用，未装显示 ⬇+体积并可点击下载；

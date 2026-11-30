@@ -1676,17 +1676,79 @@ def _cmd_stage_effect(wb, args):
 
 
 def _cmd_transition_set(wb, args):
-    """设全片转场。args: name（预设名）/ list=true 列出。"""
+    """设全片转场。args: name（预设名）/ list=true 列出。
+
+    v3.7.12 修复：原来调 wb._apply_transition() —— 那**只写**
+    proj["transition"]（WebGAL 引擎侧），视频导出的 proj["bg_transition"]
+    根本没动。所以通过 DSH 联动设转场后，游戏里变了、导出的视频没变，
+    用户以为「转场没生效」。改成调 UI 卡片同款 _apply_transition_effect()，
+    一次同时写两侧，一个选择两边一致。
+
+    另外支持 args["kind"]=crossfade|none 直接设背景渐变转场（视频侧），
+    满足「把场景转场改成渐变」这种不需要引擎动画的场景。
+    """
     import transitions as TR
     if args.get("list"):
         return True, "共 %d 个转场" % len(TR.catalog()), {
             "transitions": TR.catalog()}
+    # 直接指定视频侧背景转场类型（crossfade=渐变 / none=关）
+    kind = str(args.get("kind") or "").strip().lower()
+    if kind in ("crossfade", "none"):
+        apply = getattr(wb, "_apply_bg_transition", None)
+        if not callable(apply):
+            return False, "工作台不支持背景转场设置", None
+        apply(kind)
+        from PySide6.QtWidgets import QApplication
+        QApplication.processEvents()
+        return True, "已设背景转场「%s」" % kind, {"kind": kind,
+                                             "bg_transition": wb.proj.get("bg_transition")}
     name = str(args.get("name") or "")
-    if not name: return False, "需要 name（传 list=true 可查看）", None
-    wb._apply_transition(name)
+    if not name: return False, "需要 name 或 kind（传 list=true 可查看）", None
+    # UI 卡片同款：WebGAL + 视频侧一次写全
+    apply = getattr(wb, "_apply_transition_effect", None)
+    if callable(apply):
+        apply(name)
+    else:
+        wb._apply_transition(name)   # 老版本工作台兜底
     from PySide6.QtWidgets import QApplication
     QApplication.processEvents()
-    return True, "已设转场「%s」" % name, {"name": name}
+    return True, "已设转场「%s」" % name, {
+        "name": name,
+        "transition": wb.proj.get("transition"),
+        "bg_transition": wb.proj.get("bg_transition")}
+
+
+def _cmd_bgm_fade(wb, args):
+    """设 BGM 淡入/淡出（**两键独立**，v3.7.16 拆分）。
+
+    args（任一给才改对应那头，未给的保持原值）：
+      fade_in   淡入毫秒（0 = 关掉淡入）
+      fade_out  淡出毫秒（0 = 关掉淡出）
+      enable=false  整体关闭（两头都删）
+    """
+    if args.get("enable") is False:
+        cfg = {}
+        msg = "BGM 淡入/淡出已整体关闭"
+    else:
+        def _ms(k):
+            try:
+                return max(0, min(10000, int(float(args.get(k)))))
+            except (TypeError, ValueError):
+                return None
+        fi = _ms("fade_in")
+        fo = _ms("fade_out")
+        if fi is None and fo is None:
+            return False, "需要 fade_in 或 fade_out（毫秒）", None
+        cfg = {}
+        if fi is not None: cfg["fade_in"] = fi
+        if fo is not None: cfg["fade_out"] = fo
+    apply = getattr(wb, "_apply_bgm_fade", None)
+    if not callable(apply):
+        return False, "工作台不支持 BGM 淡入淡出设置", None
+    apply(cfg)
+    from PySide6.QtWidgets import QApplication
+    QApplication.processEvents()
+    return True, "已更新 BGM 淡入/淡出", {"bgm_fade": wb.proj.get("bgm_fade")}
 
 
 def _cmd_export_run(wb, args):
@@ -1724,10 +1786,19 @@ def _cmd_export_run(wb, args):
 
 
 def _cmd_project_save(wb, args):
-    """保存工程。args: path（可选，另存为）。"""
+    """保存工程。args: path（可选，另存为）/ force（强制覆盖磁盘较新时也存）。
+
+    v3.7.16：默认**不会**覆盖比内存新的磁盘文件（用户报「project.save 会把
+    内存里的旧状态写回磁盘覆盖我的修改」）。要强存传 force=true。
+    """
     try:
-        if args.get("path"): wb.save_as(str(args["path"]))
-        else: wb.save_project()
+        if args.get("path"):
+            wb.save_as(str(args["path"]))
+        else:
+            ok = wb.save_project(force=bool(args.get("force")))
+            if not ok:
+                return False, "保存被拒绝：磁盘文件比内存新（已被外部修改）。" \
+                              "确认要覆盖请传 force=true", None
     except Exception as e:
         return False, "保存失败: %s" % e, None
     return True, "已保存", {"dir": getattr(wb, "proj_dir", None)}
@@ -1817,6 +1888,7 @@ _HANDLERS = {
     "film.filter": _cmd_film_filter,
     "stage.effect": _cmd_stage_effect,
     "transition.set": _cmd_transition_set,
+    "bgm.fade": _cmd_bgm_fade,
     "export.run": _cmd_export_run,
     "project.save": _cmd_project_save,
     "history.do": _cmd_history,

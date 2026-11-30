@@ -149,7 +149,230 @@
 
 ---
 
+### 2.10 BGM 淡入淡出拆分 + 同曲接缝不淡 + 保存防覆盖（v3.7.16）
+
+用户指出三个真问题，全部已修：
+
+**① 淡入淡出作用于整条 BGM 不好 -> 拆成两个独立开关**
+- UI：转场页拆成「BGM 淡入」与「BGM 淡出」两组卡片（2s / 0.8s / 关），互不影响
+- 数据：proj[bgm_fade] 的 fade_in / fade_out **各自独立**求值
+- 关键修正：旧实现是「clip 有任一 fade 键就整对覆盖轨道，轨道有就整对
+  覆盖工程级」—— 一头被脏值锁死时**另一头也跟着被覆盖**。现在每头独立
+  取值链：clip 头 -> 轨道头 -> 工程级头（只覆盖同一头）
+
+**② 同曲接缝处不该有淡变（用户原话：曲子中间会突然变轻再变响）**
+- 工程级 fade 语义改为：**同一首曲子的首段才淡入、末段才淡出**，中间接缝不淡
+- 判定依据：素材路径相同 = 同一首歌（实测 10_Kandou 切 4 段、21_Enjoy 切 2 段）
+- 实测：10_Kandou 四段 -> bgm_2 in=2s / bgm_5 out=2s / 中间两段 0；
+  21_Enjoy -> bgm_8 in=2s / bgm_9 out=2s / 接缝 0
+- 端到端：53.75s->54.00s RMS 60.5->15.1（曲末淡出）；92s 接缝处无淡变
+
+**③ 写 {fade_in:0, fade_out:0} 关不掉（被 sanitize 当「未设置」丢掉）**
+- _sanitize_bgm_fade 改口径：**键存在就保留**（0 = 明确关闭）；只有整个 dict
+  没有 fade 键才当未设置（None，老工程零 diff）
+- 顺带清了工程里 12 处 clip 级 1ms 脏值（历史误操作写的，1ms 听感等于无，
+  但会**锁死 clip 级覆盖**导致工程级设置完全失效）
+
+**④ project.save 会把内存旧状态写回磁盘覆盖外部修改**
+- load_dir 记录载入时磁盘 mtime；save_project 前再读一次，磁盘更新则
+  **拒绝保存**并提示（「磁盘已被外部修改」），force=True 可强存
+- DSH 联动 project.save 加 force 参数，冲突时返回明确失败原因
+- 验证（D:\scripts\temp\verify_save_guard.py）：外部改磁盘 -> save 被拒绝、
+  磁盘保持外部改的值；force=true -> 覆盖成功
+
+**其它**：
+- DSH 联动开关加状态记忆（%APPDATA%\MuppetStudio\dsh_link.json），
+  打开工程时自动重接服务（实测重启后 36s 自动恢复）
+- 运镜编辑器 UI 修复：原生 QSpinBox/QDoubleSpinBox -> qfluentwidgets 主题化
+  SpinBox（深色主题下原生控件是浅色灰底灰字，几乎读不清）；表格行高
+  显式 34px（原来默认 26px，压缩时第 2 行文字被裁一半）
+- 场景过渡时长经联动调到 2000ms（crossfade）
+
+### 2.11 闪烁根因：旧黑场 _scene_fade 的保护条件写反了（v3.7.16）
+
+用户报「闪烁感觉是撞上之前做到黑场转场的残留」。**用户判断完全正确**，实测
+确认元凶是旧的黑场实现 video_export._scene_fade（整帧乘系数）。
+
+**根因**：保护条件写成了 if bg_tr is None: —— 但 bg_tr = BT.weights() 只在
+**转场窗口内**非 None，窗口外一律 None。于是整片**除了转场窗口那一瞬**，
+都在走旧黑场路径：每个背景片段的进出边界起 transition.duration_ms
+（现在 2000ms）把**整帧**乘到 0.0~1.0。
+
+实测证据（修复前）：
+| t | _scene_fade 系数 | 画面 |
+|---|---|---|
+| 53.90 | 0.078 | 整帧几乎全黑 |
+| 55.00 | 0.473 | 整帧压到 47% |
+| 92.10 | 0.000 | 全黑 |
+| 93.00 | 0.450 | 整帧压到 45% |
+
+**修法**：
+- 判定改成「工程**是否配置了**背景转场」（BT_has_config），而不是「当前
+  时刻是否在窗口内」—— 只要配了，就完全不走旧路径
+- **渐变黑场整体下线**（bg_transition.KIND_BLACK 移除、UI 卡片移除、
+  联动 kind=black 移除、sanitize 不再接受 black），避免再次混淆
+- 两层同时为空的分支不再「涂黑」（涂黑会造成一闪）
+
+**验证**（D:\scripts\temp\verify_no_flash.py，端到端导出 51~57s）：
+- 渐变过渡曲线平滑：134->129->126->123->102->94->86->81，无突变无塌陷
+- 「有转场」暗帧 **0 个**；「无转场基线」反而 1 个（硬切瞬间 135->80）
+  —— 恰说明渐变消除了硬切
+- 转场窗口外的帧与基准差异全部 0.00（旧黑场残留完全不再干扰）
+
+### 2.12 表情残留终局：SDK fade 语义的坑 + 动作渐变（v3.7.17）
+
+用户给了决定性对比截图：**工作台实时预览正常、导出视频嘴角扭曲** ——
+排除了表情资源本身的问题，锁定导出链路。
+
+**v3.7.16 的「fade 全清零」是错误方案，已废弃**。读 live2d.min.js（Cubism2
+运行时）压缩代码还原出 fade 权重公式：
+    w = 基础权重
+        × (fadeIn==0 ? 1 : smooth(已播/fadeIn))
+        × (fadeOut==0 ? 1 : smooth(剩余/fadeOut))   ← **fadeOut=0 恒为 1**
+把动作/表情对象的 fadeIn 和 fadeOut **都**清 0，会让**旧条目的 fadeOut 权重
+恒 1、永远不退场** —— 新旧两个动作/表情同帧叠加，mult 类参数（眼睛开合
+PARAM_EYE_*_OPEN、嘴角）被**连乘**，这正是嘴角扭曲的直接原因。
+预览走 500~1000ms 正常渐变（旧条目正常退场）所以没问题 —— 与用户截图
+完全吻合。
+
+**v3.7.17 正确修法**（stage_preview.html）：
+- setExpression instant：①先 stopAllExpressions() 清旧表情队列条目；
+  ②持久包装 createExpression 只把**新表情** setFadeIn(0)（fadeOut 保持
+  模型定义，条目正常退场）
+- playMotion instant：同款 —— queueManager.stopAllMotions() 清旧动作
+  条目 + createMotion 只对新动作 setFadeIn(0)
+- 修掉 dispatch 层 playMotion 漏传 instant 的 bug（上一轮遗留）
+- 新增页面调试接口 window.__muppetReadParams(modelId)（返回 internalModel，
+  供宿主逐帧读 coreModel 参数）
+
+**当前实测状态**（verify_expr_face.py，脸部 bbox 只量脸）：
+  +0~+3 帧差异几乎不变（39→36），+4 突降到 16.7，之后线性递减到 +13 的 5.25
+  —— **表情权重已硬切**（若还在渐变，+0 应接近切换前的 44.8），剩余拖尾来自
+  **动作 fadeIn 的 4 帧启动延迟**（enqueue 命令队列 + seek 回放的时序）与
+  动作本身的形变过渡。**未完全收敛，仍需继续**：
+  · 下一步方向：把 _set_expression/_cmd(playMotion) 与后续 seek 的**当帧
+    生效**时序对齐（现在表情命令排进页面的 enqueue 队列，seek 是另一条
+    同步命令 —— 命令到达顺序与帧序可能错位 4 帧）
+  · 或者：导出侧在发 playMotion 后**先同步等回执再开始 seek**（渲染器
+    _cmd 是同步往返，理论已同步 —— 需核实 enqueue 队列的执行时机）
+
+### 2.14 v3.7.19：批量条长文字按钮 → 图标 + tooltip
+
+用户截图反馈剧情编辑器顶部批量条的文字被裁成碎片（`I ID ±`/`b加 -r`/
+`动离`/`安字数`）。根因是 `batch_bar.py` 把 4 个中文长按钮 + 范围下拉 +
+2 个长按钮塞进**单个 QHBoxLayout**，面板宽度装不下就被压扁裁切。
+
+**修法**（照搬 `camera_editor.py` 已有的成熟模式，其注释同样记着「左栏窄，
+中文按钮被压得只剩半个字」）：
+- 6 个动作按钮全改 `TransparentToolButton` + FluentIcon + 固定 28×26，
+  tooltip/accessibleName 保留完整中文标题与说明（信息一点没丢）
+- 图标映射：ID 补全→CERTIFICATE、加 -next→SEND、自动离场→HIDE、
+  字数调时→DATE_TIME、套滤镜→FILTER、清滤镜→ERASE_TOOL
+- 结果标签 `setMinimumWidth(60)` 防止被挤成 0 宽
+
+**坑**（camera_editor 注释已记，这里复用）：必须用 `TransparentToolButton`
+纯图标控件，不能用 `PushButton + setIcon` —— 后者按「图标+文字」排版，
+文字为空时图标矩形算成 0 宽，整块空白。
+
+**验证**（`D:\scripts\temp\verify_batch_bar.py`）：510px 窄宽度下 11 个布局项
+全部在界内、无重叠；6 个按钮均 28×26 且 tooltip 首行是完整中文标题；
+grab 像素抽检每个图标中心 110~206 个非背景像素（证明图标真画出来了，
+不是空白块）。回归 26/26 全绿。应用已重启生效（PID 37952，联动 200）。
+
+### 2.15 v3.7.20：素材库标题 / 页签切换动效 / 工程属性排版
+
+用户截图反馈三处 UI 问题，全部已改（**代码已落盘但应用尚未重启** ——
+用户 2026-11-30 19:02 正在导出视频，要求先别重启；下一轮需重启应用生效）。
+
+**① 素材库标题不是每个功能都有**
+原来 7 个页签都显示「素材库」，但滤镜/转场/特效页是预设效果、不是素材库。
+用户选「按页签改名」方案：
+- `video_workbench.py` 新增 `_ASSET_TITLES` 映射 + `_set_asset_title()`，
+  在 `_rebuild_asset_cards()` 统一入口设置（避免散落各 return 分支）
+- 角色/音频/背景 → 「素材库」；文本 → 「剧情」；滤镜/转场/特效 → 对应页名
+- 删掉 `_show_script_editor` / `_show_bg_panel` 里写死的标题设置（否则覆盖）
+
+**② 页签切换动效**
+用户选「内容区淡入」方案：
+- QtCore 导入加 `QPropertyAnimation` / `QEasingCurve`
+- `_filter_assets()` 末尾调 `_animate_content_fade()`：对 `_content_host`
+  的 `windowOpacity` 做 0→1、150ms、OutCubic 淡入
+- 动画对象复用（快速连点不累积），结束时 opacity 复位 1.0
+
+**③ 工程属性分辨率 + 帧率同行**
+- 原 r1（分辨率）/ r2（帧率）两个 QHBoxLayout 合并为一行 `prop_row`
+- 两个数字控件字号收小到 11px（`QFont.setPixelSize(11)`）
+- **坑**：`TH.fix_spinbox` 给 SpinBox 设了 `minimumHeight=33`，ComboBox
+  只有 24，同行时竖直差 4px；两者都 `setFixedHeight(26)` 才对齐
+
+**验证**（`D:\scripts\temp\verify_ui_tweaks.py`）：7 个页签标题全对；动画
+时长/目标/属性/区间/播放/复位 6 项全过；分辨率帧率同一行、不重叠、字号
+均 11px。回归 26/26 全绿。
+
 ## 三、需要 Marvis 接手的事项
+
+### 2.13 v3.7.18：恢复 SDK 原生渐变（撤销 v3.7.15~17 的硬切）
+
+用户反馈「这么硬切不好吧，动作过渡和表情自然过渡也没了」——**判断正确**。
+v3.7.15 为了消灭「表情残留」，把 `instant` 设为默认，代价是把预览里自然的
+交叉淡化一并砍掉了。回头看，之前测到的「13 帧残留」**就是那 500ms 渐变本体**
+（30fps ≈ 15 帧），不是缺陷 —— 把正常的过渡当成 bug 修，方向错了。
+
+**机制核查（已读 bundle 源码，不再靠猜）**：
+
+| 位置 | 事实 |
+|---|---|
+| `index.es` @658 | `expressionFadingDuration=500`、`motionFadingDuration=500`、`idleMotionFadingDuration=2000` |
+| `index.es` @29631 | 表情对象构造即 `setFadeOut(t.fade_out>0 ? t.fade_out : expressionFadingDuration)` |
+| `index.es` @53843 | `MotionQueueManager.startMotion`：**新条目进场时给所有旧条目重设 fadeOut**（`r.setFadeOut(r._motion.getFadeOutTime())`） |
+| `index.es` @49971 | `w = base × fadeIn × fadeOut`；`fadeOut==0` 时该因子恒 1 → **永不退场**（v3.7.16 扭曲的真凶） |
+| `index.es` @32350 | Cubism2 `updateParameters(t)` → `queueManager.updateParam(t)`，内部取 `P.getUserTimeMSec()` |
+| `live2d.min.js` @33915 | `P.getSystemTimeMSec = () => new Date().getTime()` |
+
+**所以自然交叉淡化在数学上是正确的**：旧条目权重 1→0、新条目 0→1，权重和
+≈1，mult 类参数不会被连乘。而且时间源是 `Date`，**页面虚拟时钟正好接管了
+`Date.prototype.getTime`**，导出 seek 能正确推进渐变 —— 导出与预览走同一条
+路径，这才是两边观感一致的前提。
+
+**本轮改动**：
+- `stage_preview.html`：`playMotion` / `setExpression` 去掉 `instant` 形参
+  与全部 instant 分支（stopAllMotions / stopAllExpressions / createMotion
+  与 createExpression 的 fadeIn=0 包装），恢复 `_poseArm(...)` + 原生
+  `s.model.motion()` / `s.model.expression()`；分发层同步去掉 `a.instant`；
+  页面版本标记改 `v3718-natural-fade`
+- `l2d_renderer.py`：`_set_expression` 去掉 `instant` 形参（默认值删除），
+  `playMotion` 下发去掉 `"instant": True`
+
+**实测（D:\scripts\temp\verify_expr_eye.py，眼部区 y300~430 避开嘴/字幕）**：
+
+| 帧 | 与稳态差异 |
+|---|---|
+| 切换前 | 46.10 |
+| +0 | 40.06 |
+| +1 | 29.69 |
+| +2 | 28.16 |
+| … | 单调递减 |
+| +22 | 2.64 |
+| +23 | 1.96 |
+
+**单调破坏 0 处、过冲 0 处** —— 过冲正是「新旧叠加 / mult 连乘」的特征，
+这里完全没有，说明旧表情干净退场、真正做了交叉淡化。
+收敛 23 帧（≈767ms）偏长，成因是 `POSE_MS=400` 的 `_poseArm` 参数插值与
+SDK 的 500ms 权重渐变**叠加**（两套机制串联），后续可把 `_poseArm` 收短或
+在表情路径上关掉，让 SDK 渐变单独主导。
+
+**测量方法上的坑（别再踩）**：
+- 原来用脸部 bbox `y280~540`，把嘴也框进去了。110.10 处正好有新台词 +
+  打字机字幕，口型开合会让差异序列出现 `5→55` 的锯齿跳变，看起来像「卡住」，
+  其实是测量污染。**只看眼部区（y300~430）**才干净。
+- 115s 窗口那一次性测量出「差异恒 0.00」，是那次导出里立绘没渲染出来
+  （无头环境 l2d 泵未就绪，回退剪影占位，见 3.6-a），**不是代码问题**；
+  同一脚本在 110.10 上可稳定复现 23 帧单调曲线。
+
+**转场回归**（`verify_no_flash.py`）：窗口内平滑 126.8→81.2，窗口外逐帧差
+`0.00`，暗帧 **0 个**（无转场基线反而 1 个）—— 本轮改动未影响转场。
+
+
 
 ### 3.1 【高优先级】UI 实际点击验证（**已验证，2026-11-30**）
 

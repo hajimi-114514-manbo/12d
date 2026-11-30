@@ -18,14 +18,20 @@
 """
 import os
 
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtCore import Qt, Signal, QTimer, QSize
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
                                QTableWidget, QTableWidgetItem, QHeaderView,
-                               QAbstractItemView, QDoubleSpinBox, QSpinBox,
+                               QAbstractItemView,
                                QScrollArea, QSizePolicy)
 from qfluentwidgets import (BodyLabel, CaptionLabel, PushButton,
                             PrimaryPushButton, ComboBox, CardWidget,
-                            TableWidget, LineEdit)
+                            TableWidget, LineEdit, FluentIcon,
+                            ToolButton, PrimaryToolButton,
+                            ToolTipFilter, ToolTipPosition,
+                            # v3.7.16：换主题化 SpinBox —— 原生 QSpinBox 不吃
+                            # qfluentwidgets 的深色 QSS，深色主题下呈系统浅色
+                            #（灰底灰字，数值几乎读不清），与整窗风格割裂
+                            SpinBox, DoubleSpinBox)
 
 import camera_path as CP
 import ui_theme as TH
@@ -99,16 +105,34 @@ class CameraPathPanel(QWidget):
         hh = self.tbl.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Stretch)
         hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.tbl.setMinimumHeight(150)
-        self.tbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        # v3.7.12：最小高从 150 降到 90——精调区改成 3 行后多吃了 ~70px 高，
+        # 表再咬住 150 会让整个面板最小高超过左栏可用高度（窗口矮时压叠）。
+        # 表格本身是 stretch 项，窗口高时照样撑开，只是允许被压到 90。
+        self.tbl.setMinimumHeight(90)
+        # v3.7.16 修「第 2 行文字被截一半」：qfluentwidgets TableWidget 默认
+        # 行高按 26px 排（对中文 + 现字号偏紧），表格被 sizePolicy(Ignored)
+        # 压缩时行内容被裁掉下半截。显式给足行高（字号×1.9，≥34px），
+        # 并让表格在空间不足时**显示滚动条**而不是挤压行。
+        _fh = max(34, int(self.tbl.fontMetrics().height() * 1.9))
+        self.tbl.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.tbl.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.tbl.verticalHeader().setDefaultSectionSize(_fh)
+        self.tbl.verticalHeader().setMinimumSectionSize(_fh)
+        # v3.7.12：竖向策略给 Ignored —— 表格不再用自身 sizeHint（192）去撑
+        # 面板自然高度，面板高度改由「表格最小高 90 + 固定区块」决定（≈363），
+        # 正好装进特效页左栏可用高度（1020 窗口实测 384），不会把底部
+        # 「预览 / 重置预览 / 应用到当前时刻」推到可视区外；窗口更高时表格
+        # 照样把多出来的空间吃掉（stretch 保留）。
+        self.tbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         root.addWidget(self.tbl, 1)
 
-        # 关键帧操作
+        # 关键帧操作（v3.7.12：左栏只有 ~500px，四个中文按钮加上「总时长」
+        # 说明一行放不下，实测文字会被压掉半截 —— 改用图标按钮 + tooltip）
         ops = QHBoxLayout()
-        self.btn_add = PushButton("＋ 添加段")
-        self.btn_del = PushButton("－ 删除段")
-        self.btn_up = PushButton("上移")
-        self.btn_down = PushButton("下移")
+        self.btn_add = self._icon_btn(FluentIcon.ADD, "添加段")
+        self.btn_del = self._icon_btn(FluentIcon.REMOVE, "删除段")
+        self.btn_up = self._icon_btn(FluentIcon.UP, "上移")
+        self.btn_down = self._icon_btn(FluentIcon.DOWN, "下移")
         for b in (self.btn_add, self.btn_del, self.btn_up, self.btn_down):
             ops.addWidget(b)
         ops.addStretch(1)
@@ -119,56 +143,79 @@ class CameraPathPanel(QWidget):
         root.addLayout(ops)
 
         # 精调区（改选中帧的数值）
+        # v3.7.12 修布局缺陷：旧版 6 个输入框排在同一行，qfluentwidgets 的
+        # SpinBox 最小宽就有 96~120，6 列合计最小宽 ~700px，而左栏实际只有
+        # ~500px —— 布局只能把每个输入框压到 6~74px，数值（如 60000 /
+        # -4000.0）被截断；压缩到极限时输入行还会被上一行按钮压叠。
+        # 现在改成「2 列 × 3 行」的单元格，每格 = 标签 + 输入框，
+        # 输入框最小宽按各自**最宽可能数值**用字体实测撑开，任何面板宽度下
+        # 数值都完整可读。
         grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
+        grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(6)
-        grid.addWidget(CaptionLabel("时长ms"), 0, 0)
-        self.sp_dur = QSpinBox(self)
+
+        def _cell(label, spin, widest):
+            box = QWidget(self)
+            hb = QHBoxLayout(box)
+            hb.setContentsMargins(0, 0, 0, 0)
+            hb.setSpacing(4)
+            cap = CaptionLabel(label, box)
+            cap.setFixedWidth(max(34, cap.fontMetrics()
+                                  .horizontalAdvance(label) + 2))
+            hb.addWidget(cap)
+            # +32：左右内边距 + 上下箭头按钮占位
+            spin.setMinimumWidth(min(160, spin.fontMetrics()
+                                     .horizontalAdvance(widest) + 32))
+            hb.addWidget(spin, 1)
+            return box
+
+        self.sp_dur = SpinBox(self)
         self.sp_dur.setRange(0, 60000)
         self.sp_dur.setSingleStep(100)
-        grid.addWidget(self.sp_dur, 1, 0)
 
-        grid.addWidget(CaptionLabel("缩放X"), 0, 1)
-        self.sp_sx = QDoubleSpinBox(self)
+        self.sp_sx = DoubleSpinBox(self)
         self.sp_sx.setRange(0.05, 8.0)
         self.sp_sx.setSingleStep(0.05)
         self.sp_sx.setDecimals(3)
-        grid.addWidget(self.sp_sx, 1, 1)
 
-        grid.addWidget(CaptionLabel("缩放Y"), 0, 2)
-        self.sp_sy = QDoubleSpinBox(self)
+        self.sp_sy = DoubleSpinBox(self)
         self.sp_sy.setRange(0.05, 8.0)
         self.sp_sy.setSingleStep(0.05)
         self.sp_sy.setDecimals(3)
-        grid.addWidget(self.sp_sy, 1, 2)
 
-        grid.addWidget(CaptionLabel("位移X"), 0, 3)
-        self.sp_px = QDoubleSpinBox(self)
+        self.sp_px = DoubleSpinBox(self)
         self.sp_px.setRange(-4000, 4000)
         self.sp_px.setSingleStep(10)
         self.sp_px.setDecimals(1)
-        grid.addWidget(self.sp_px, 1, 3)
 
-        grid.addWidget(CaptionLabel("位移Y"), 0, 4)
-        self.sp_py = QDoubleSpinBox(self)
+        self.sp_py = DoubleSpinBox(self)
         self.sp_py.setRange(-4000, 4000)
         self.sp_py.setSingleStep(10)
         self.sp_py.setDecimals(1)
-        grid.addWidget(self.sp_py, 1, 4)
 
-        grid.addWidget(CaptionLabel("旋转°"), 0, 5)
-        self.sp_rot = QDoubleSpinBox(self)
+        self.sp_rot = DoubleSpinBox(self)
         self.sp_rot.setRange(-180, 180)
         self.sp_rot.setSingleStep(1)
         self.sp_rot.setDecimals(1)
-        grid.addWidget(self.sp_rot, 1, 5)
+
+        grid.addWidget(_cell("时长ms", self.sp_dur, "60000"), 0, 0)
+        grid.addWidget(_cell("缩放X", self.sp_sx, "8.000"), 0, 1)
+        grid.addWidget(_cell("缩放Y", self.sp_sy, "8.000"), 1, 0)
+        grid.addWidget(_cell("位移X", self.sp_px, "-4000.0"), 1, 1)
+        grid.addWidget(_cell("位移Y", self.sp_py, "-4000.0"), 2, 0)
+        grid.addWidget(_cell("旋转°", self.sp_rot, "-180.0"), 2, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
         root.addLayout(grid)
 
-        # 播放与落地
+        # 播放与落地（v3.7.12：三个按钮文字加起来 ~200px，与右侧按钮组同排
+        # 时最窄处会截断，统一改图标按钮 + tooltip；原文同时写进 accessibleName）
         bot = QHBoxLayout()
-        self.btn_play = PrimaryPushButton("▶ 预览")
-        self.btn_reset = PushButton("重置预览")
-        self.btn_apply = PrimaryPushButton("应用到当前时刻")
+        self.btn_play = self._icon_btn(FluentIcon.PLAY, "预览",
+                                      primary=True, w=38)
+        self.btn_reset = self._icon_btn(FluentIcon.SYNC, "重置预览", w=38)
+        self.btn_apply = self._icon_btn(FluentIcon.ACCEPT, "应用到当前时刻",
+                                       primary=True, w=38)
         bot.addWidget(self.btn_play)
         bot.addWidget(self.btn_reset)
         bot.addStretch(1)
@@ -197,6 +244,38 @@ class CameraPathPanel(QWidget):
         self.btn_apply.clicked.connect(self.apply_now)
 
         self._refresh_table()
+
+    # ---------------- 小工具 ----------------
+    def _icon_btn(self, icon, tip, primary=False, w=34, h=30):
+        """图标按钮：文字放不下时用图标顶上，原文一律进 tooltip。
+
+        v3.7.12：左栏窄（~500px 且可被窗口继续压缩），带中文文字的按钮
+        会被压得只剩半个字。这里统一用 FluentIcon 图标 + 固定小尺寸，
+        tooltip / accessibleName 保留原文字，鼠标悬停与读屏都能拿到。
+
+        **必须用 ToolButton / PrimaryToolButton，不能用 PushButton + setIcon**：
+        PushButton 的绘制逻辑按「图标 + 文字」排版，文字为空时图标矩形被算成
+        0 宽，实测按钮整块空白（像素抽检无任何图标笔画）。ToolButton 系列是
+        纯图标控件，图标恒定水平垂直居中。
+        """
+        btn = PrimaryToolButton(icon, self) if primary else ToolButton(icon, self)
+        btn.setIconSize(QSize(18, 18))
+        btn.setFixedSize(w, h)
+        btn.setToolTip(tip)
+        btn.setAccessibleName(tip)
+        btn.setCursor(Qt.PointingHandCursor)
+        # qfluentwidgets 的 tooltip 需要 ToolTipFilter 才会按主题样式弹出；
+        # 同时保留原生 setToolTip 兜底（无 filter 环境下仍能显示）。
+        btn.installEventFilter(ToolTipFilter(btn, 300, ToolTipPosition.TOP))
+        return btn
+
+    def _set_play_look(self, playing):
+        """播放/停止两态只换图标与 tooltip（文字已改成图标按钮）。"""
+        icon = FluentIcon.PAUSE if playing else FluentIcon.PLAY
+        tip = "停止预览" if playing else "预览"
+        self.btn_play.setIcon(icon.icon())
+        self.btn_play.setToolTip(tip)
+        self.btn_play.setAccessibleName(tip)
 
     # ---------------- 数据读写 ----------------
     def keys(self, level=None):
@@ -318,13 +397,13 @@ class CameraPathPanel(QWidget):
             return
         self._play_ms = 0
         self._playing = True
-        self.btn_play.setText("■ 停止")
+        self._set_play_look(True)
         self._timer.start()
 
     def _stop(self):
         self._playing = False
         self._timer.stop()
-        self.btn_play.setText("▶ 预览")
+        self._set_play_look(False)
 
     def _on_tick(self):
         total = max(CP.total_ms(self.keys("stage")),

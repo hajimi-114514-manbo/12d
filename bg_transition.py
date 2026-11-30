@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""背景转场（导出视频用）：渐变交叉 + 渐变黑场。
+"""背景转场（导出视频用）：渐变交叉 + 引擎原生转场的视频侧还原。
 
 **为什么要单独一个模块**：背景转场是「两层背景之间」的运算，必须能
 **同时取到前后两个背景 clip 的画面**。合成函数 compose_frame 本身是
@@ -12,22 +12,26 @@
      旧背景 A 淡出、新背景 B 淡入，两者同时可见按权重叠加。
      这是场景切换最常见的做法，观感连续，不会闪黑。
 
-  ② 渐变黑场（fade through black）
-     旧背景先淡到全黑，再从黑淡出新背景。用于「时间跳跃 / 换场景 /
-     转场停顿」—— 黑场本身就是叙事语言。
+  ② 滑入 / 推拉 / 模糊 / 冲击波（引擎原生转场的视频侧还原）
+
+**v3.7.16：渐变黑场（fade through black）已整体移除。**
+用户反馈「闪烁撞上之前做到黑场转场的残留」——排查发现真正的元凶不是黑场
+本身，而是**旧的黑场实现 video_export._scene_fade**（整帧乘系数）：它的
+保护条件写错了（`if bg_tr is None:`，而 bg_tr 只在转场窗口内非 None），
+导致整片除了转场窗口那一瞬，**每个背景片段的进出边界起 2 秒都在把整帧
+压暗**（实测 55.0s 系数 0.473、93.0s 系数 0.450），字幕一起变暗 = 闪烁。
+现在工程一旦配置了背景转场，就完全不走那条旧路径；黑场类型本身也一并
+删掉，避免再次混淆。
 
 **关键设计：只作用于背景层，不碰字幕和立绘**
-旧实现（v3.6.2 的 _scene_fade）是整帧乘系数，于是**字幕会跟着一起变暗**
-—— 台词在转场期间忽明忽暗，而且黑场时字幕完全消失，观众读不到字。
-现在把变暗限制在背景层（`bg_main`），字幕/立绘/前景轨保持原亮度。
+变暗限制在背景层（`bg_main`），字幕/立绘/前景轨保持原亮度。
 
 工程配置（proj 级，可选；缺省=不转场，与历史行为完全一致）：
 
     proj["bg_transition"] = {
-        "kind": "crossfade" | "black" | "none",
+        "kind": "crossfade" | "slide" | "zoom" | "blur" | "shockwave" | "none",
         "duration_ms": 600,          # 转场时长，默认 600ms
-        "at": "clip",                # clip=每个背景片段边界都做；
-                                     # all=同上（当前实现只支持片段边界）
+        "at": "clip",                # clip=每个背景片段边界都做
     }
 
 也可以直接写 proj["transition"] 的 video_kind（老字段的兼容读法）。
@@ -35,7 +39,6 @@
 import contextlib
 
 KIND_CROSSFADE = "crossfade"
-KIND_BLACK = "black"
 KIND_NONE = "none"
 
 DEFAULT_MS = 600
@@ -77,7 +80,7 @@ def config(proj):
         return None
     # v3.7.2：五种引擎转场都算合法（原来只认 crossfade/black，导致
     # 滑入/推拉/模糊/冲击波被静默丢弃、退化成「没设置转场」）
-    if kind not in (KIND_CROSSFADE, KIND_BLACK, "slide", "zoom", "blur",
+    if kind not in (KIND_CROSSFADE, "slide", "zoom", "blur",
                     "shockwave"):
         return None
     if ms is None or ms <= 0:
@@ -190,11 +193,7 @@ def weights(proj, t, aid=None):
         if t0 - 1e-9 <= t <= t1 + 1e-9:
             span = max(1e-6, t1 - t0)
             x = min(1.0, max(0.0, (t - t0) / span))     # 0..1 进度
-            if kind == KIND_BLACK:
-                # 前半段淡到黑，后半段从黑淡出；黑场点在 x=0.5
-                if x < 0.5:
-                    return (kind, 1.0 - x * 2.0, 0.0)
-                return (kind, 0.0, (x - 0.5) * 2.0)
+            # v3.7.16：黑场已移除（只留渐变），这里统一线性交叉
             return (kind, 1.0 - x, x)
     return None
 
@@ -256,11 +255,10 @@ def _cfg_motion(proj):
         sdir = str(tr.get("slide_dir") or "").strip().lower()
         name = str(tr.get("name") or "")
     # v3.7.2：kind 已经是具体的视频侧类型（slide/zoom/blur/shockwave/
-    # crossfade/black），**优先用它**；只有在 kind 是笼统值时才回退看
+    # crossfade），**优先用它**；只有在 kind 是笼统值时才回退看
     # video_kind。原来无条件用 video_kind 覆盖，导致 engine_only -> 查不到
     # 合法类型 -> 整个转场被丢弃（实测冲击波 motion() 返回 None）。
-    if kind in ("slide", "zoom", "blur", "shockwave", KIND_CROSSFADE,
-                KIND_BLACK):
+    if kind in ("slide", "zoom", "blur", "shockwave", KIND_CROSSFADE):
         eff = kind
     elif vkind == "engine_only":
         eff = "shockwave"
@@ -270,8 +268,7 @@ def _cfg_motion(proj):
         eff = KIND_CROSSFADE
     if eff in ("", "none", "off"):
         return None
-    if eff not in (KIND_CROSSFADE, KIND_BLACK, "slide", "zoom", "blur",
-                   "shockwave"):
+    if eff not in (KIND_CROSSFADE, "slide", "zoom", "blur", "shockwave"):
         return None
     if ms is None or ms <= 0:
         return None
@@ -318,14 +315,7 @@ def motion(proj, t, aid=None):
              "b_dx": 0.0, "b_dy": 0.0, "b_scale": 1.0,
              "a_blur": 0.0, "b_blur": 0.0,
              "a_present": True, "b_present": True}
-        if kind == KIND_BLACK:
-            if raw < 0.5:
-                m.update(a_alpha=1.0 - raw * 2.0, b_alpha=0.0,
-                         b_present=False)
-            else:
-                m.update(a_alpha=0.0, a_present=False,
-                         b_alpha=(raw - 0.5) * 2.0)
-        elif kind == "slide":
+        if kind == "slide":
             # 新画面从指定方向推入；旧画面**留在原位**（引擎的 slide 是
             # 「新场景推入覆盖」，旧场景不跟着滑走）。a_alpha 必须保持 1，
             # 否则会与「被覆盖」的那份衰减叠乘、整屏变暗。

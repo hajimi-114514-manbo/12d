@@ -737,7 +737,7 @@ def _draw_dialogue(canvas, proj, t, aid, panel_alpha=1.0):
     """把 t 时刻活跃台词画到 canvas（引擎皮肤：面板 + 名字 + 打字机）。
 
     v3.7.1：`panel_alpha` —— 底部渐变面板的**不透明度**（0..1，默认 1）。
-    背景转场（尤其渐变黑场）时背景压到全黑，而这块面板若保持全亮，画面
+    背景转场时背景压到全黑，而这块面板若保持全亮，画面
     下半截还是灰亮的，与黑场割裂。传 panel_alpha 让**面板跟着暗**，但
     文字仍按满不透明度画 —— 黑场里台词照样读得清，又不破坏「黑场」的
     叙事效果（实测：面板区均值 103.8 -> 约 30，文字仍 255）。
@@ -1643,33 +1643,69 @@ def _bg_layer_xform(proj, clip, t, src_get, H, W, tr, aid, dx=0.0, dy=0.0,
     return np.ascontiguousarray(out), valid
 
 
-def _bg_layer_filtered(layer, layer_fx):
-    """把一层（uint8 RGB）过一遍滤镜链，返回 float32（已裁到 0..255）。
+def _bg_layer_filtered(layer, layer_fx, layer_fx_alt=None, mix=1.0):
+    """把一层（uint8 RGB）过滤镜链，返回 float32（已裁到 0..255）。
 
     v3.7.6：滤镜分层路径下的转场要用 —— 两层**各自**过滤镜链再混合，
     结果才等于「单层画面过滤镜」，转场期间色彩不会跳变。
+
+    v3.7.13 `layer_fx_alt` + `mix`：给同一层算两套滤镜结果并像素级混合
+    （mix=0 用 layer_fx，mix=1 用 layer_fx_alt）。为什么要两套结果混合
+    而不是插值滤镜参数：工程滤镜是**串联管线**（color 矩阵/gamma/bloom），
+    数值插值毫无意义，但对两套**结果**做像素级 lerp 是良定义的。
+
+    用途：场景转场时 B 层从前场景滤镜渐变到自己的滤镜，避免滤镜在边界
+    硬切造成「黑一下」（实测 t=54.05 亮度 108→57，新滤镜 brightness
+    0.68 vs 旧 0.88 是主因之一）。
     """
     if layer is None:
         return None
-    if layer_fx is None:
-        return layer.astype(np.float32)
-    out = layer.astype(np.float32)
-    layer_fx(out)
-    np.clip(out, 0, 255, out=out)
-    return out
+    base = layer.astype(np.float32)
+    if layer_fx is None and layer_fx_alt is None:
+        return base
+    if layer_fx_alt is None or mix >= 1.0:
+        out = base.copy()
+        if layer_fx_alt is not None and mix >= 1.0:
+            layer_fx_alt(out)
+        elif layer_fx is not None:
+            layer_fx(out)
+        np.clip(out, 0, 255, out=out)
+        return out
+    if mix <= 0.0:
+        out = base.copy()
+        if layer_fx is not None:
+            layer_fx(out)
+        np.clip(out, 0, 255, out=out)
+        return out
+    a = base.copy()
+    b = base.copy()
+    if layer_fx is not None:
+        layer_fx(a)
+    if layer_fx_alt is not None:
+        layer_fx_alt(b)
+    np.clip(a, 0, 255, out=a)
+    np.clip(b, 0, 255, out=b)
+    return a * (1.0 - mix) + b * mix
 
 
 def _compose_bg_motion(canvas, proj, t, aid, tr, mo, src_get, H, W,
-                       layer_fx=None):
+                       layer_fx=None, layer_fx_prev=None, layer_fx_next=None):
     """按 motion() 指令组装背景两层（v3.7.2）。
 
-    支持：交叉渐变 / 渐变黑场 / 左·右·底滑入 / 推拉 / 模糊 / 冲击波。
+    支持：交叉渐变 / 左·右·底滑入 / 推拉 / 模糊 / 冲击波（黑场已下线）。
     两层各按自己的 alpha/位移/缩放/模糊画好，再按 alpha 叠起来。
     返回 True=已接管背景层，False=没做成（调用方回落原路径）。
 
     v3.7.6 `layer_fx`：可选的「单层滤镜回调」（接收 float32 RGB 数组就地
     修改）。滤镜分层路径（有 setTransform 时）传它进来，让这里的五种
     转场在滤镜路径下同样成立，且两层用的是同一条滤镜链。
+
+    v3.7.12 `layer_fx_prev/next`：**每层用自己场景的滤镜**。
+    用户要求「前场景不变、后场景 alpha 渐大盖住前场景」—— 前场景必须
+    保持它自己的滤镜原样；后场景带着它自己的滤镜渐入。旧实现两层共用
+    t 时刻的滤镜，而滤镜在场景边界突变（实测 0.68→0.88），导致转场前半
+    新场景被旧暗滤镜压暗、中点突然变亮（闪一下）。传了 prev/next 时
+    优先于 layer_fx。
     """
     import bg_transition as BT
     wins = BT.plan(proj, aid)
@@ -1694,16 +1730,24 @@ def _compose_bg_motion(canvas, proj, t, aid, tr, mo, src_get, H, W,
                                      mo["b_dx"], mo["b_dy"], mo["b_scale"],
                                      mo["b_blur"])
     if A is None and B is None:
-        # v3.7.6 真 bug 修复：黑场正中（raw=0.5）两层权重同时为 0 —— 这一帧
-        # 本来就该是**全黑**。旧实现直接 return False，调用方回落到「原样
-        # 直贴新背景」，于是黑场正中闪一下满亮（实测 92.1s 帧均值 133.0，
-        # 两侧是 52.1 / 71.9）。黑场类型自己接管，涂黑返回。
-        if str(mo.get("kind") or "") == BT.KIND_BLACK:
-            canvas[...] = 0
-            return True
+        # v3.7.16：黑场已移除。两层同时为空 = 转场窗口起点（b_alpha=0）
+        # 或取帧失败 —— 返回 False 让调用方回落原路径，**不要涂黑**
+        # （涂黑会造成一闪，正是用户报的那个闪烁）。
         return False
-    A = _bg_layer_filtered(A, layer_fx)
-    B = _bg_layer_filtered(B, layer_fx)
+    # v3.7.15（最终）：B 层滤镜**随 alpha 一起渐变**（前场景滤镜 → 自己的
+    # 滤镜），窗口结束时 B 已是自己的滤镜，不会出现「窗口一结束就跳暗」。
+    # 前层 A 始终保持自己的滤镜原样（用户要求「前场景不变」）。
+    #
+    # 教训：v3.7.14 试过「B 全程用前滤镜」，结果窗口结束 82.6→57.4 跳变
+    # 25（新场景滤镜突然生效），比渐变版更糟。必须让滤镜在窗口内走完。
+    _fx_a = layer_fx_prev if layer_fx_prev is not None else layer_fx
+    _fx_b_to = layer_fx_next if layer_fx_next is not None else layer_fx
+    # 滤镜渐变比 alpha **提前完成**（raw≈0.75 时就到新滤镜），这样转场
+    # 窗口结束时 B 的滤镜早已稳定，不会在窗口边界出现「滤镜突然生效」
+    # 的亮度跳变。剩余 25% 窗口里 A 已被 B 完全盖住，看不到差异。
+    _mix = min(1.0, float(mo.get("raw", 1.0)) / 0.75)
+    A = _bg_layer_filtered(A, _fx_a)
+    B = _bg_layer_filtered(B, _fx_a, _fx_b_to, _mix)
     if A is None:
         # 只有新层：按 alpha 与「有效区域」压暗（外部保持黑）
         canvas[...] = (B.astype(np.float32) * mo["b_alpha"]).astype(np.uint8)
@@ -1730,7 +1774,7 @@ def _compose_bg_motion(canvas, proj, t, aid, tr, mo, src_get, H, W,
 
 
 def _draw_bg_transition(canvas, proj, t, aid, tr, bg_tr, src_get, H, W):
-    """在背景层上做转场：交叉渐变 或 渐变黑场（v3.7.1）。
+    """在背景层上做转场：交叉渐变（v3.7.1）。
 
     bg_tr = (kind, w_prev, w_next)：
       · crossfade：out = A*w_prev + B*w_next（两者同时可见）
@@ -1753,10 +1797,9 @@ def _draw_bg_transition(canvas, proj, t, aid, tr, bg_tr, src_get, H, W):
     A = _bg_layer(proj, pc, t, src_get, H, W, tr, aid) if wp > 1e-6 else None
     B = _bg_layer(proj, nc, t, src_get, H, W, tr, aid) if wn > 1e-6 else None
     if A is None and B is None:
-        # v3.7.6：黑场正中（wp=wn=0）本来就该全黑，别回落成「原样直贴」
-        if kind == BT.KIND_BLACK:
-            canvas[...] = 0
-            return True
+        # v3.7.16：黑场已移除，两层同时为空的唯一可能是「转场窗口起点」
+        # （b_alpha=0 且 a 层取帧失败）——直接返回 False 让调用方回落原路径，
+        # 不要涂黑（涂黑会造成一闪）。
         return False
     # v3.7.1 修：单层可用时**也要乘自己的权重**（原来直接返回该层，导致
     # 黑场淡出段/淡入段亮度恒定不变，只剩中点一帧全黑——实测 91.7~92.0
@@ -1765,11 +1808,6 @@ def _draw_bg_transition(canvas, proj, t, aid, tr, bg_tr, src_get, H, W):
         out = (B.astype(np.float32) * wn).astype(np.uint8)
     elif B is None:
         out = (A.astype(np.float32) * wp).astype(np.uint8)
-    elif kind == BT.KIND_BLACK:
-        out = A if wp >= wn else B
-        k = max(wp, wn)
-        if k < 1.0:
-            out = (out.astype(np.float32) * k).astype(np.uint8)
     else:
         out = (A.astype(np.float32) * wp + B.astype(np.float32) * wn
                ).astype(np.uint8)
@@ -2397,9 +2435,9 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             if img is None or img.size == 0: continue
             if bool(lay.get("cover")): bg_jobs.append((img, lay, clip.get("source")))
             elif is_fig:
-                # 方案 A 的「clip 边界交叉淡入」**不在这里**做：本函数是
-                # 帧级并行里的无状态纯函数，多线程下拿不到「上一帧成品」。
-                # 混合放在写编码器的顺序循环里（fig_blend_plan/blend_frame）。
+                # v3.7.12：立绘**不做任何过渡**（用户明确要求），帧直出。
+                # 原来曾计划在写循环里做 clip 边界交叉淡入，已整体移除 ——
+                # 整帧混合会把切点前的旧表情混进新帧（表情残留的根源）。
                 fig_jobs.append((img, lay,
                                  bool(getattr(src, "is_static", False))))
             else: main_jobs.append((img, lay))
@@ -2446,8 +2484,31 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 def _layer_fx(arr):
                     if bg_fx:
                         _fx_chain(arr, bg_fx, ctx)
+                # v3.7.12：前场景用它自己边界前的滤镜（保持不变），后场景
+                # 用它自己边界后的滤镜渐入。滤镜在场景边界突变时，两层各用
+                # 各的才不会「前半被旧暗滤镜压暗、中点突然变亮」。
+                _win = bg_mo["window"]
+                _mid = (_win[0] + _win[1]) / 2.0
+
+                def _fx_at(tt):
+                    m = _active_fx(proj, tt, aid)
+                    return m.get("bg-main") or m.get("bg")
+
+                _fx_prev = _fx_at(_win[0] - 0.05)
+                _fx_next = _fx_at(_mid)
+
+                def _layer_fx_prev(arr):
+                    if _fx_prev:
+                        _fx_chain(arr, _fx_prev, ctx)
+
+                def _layer_fx_next(arr):
+                    if _fx_next:
+                        _fx_chain(arr, _fx_next, ctx)
+
                 if _compose_bg_motion(canvas, proj, t, aid, None, bg_mo,
-                                      src_get, H, W, layer_fx=_layer_fx):
+                                      src_get, H, W, layer_fx=_layer_fx,
+                                      layer_fx_prev=_layer_fx_prev,
+                                      layer_fx_next=_layer_fx_next):
                     return
             # v3.7.1 背景转场回落：窗口内不查缓存（两层混合结果逐帧不同，
             # 缓存键也表达不了），直接把两层各自过滤镜再按权重混。
@@ -2455,30 +2516,36 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             if layers0 is not None:
                 A, B = layers0
                 kind, wp, wn = bg_tr
+                # v3.7.12：回落分支同样每层用自己场景的滤镜（与 motion
+                # 分支同口径），不再共用 t 时刻滤镜造成中点跳变。
+                _wins = BT.plan(proj, aid)
+                _fxp = _fxn = bg_fx
+                for (w0, w1, _pc, _nc) in _wins:
+                    if w0 - 1e-9 <= t <= w1 + 1e-9:
+                        _mp = _active_fx(proj, w0 - 0.05, aid)
+                        _mn = _active_fx(proj, (w0 + w1) / 2.0, aid)
+                        _fxp = _mp.get("bg-main") or _mp.get("bg") or bg_fx
+                        _fxn = _mn.get("bg-main") or _mn.get("bg") or bg_fx
+                        break
                 layers = []
-                for L in (A, B):
+                for L, fx_use in ((A, _fxp), (B, _fxn)):
                     if L is None:
                         layers.append(None)
                         continue
                     # 单层转 float32 走滤镜链（与 _paste_bg_layer 后的
                     # bgc 同类型），保证滤镜语义一致
                     bgc = L.astype(np.float32)
-                    if bg_fx: _fx_chain(bgc, bg_fx, ctx)
+                    if fx_use: _fx_chain(bgc, fx_use, ctx)
                     np.clip(bgc, 0, 255, out=bgc)
                     layers.append(bgc)
                 A2, B2 = layers
                 if A2 is None and B2 is None:
                     pass
                 elif A2 is None:
-                    # 单层也要乘自身权重（否则黑场淡入段亮度恒定）
+                    # 单层也要乘自身权重
                     canvas[...] = (B2 * wn).astype(np.uint8)
                 elif B2 is None:
                     canvas[...] = (A2 * wp).astype(np.uint8)
-                elif kind == "black":
-                    out = A2 if wp >= wn else B2
-                    k = max(wp, wn)
-                    canvas[...] = (out * k).astype(np.uint8) if k < 1.0 \
-                        else out.astype(np.uint8)
                 else:
                     canvas[...] = (A2 * wp + B2 * wn).astype(np.uint8)
                 return
@@ -2598,21 +2665,30 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         _draw_dialogue(canvas, proj, t, aid, panel_alpha=_pa)
     # v3.6.2：转场的视频侧近似——在背景轨（最底可见视频轨）的片段进出
     # 边界把整帧向黑场淡化（fade-through-black）。
-    #   · 未设置转场 / 显式「无转场」 -> 返回 1.0，整帧**逐像素零改动**
-    #   · slide/zoom/blur/engine_only 在视频里退化成淡化
     #
-    # v3.7.1：**背景转场接管后不再整帧压暗**。两个原因：
-    #   ① 整帧乘系数会把**字幕**一起压暗 —— 转场期间台词忽明忽暗，
-    #      黑场时字幕完全消失，观众读不到字（用户反馈的「布局怪」之外
-    #      更严重的可读性问题）。
-    #   ② bg_transition 已经在背景层做过交叉/黑场，这里再压一次会
-    #      双重变暗（黑场被压成死黑，交叉渐变被压成暗褐）。
-    # 所以：bg_transition 生效时完全跳过本段；未配置背景转场时才走老逻辑
-    # （保持向后兼容，老工程逐像素不变）。
-    if bg_tr is None:
+    # v3.7.16 **彻底停用**（用户报「闪烁撞上之前做到黑场转场的残留」）：
+    # 旧保护写成 `if bg_tr is None:` —— 但 bg_tr = BT.weights() 只在**转场
+    # 窗口内**非 None，窗口外一律 None。于是整片**除了转场窗口那一瞬**，
+    # 都在走旧的黑场逻辑：每个背景片段的进出边界起 2 秒（transition.
+    # duration_ms=2000）把**整帧**乘到 0.0~1.0（实测 55.0s 系数 0.473、
+    # 93.0s 系数 0.450），字幕一起被压暗 —— 就是用户看到的闪烁。
+    #
+    # 现在：只要工程**配置了背景转场**（bg_transition 有合法 kind），就完全
+    # 不走这条旧路径。旧路径只保留给「完全没配背景转场」的老工程，保证
+    # 它们逐像素不变。
+    if not BT_has_config(proj):
         f = _scene_fade(proj, t, aid)
         if f < 1.0: np.multiply(canvas, f, out=canvas, casting="unsafe")
     return canvas
+
+
+def BT_has_config(proj):
+    """工程是否配置了背景转场（有合法 kind -> 新路径接管，不再走旧黑场）。"""
+    try:
+        import bg_transition as BT
+        return BT.config(proj) is not None
+    except Exception:
+        return False
 
 
 def _scene_fade(proj, t, aid):
@@ -2770,39 +2846,97 @@ def _num_or(v, d):
 def _fade_of(proj, tr, clip):
     """某 clip 的淡入/淡出秒数 -> (fade_in, fade_out)。
 
-    优先级（**越具体越优先**，符合用户直觉）：
-      ① clip 自己的 "fade_in"/"fade_out"（毫秒）
-      ② 该轨道的 "fade_in"/"fade_out"
-      ③ 工程级 proj["bgm_fade"]（只作用于 BGM 轨）
-         —— 这是给「不想逐段设置」的省事开关
-      ④ 都没有 -> (0, 0)，完全不动（老工程逐样本一致）
+    **两头各自独立**（v3.7.16，用户要求把淡入/淡出拆开）：淡入只看
+    fade_in、淡出只看 fade_out，互不影响。
 
-    单位统一按**毫秒**读（工程里其它时长字段都是 ms），内部换算成秒。
+    每一头的取值链（**越具体越优先**）：
+      ① clip 自己的 "fade_in" / "fade_out"（毫秒）—— 只覆盖**那一头**
+      ② 该轨道的 "fade_in" / "fade_out" —— 只覆盖**那一头**
+      ③ 工程级 proj["bgm_fade"] 的同名键 —— 只作为**那一头**的默认值
+         （只作用于 BGM/音乐轨；配音不受影响）
+      ④ 都没有 -> 0（不淡）
+
+    关键修正（v3.7.16）：旧实现是「clip 有任一 fade 键就整对覆盖轨道，
+    轨道有就整对覆盖工程级」—— 一头被脏值（实测工程里有 clip 级
+    fade_in=1/fade_out=1）锁死时，工程级的设置**完全不起作用**。
+    现在每头独立求值，一头的脏值不会污染另一头。
+
+    **同曲接缝不淡**（v3.7.16，用户报「曲子中间会突然变轻再变响」）：
+    工程级 fade 默认是「整条 BGM 的首尾渐变」，但一首曲子被切成多段
+    （实测 10_Kandou 切 4 段、21_Enjoy 切 2 段）时，每段都渐入渐出就会
+    在曲子中间反复起伏。修法：工程级的淡入只加在**同曲第一段**的起点、
+    淡出只加在**同曲最后一段**的收尾；中间接缝一律不淡。判定依据是
+    素材路径（同一首歌 = 同一路径）。
     """
-    def _pick(obj):
+    def _one(obj, key):
+        """从 obj 取某一头的毫秒值；没有该键返回 None（= 交给下一级）。"""
         if not isinstance(obj, dict):
             return None
-        fi = obj.get("fade_in")
-        fo = obj.get("fade_out")
-        if fi is None and fo is None:
+        if key not in obj:
             return None
-        return (_num_or(fi, 0.0), _num_or(fo, 0.0))
+        v = _num_or(obj.get(key), 0.0)
+        return max(0.0, v) / 1000.0
 
-    got = _pick(clip)
-    if got is None:
-        got = _pick(tr)
-    if got is None:
-        # 工程级：只对 BGM/音乐轨生效（配音不该被自动淡入淡出）
-        g = proj.get("bgm_fade")
-        name = str(tr.get("name") or "").upper()
-        if isinstance(g, dict) and ("BGM" in name or "音乐" in name):
-            got = (_num_or(g.get("fade_in"), 0.0),
-                   _num_or(g.get("fade_out"), 0.0))
-    if got is None:
-        return (0.0, 0.0)
-    fi = max(0.0, got[0]) / 1000.0
-    fo = max(0.0, got[1]) / 1000.0
-    return (fi, fo)
+    is_bgm = ("BGM" in str(tr.get("name") or "").upper()
+              or "音乐" in str(tr.get("name") or ""))
+    proj_cfg = proj.get("bgm_fade") if isinstance(proj, dict) else None
+
+    # 同曲接缝判定：工程级 fade 只作用于同曲的首段/末段
+    first_of_song = last_of_song = True
+    if is_bgm and isinstance(proj_cfg, dict):
+        first_of_song, last_of_song = _song_edges(tr, clip)
+
+    out = []
+    for key in ("fade_in", "fade_out"):
+        v = _one(clip, key)
+        if v is None:
+            v = _one(tr, key)
+        if v is None and isinstance(proj_cfg, dict) and is_bgm:
+            # 同曲接缝处不淡（首段的淡入 / 末段的淡出才生效）
+            if key == "fade_in" and not first_of_song:
+                v = 0.0
+            elif key == "fade_out" and not last_of_song:
+                v = 0.0
+            else:
+                v = _one(proj_cfg, key)
+        out.append(0.0 if v is None else v)
+    return (out[0], out[1])
+
+
+def _song_key(clip):
+    """BGM clip 的「曲子标识」= 素材路径（同一首歌被切成多段时路径相同）。"""
+    src = clip.get("source") or {}
+    p = str(src.get("path") or "")
+    return os.path.normcase(os.path.normpath(p)) if p else ""
+
+
+def _song_edges(tr, clip):
+    """该 clip 在同曲序列里是不是首段/末段 -> (is_first, is_last)。
+
+    依据：同轨内、同一素材路径的连续片段组。组内第一段 is_first=True，
+    最后一 is_last=True；单段组两者都 True。
+    """
+    clips = [c for c in (tr.get("clips") or []) if isinstance(c, dict)]
+    if not clips:
+        return (True, True)
+    try:
+        clips.sort(key=lambda c: float(c.get("start") or 0))
+    except (TypeError, ValueError):
+        return (True, True)
+    key = _song_key(clip)
+    if not key:
+        return (True, True)
+    same = [c for c in clips if _song_key(c) == key]
+    if len(same) <= 1:
+        return (True, True)
+    first = same[0]
+    last = same[-1]
+    try:
+        is_first = first.get("id") == clip.get("id")
+        is_last = last.get("id") == clip.get("id")
+    except Exception:
+        return (True, True)
+    return (bool(is_first), bool(is_last))
 
 
 def _fade_env(n, sr, fade_in, fade_out):
@@ -3128,154 +3262,6 @@ def normalize_workers(workers=None):
     return max(1, min(upper, w))
 
 
-# ---------------- 方案 A：立绘 clip 边界交叉淡入 ----------------
-def _smoothstep(x):
-    """0..1 的平滑阶跃 3x²-2x³：两端一阶导为 0，起步/收尾都不会"顶"一下。"""
-    x = 0.0 if x < 0.0 else (1.0 if x > 1.0 else float(x))
-    return x * x * (3.0 - 2.0 * x)
-
-
-def _fig_vis_end(proj, st):
-    """该 FIG clip（起点 st）对应的立绘**实际可见结束时刻**（秒）。
-
-    FIG clip 的 dur 会拉满到下一句开始（哪怕中间立绘已退场），所以
-    clip 首尾相接 **不等于** 立绘连续在场。真正的可见时长取对话项里
-    语音时长（voice.dur），没有语音就退回对话 dur。
-    """
-    for d in (proj.get("dialogue") or []):
-        try:
-            if abs(float(d.get("t")) - st) > 0.05:
-                continue
-            vd = float((d.get("voice") or {}).get("dur") or 0.0)
-            if vd <= 0.0:
-                vd = float(d.get("dur") or 0.0)
-            return st + vd if vd > 0.0 else None
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
-def fig_blend_plan(proj, fps, n, aid=None):
-    """算出「哪几帧要做立绘边界交叉淡入」-> {帧序号: 新帧权重}。
-
-    **为什么在写编码器这一层做、而不是塞进 compose_frame**：导出是
-    「NW 线程乱序合成 + 按序写编码器」（见 VideoExportWorker.run）。
-    compose_frame 是无状态的纯函数，多线程下拿不到「上一帧成品」；
-    而写循环里天然是顺序的，上一帧就在手上 —— 混合因此**逐帧精确**，
-    不需要预渲染、不需要重跑泵、不会因为线程调度而抖动。
-
-    **为什么整帧混合是安全的**：背景 / 字幕 / 水印在相邻两帧像素相同，
-    out = w·cur + (1-w)·prev 在相同像素上恒等于原值，只有真正在动的
-    立绘会被拉出过渡（同一 clip 内 FIG 是唯一动的东西；BG 轨同时切的
-    那一两处会被顺带柔化，观感只会更好）。
-
-    两类窗口（项目配置，0 = 关闭）：
-    - `fig_blend_ms`（默认 200）：同轨内 clip 首尾相接的切换点。新 clip
-      首帧权重 smoothstep(1/F)（F=6 @30fps 时 ≈0.07，几乎全是旧姿态），
-      之后 F 帧爬到 1.0 —— 200ms 过渡。
-    - `fig_enter_ms`（默认 267 = 8 帧 @30fps）：立绘首次入场（首 clip 起点
-      >0）或留白后再出现。老实现 t=31.970 立绘是"啪"一下出现的（全片
-      最大差分 84.85），这里补入场淡入。
-    """
-    plan = {}
-    try:
-        bms = float(proj.get("fig_blend_ms", 200) or 0.0)
-    except (TypeError, ValueError):
-        bms = 200.0
-    try:
-        ems = float(proj.get("fig_enter_ms", 267) or 0.0)
-    except (TypeError, ValueError):
-        ems = 267.0
-    if bms <= 0.0 and ems <= 0.0:
-        return plan
-    fpb = max(1, int(round(bms / 1000.0 * fps))) if bms > 0 else 0
-    fpe = max(1, int(round(ems / 1000.0 * fps))) if ems > 0 else 0
-    try:
-        tracks = V._tracks_of(proj, aid)
-    except Exception:
-        return plan
-    for tr in tracks:
-        if not str(tr.get("name") or "").startswith("FIG"):
-            continue
-        if tr.get("hidden"):
-            continue
-        clips = sorted((c for c in (tr.get("clips") or [])
-                        if c.get("start") is not None),
-                       key=lambda c: float(c["start"]))
-        prev_end = None
-        prev_vis = None
-        prev_ex = None          # v3.7.2：上一 clip 的表情（判断是否需要硬切）
-        for c in clips:
-            st = float(c["start"])
-            # 帧序号必须与 _track_clip_at 的判定**逐帧一致**：那边是
-            # `start - EPS <= t`，所以新 clip 的首帧是满足 i/fps >= st-EPS
-            # 的最小 i（st=31.970@30fps -> (31.970-0.005)*30=958.95 -> 959）。
-            # 早先写成 ceil(st*fps) 会让窗口晚一帧：小数部分小的切点
-            # （如 42.102 -> 1263.06）硬切落在 1263、窗口却从 1264 起，
-            # 跳变整帧漏在窗口外没被柔化（实测 7 处 d0 仍 2.8~4.8）。
-            i0 = int(math.ceil((st - V.EPS) * fps - 1e-6))
-            contiguous = prev_end is not None and abs(st - prev_end) <= V.EPS * 2
-            # v3.7.2 修「表情残留」：**表情一变就不做整帧混合**。
-            # 整帧交叉淡入会把切点前那一帧（带**旧表情**）混进新帧，
-            # 于是切换后 3~5 帧能同时看到旧表情的残影（实测本工程
-            # 29 个表情切换边界全部命中，每处 3~5 帧）。
-            # 表情是**离散**状态，没有「连续过渡」可言 —— 引擎里换表情就是
-            # 换权重，不存在中间态。所以这里直接硬切（frames=0），
-            # 只有 motion 变了（动作连续）或纯入场时才保留淡入。
-            ex_a = str(prev_ex or "")
-            ex_b = str(c.get("expression") or "")
-            ex_changed = (prev_ex is not None) and (ex_a != ex_b)
-            if contiguous:
-                frames = 0 if ex_changed else fpb
-            else:
-                frames = fpe if i0 > 0 else 0     # 从 0 秒就在场：没有"入场"
-                if ex_changed:
-                    frames = 0
-            # 「留白后重新显现」：FIG clip 首尾相接，但上一句立绘早已退场
-            # 十几秒（如 t=122.570，上句可见结束 107.709）。clip 层面连续，
-            # 画面层面却是 alpha 0→1 的瞬间出现 —— 参数插值无法表达 alpha，
-            # 必须在这里补 alpha 淡入（下层是纯背景，整帧混合 == 淡入，不会
-            # 产生双层重影）。gap 阈值取 3s：本片相邻句间隙仅 1.35~2.17s。
-            #
-            # v3.7.2：**表情变了且上一帧人物还看得见** -> 这种淡入必须放弃。
-            # 上面的 frames=0 只挡住了「相接」的情况，这一段又会把 frames
-            # 改回 fpe（实测 c9/c9_1/c11/c14/c17_1/c41/c22 共 7 处）。判据
-            # 要区分两种「不是相接」：
-            #   · 上一句早已退场（画面上没人）-> 淡入是纯 alpha 渐显，保留
-            #   · 上一帧人物仍在（st - prev_vis 很小）-> 淡入会混入旧表情，跳过
-            vis_end = _fig_vis_end(proj, st)
-            if (not contiguous) or (frames <= 0):
-                if prev_vis is not None and (st - prev_vis) > 3.0 and i0 > 0:
-                    frames = 0 if ex_changed else fpe
-            for k in range(frames):
-                i = i0 + k
-                if i < 0 or i >= n:
-                    continue
-                w = _smoothstep((k + 1.0) / frames)
-                # 窗口重叠时取更接近 1 的那个，别把已经淡完的画面拉回去
-                if i in plan:
-                    w = max(plan[i], w)
-                plan[i] = w
-            prev_end = st + float(c.get("dur") or 0.0)
-            prev_vis = vis_end if vis_end is not None else prev_end
-            prev_ex = str(c.get("expression") or "")   # v3.7.2：记下本 clip 表情
-    return plan
-
-
-def blend_frame(prev, cur, w):
-    """把当前帧按权重 w 叠到上一帧成品上（w = 当前帧占比；1.0 = 原样返回）。
-
-    只影响 blend_plan 点到的那几十帧，其余帧零开销。"""
-    if prev is None or w >= 1.0:
-        return cur
-    if prev.shape != cur.shape:
-        return cur
-    import cv2
-    if w <= 0.0:
-        return prev.copy()
-    return cv2.addWeighted(cur, float(w), prev, float(1.0 - w), 0.0)
-
-
 # ---------------- 导出 Worker ----------------
 try:
     from PySide6.QtCore import QThread, Signal
@@ -3392,8 +3378,12 @@ try:
                 window = deque()
                 nxt = 0
                 written = 0
-                # 方案 A：立绘边界交叉淡入（写循环里顺序执行，见 fig_blend_plan）
-                blend_plan = fig_blend_plan(self.proj, fps, n, self.aid)
+                # v3.7.12：**立绘不做任何过渡动画**（用户明确要求）。
+                # 原来的「方案 A 立绘边界交叉淡入」（fig_blend_plan +
+                # blend_frame 整帧混合）已整体移除 —— 整帧混合会把切点前
+                # 那一帧（带旧表情/旧姿态）混进新帧，正是「表情残留」的
+                # 根源之一；而且人物切换就是要利落的硬切。
+                # 场景（背景）过渡不受影响，仍由 bg_transition 负责。
                 prev_out = None
                 # ---- v3.7.5 编码与合成**重叠** ----
                 # 原来编码（vw.write）在写循环里**同步**做，编码耗时
@@ -3426,10 +3416,7 @@ try:
                     if frame.shape[0] != H or frame.shape[1] != W:
                         frame = cv2.resize(frame, (W, H),
                                            interpolation=cv2.INTER_AREA)
-                    if blend_plan:
-                        wb = blend_plan.get(written)
-                        if wb is not None:
-                            frame = blend_frame(prev_out, frame, wb)
+                    # v3.7.12：立绘帧直出，不做任何混合（见上方注释）
                     prev_out = frame
                     # 编码线程写盘；写循环不阻塞在上面
                     pending.append(enc_pool.submit(

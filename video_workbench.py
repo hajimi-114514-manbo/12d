@@ -26,9 +26,9 @@ import time
 import numpy as np
 
 from PySide6.QtCore import (Qt, QTimer, QSize, QSettings, QEvent, QThread,
-                            Signal)
+                            Signal, QPropertyAnimation, QEasingCurve)
 from PySide6.QtGui import (QImage, QPixmap, QIcon, QKeySequence, QShortcut,
-                           QPainter)
+                           QPainter, QFont)
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel,
                                QFileDialog, QStackedLayout, QFrame, QSplitter,
                                QMessageBox, QApplication)
@@ -278,6 +278,39 @@ class _AudioCard(CardWidget):
         if self.on_add:
             self.on_add(self)
         super().mouseDoubleClickEvent(ev)
+
+
+class _FitScroll(ScrollArea):
+    """把内部面板高度贴合视口的滚动容器。
+
+    为什么需要：qfluentwidgets 的 ScrollArea 即便设了 widgetResizable=True，
+    也不会把内部 widget 从它自己的 sizeHint 往下压（实测面板 465px、视口
+    368px 时仍保持 465px，直接出滚动条），于是窗口够高时本可整屏显示的
+    面板也白留一条滚动条。这里在 resize 时按「视口高 vs 布局最小高取大」
+    主动 resize 内部 widget：够高就压到视口（不出滚动条），不够高就保持
+    最小高（出滚动条）——两种情况都不会出现控件互相压叠。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._fitting = False
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        w = self.widget()
+        if self._fitting or w is None or not self.widgetResizable():
+            return
+        self._fitting = True
+        try:
+            vp = self.viewport().size()
+            need = 0
+            lay = w.layout()
+            if lay is not None:
+                with contextlib.suppress(Exception):
+                    need = lay.minimumSize().height()
+            w.resize(vp.width(), max(vp.height(), need))
+        finally:
+            self._fitting = False
 
 
 class _FlowHost(QWidget):
@@ -1015,17 +1048,17 @@ class _FxCard(CardWidget):
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(3)
         name = str(eff.get("name") or "")
+        # v3.7.12：类型小标原来单独占卡片最底一行，卡片固定高 84、说明文字
+        # 又吃 stretch，窄卡/换 DPI 时最后那行只剩几个像素高，「滤镜」被裁成
+        # 「滤」。改成和名称同排右对齐：省一行高度，也不会再被压扁。
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(4)
         t = BodyLabel(name, self)
         t.setStyleSheet("color:%s; font-size:12px; font-weight:600;"
                         % TH.t("text_hi"))
         t.setToolTip(name)
-        lay.addWidget(t)
-        desc = str(eff.get("desc") or "")
-        d = CaptionLabel(desc, self)
-        d.setWordWrap(True)
-        d.setStyleSheet("color:%s; font-size:10px;" % TH.t("text_dim"))
-        d.setToolTip(desc)
-        lay.addWidget(d, 1)
+        head.addWidget(t, 1)
         # 类型小标（滤镜/镜头/复合），让人一眼知道会改什么
         kind = str(eff.get("kind") or "")
         ktxt = {"transform": "滤镜", "animation": "镜头",
@@ -1033,7 +1066,15 @@ class _FxCard(CardWidget):
         if ktxt:
             k = CaptionLabel(ktxt, self)
             k.setStyleSheet("color:%s; font-size:9px;" % TH.t("text_dim"))
-            lay.addWidget(k, 0, Qt.AlignRight)
+            k.setMinimumHeight(14)
+            head.addWidget(k, 0, Qt.AlignRight | Qt.AlignVCenter)
+        lay.addLayout(head)
+        desc = str(eff.get("desc") or "")
+        d = CaptionLabel(desc, self)
+        d.setWordWrap(True)
+        d.setStyleSheet("color:%s; font-size:10px;" % TH.t("text_dim"))
+        d.setToolTip(desc)
+        lay.addWidget(d, 1)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton and self.on_apply:
@@ -1451,10 +1492,26 @@ class VideoWorkbench(QWidget):
             self._cam_panel.applied.connect(self._apply_camera_path)
             self._cam_panel.preview_sampled.connect(self._on_camera_preview)
             self._cam_panel.preview_reset.connect(self._on_camera_reset)
-            self._cam_panel.setVisible(False)     # 默认不在特效页
-            _ch.addWidget(self._cam_panel)
+            # v3.7.12：面板自身最小高（表 150 + 6 个输入 + 两排按钮）在窗口
+            # 偏矮时超过左栏可用高度，Qt 会把输入行与按钮行压叠在一起（用户
+            # 截图里的重叠就是这么来的）。套一层 ScrollArea：面板保持自然
+            # 高度、高度不够时出竖向滚动条，几何上不可能再压叠。
+            self._cam_scroll = _FitScroll(self._content_host)
+            self._cam_scroll.setWidgetResizable(True)
+            self._cam_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            self._cam_scroll.setFrameShape(ScrollArea.NoFrame)
+            _cb = _inner_bg()
+            self._cam_scroll.setStyleSheet(
+                "QScrollArea{background:%s;border:none;}"
+                "QScrollArea::viewport{background:%s;}"
+                "QScrollArea > QWidget > QWidget{background:%s;}"
+                % (_cb, _cb, _cb))
+            self._cam_scroll.setWidget(self._cam_panel)
+            self._cam_scroll.setVisible(False)     # 默认不在特效页
+            _ch.addWidget(self._cam_scroll)
         except Exception:
             self._cam_panel = None
+            self._cam_scroll = None
         self.asset_scroll.setWidgetResizable(True)
         self.asset_host = _FlowHost()
         # v3.4.7：viewport 默认浅底，深色面板中间露一整块白（属性面板
@@ -1630,23 +1687,35 @@ class VideoWorkbench(QWidget):
         rl.setContentsMargins(12, 12, 12, 12)
         rl.setSpacing(8)
         rl.addWidget(StrongBodyLabel("工程属性", right))
-        r1 = QHBoxLayout()
-        r1.addWidget(CaptionLabel("分辨率", right))
+        # v3.7.20：分辨率与帧率合并到一行（原来各占一行，右侧面板太高）。
+        # 数字控件字体略缩小，让「1920×1080」「30」在一行里不显得拥挤。
+        prop_row = QHBoxLayout()
+        prop_row.setSpacing(6)
+        prop_row.addWidget(CaptionLabel("分辨率", right))
         self.cmb_res = ComboBox(right)
         for r in ("1920×1080", "1080×1920", "1280×720", "720×1280",
                   "1080×1080"):
             self.cmb_res.addItem(r)
         self.cmb_res.currentIndexChanged.connect(self._res_changed)
-        r1.addWidget(self.cmb_res, 1)
-        rl.addLayout(r1)
-        r2 = QHBoxLayout()
-        r2.addWidget(CaptionLabel("帧率", right))
+        # 数字/档位控件字号收小（11px），标签仍是 CaptionLabel 默认大小
+        _res_font = QFont(self.cmb_res.font())
+        _res_font.setPixelSize(11)
+        self.cmb_res.setFont(_res_font)
+        self.cmb_res.setFixedHeight(26)   # 与帧率控件等高，保证一行竖直对齐
+        prop_row.addWidget(self.cmb_res, 1)
+        prop_row.addWidget(CaptionLabel("帧率", right))
         self.spin_fps = TH.fix_spinbox(SpinBox(right))
         self.spin_fps.setRange(1, 120)
         self.spin_fps.setValue(30)
         self.spin_fps.valueChanged.connect(self._fps_changed)
-        r2.addWidget(self.spin_fps, 1)
-        rl.addLayout(r2)
+        _fps_font = QFont(self.spin_fps.font())
+        _fps_font.setPixelSize(11)
+        self.spin_fps.setFont(_fps_font)
+        # fix_spinbox 默认 minimumHeight=33，会比 ComboBox 高 4px；
+        # 统一压到 26 与分辨率控件等高。
+        self.spin_fps.setFixedHeight(26)
+        prop_row.addWidget(self.spin_fps, 1)
+        rl.addLayout(prop_row)
         self.dur_lbl = CaptionLabel("总时长：00:00.0", right)
         rl.addWidget(self.dur_lbl)
 
@@ -2194,7 +2263,16 @@ class VideoWorkbench(QWidget):
         pass  # VideoWindow 覆写
 
     # ---------- 保存 / 打开 ----------
-    def save_project(self, ask=False):
+    def save_project(self, ask=False, force=False):
+        """保存工程。
+
+        v3.7.16：**磁盘比内存新时不覆盖**（用户报「project.save 会把内存里
+        的旧状态写回磁盘覆盖我的修改」）。典型场景：外部工具/DSH 联动直接
+        改了 video_project.json，编辑器里的内存副本还是旧的，一存就把
+        外部修改抹掉。
+        判定：载入工程时记下磁盘 mtime；保存前再读一次，若比载入时新 ->
+        认为磁盘被外部改过，默认**拒绝保存**并提示（force=True 可强存）。
+        """
         if ask or not self.proj_dir:
             d = QFileDialog.getExistingDirectory(self, "选择工程目录", PROJ_BASE)
             if not d:
@@ -2202,11 +2280,29 @@ class VideoWorkbench(QWidget):
             self.proj_dir = d
             with contextlib.suppress(Exception):
                 self.timeline.set_proj_dir(self.proj_dir or "")
+        if not force:
+            try:
+                meta = os.path.join(self.proj_dir, META_NAME)
+                disk_mtime = os.path.getmtime(meta) if os.path.isfile(meta) else 0
+                loaded_at = float(getattr(self, "_loaded_mtime", 0) or 0)
+                if loaded_at and disk_mtime > loaded_at + 0.001:
+                    TOAST.toast_warn(
+                        self, "磁盘已被外部修改",
+                        "video_project.json 在载入后被改过（可能来自 DSH 联动或"
+                        "外部工具）。为避免覆盖你的修改，本次**未保存**。\n"
+                        "如确认要覆盖，请先「重新载入工程」或用强制保存。",
+                        duration=6000)
+                    return False
+            except Exception:
+                pass                        # 检测失败不阻止保存
         try:
             os.makedirs(self.proj_dir, exist_ok=True)
             with open(os.path.join(self.proj_dir, META_NAME), "w",
                       encoding="utf8") as f:
                 json.dump(self.proj, f, ensure_ascii=False, indent=1)
+            with contextlib.suppress(Exception):
+                self._loaded_mtime = os.path.getmtime(
+                    os.path.join(self.proj_dir, META_NAME))
             self._record_recent()
             TOAST.toast_ok(self, "已保存", os.path.basename(self.proj_dir), duration=2000)
             return True
@@ -2282,12 +2378,24 @@ class VideoWorkbench(QWidget):
         self.proj_dir = d
         with contextlib.suppress(Exception):
             self.timeline.set_proj_dir(self.proj_dir or "")
+        # v3.7.16：记下载入时的磁盘 mtime —— 保存前据此判断「磁盘是否被外部
+        # 改过」，避免把外部修改覆盖掉（见 save_project）
+        with contextlib.suppress(Exception):
+            self._loaded_mtime = os.path.getmtime(
+                os.path.join(d, META_NAME))
         self._sel_clip = None
         self._loading = True
         self._apply_project(None)
         self._loading = False
         self._seed_history()
         self.seek(0.0)
+        # v3.7.16：工程加载完成 —— 若 DSH 联动记忆为开，自动把服务接到
+        # 本工作台（_dsh_link_resume 在 l2d_rig_qt 里，容错调用避免反向依赖）
+        with contextlib.suppress(Exception):
+            _win = self.window()
+            fn = getattr(_win, "_dsh_link_resume", None)
+            if callable(fn):
+                QTimer.singleShot(0, _win, fn)
         return True
 
     # ================= 素材库 =================
@@ -2526,6 +2634,49 @@ class VideoWorkbench(QWidget):
         """当前页签选中的分类（None = 全部）。"""
         return self._tree_sel.get(self._asset_tab)
 
+    def _sync_cam_scroll_min(self, on):
+        """把运镜面板的自然高度声明成滚动容器的最小高（仅特效页）。
+
+        为什么需要：QScrollArea 自己的 sizeHint 只有几十像素，放进竖向布局
+        后拿不到应得高度——多出来的空间会被可伸缩的特效卡片区吃掉，面板被
+        压成 281px 又冒出滚动条，底部「预览 / 重置预览 / 应用到当前时刻」
+        还得滚动才能点到。
+        注意**不能**用 panel.sizeHint()：QScrollArea 的子 widget 的 sizeHint
+        会被当前几何反推（当前 281 就报 281），必须问 layout 的 sizeHint /
+        minimumSize；切页当下布局可能还没激活，先 activate() 一次拿到稳定值。
+        """
+        sc = getattr(self, "_cam_scroll", None)
+        p = getattr(self, "_cam_panel", None)
+        if sc is None or p is None:
+            return
+        if not on:
+            sc.setMinimumHeight(0)
+            return
+        lay = p.layout()
+        need = 0
+        if lay is not None:
+            with contextlib.suppress(Exception):
+                lay.activate()
+                need = max(lay.sizeHint().height(), lay.minimumSize().height())
+        if need <= 0:
+            need = p.minimumSizeHint().height()
+        sc.setMinimumHeight(need + 2)
+
+    # v3.7.20：内容区标题按页签取名。原来每页都叫「素材库」，但滤镜 /
+    # 转场 / 特效页根本不是素材库概念（那三页是预设效果，没有「素材」），
+    # 显示「素材库」会让用户以为走错页。角色/音频/背景才是真正的素材页。
+    _ASSET_TITLES = {
+        "media": "素材库", "audio": "素材库", "bg": "素材库",
+        "text": "剧情", "filter": "滤镜", "transition": "转场",
+        "template": "特效",
+    }
+
+    def _set_asset_title(self):
+        """按当前页签刷新内容区标题（统一入口，避免散落各 return 分支）。"""
+        with contextlib.suppress(Exception):
+            self.asset_header.setText(
+                self._ASSET_TITLES.get(self._asset_tab, "素材库"))
+
     def _rebuild_asset_cards(self):
         """重建左栏卡片。
 
@@ -2534,6 +2685,7 @@ class VideoWorkbench(QWidget):
         这里保存重建前的滚动位置，布局稳定后再恢复。
         """
         from PySide6.QtCore import QTimer
+        self._set_asset_title()
         try:
             _sb = self.asset_scroll.verticalScrollBar()
             _old_pos = _sb.value()
@@ -2607,9 +2759,18 @@ class VideoWorkbench(QWidget):
         with contextlib.suppress(Exception):
             self.btn_import_model.setVisible(filt == "media")
         # v3.6.2：运镜编辑器只在特效页出现（其他页它没意义，还占掉半屏）
+        # v3.7.12：显隐针对外层的 ScrollArea（_cam_panel 的父级已换）
+        # 面板套进 ScrollArea 后，QScrollArea 默认不把内部 widget 的最小宽度
+        # 传给上层布局，左栏会缩到 355px——比面板最小宽（514）还窄，横向直接
+        # 被裁（「背景（整个舞台）」下拉、精调区右列都会被切）。所以只在
+        # 特效页把面板最小宽同步给滚动容器，其它页清零，不影响别的页。
         with contextlib.suppress(Exception):
-            if getattr(self, "_cam_panel", None) is not None:
-                self._cam_panel.setVisible(filt == "template")
+            if getattr(self, "_cam_scroll", None) is not None:
+                on = (filt == "template")
+                self._cam_scroll.setVisible(on)
+                self._cam_scroll.setMinimumWidth(
+                    self._cam_panel.minimumSizeHint().width() if on else 0)
+                self._sync_cam_scroll_min(on)
         if filt == "text":
             # F1：文本页 = 剧情编辑器
             self._show_script_editor(True)
@@ -4152,11 +4313,11 @@ class VideoWorkbench(QWidget):
         self._build_bg_transition_ms_row()
 
         # ---- 背景转场（视频导出生效）----
+        # v3.7.16：移除「渐变黑场」选项（与旧 _scene_fade 的黑场残留混淆，
+        # 造成整片闪烁）。只留渐变 + 关闭。
         bg_opts = (
             ("背景渐变", "旧背景淡出、新背景淡入，同时可见（交叉渐变）",
              BT.KIND_CROSSFADE),
-            ("背景渐变黑场", "先淡到全黑，再从黑淡出新背景（时间跳跃/换场景）",
-             BT.KIND_BLACK),
             ("背景转场：关", "背景硬切，不做任何过渡", BT.KIND_NONE),
         )
         for title, desc, kind in bg_opts:
@@ -4192,31 +4353,37 @@ class VideoWorkbench(QWidget):
                 self.asset_host)
             self.asset_flow.addWidget(card)
 
-        # ---- v3.7.2：BGM 淡入淡出（导出视频/仅音轨都生效）----
+        # ---- v3.7.16：BGM 淡入 / 淡出**拆开**（用户要求）----
+        # 原来「淡入淡出」绑在一张卡上（2s/2s 一起开关），但实际需求常常
+        # 只要一头：整条 BGM 的开头淡入、结尾淡出；或者只有片段衔接处的
+        # 短淡入。拆成两组独立卡片，互不影响。
         cur_fade = (self.proj or {}).get("bgm_fade") or {}
         fi = int(cur_fade.get("fade_in") or 0)
         fo = int(cur_fade.get("fade_out") or 0)
-        enabled = (fi > 0 or fo > 0)
-        fade_opts = (
-            ("BGM 淡入淡出：开（2s）",
-             "每段 BGM 起点淡入 2 秒、收尾淡出 2 秒　【导出有效】",
-             {"fade_in": 2000, "fade_out": 2000}),
-            ("BGM 淡入淡出：开（0.8s）",
-             "短促一点的淡入淡出，适合快节奏　【导出有效】",
-             {"fade_in": 800, "fade_out": 800}),
-            ("BGM 淡入淡出：关",
-             "BGM 直接切入切出（默认）",
-             None),
+        # 淡入组：（时长ms, 标题, 说明）；None=关
+        fade_in_opts = (
+            (2000, "BGM 淡入：2 秒", "每段 BGM 起点用 2 秒渐入　【导出有效】"),
+            (800, "BGM 淡入：0.8 秒", "短淡入，适合片段衔接　【导出有效】"),
+            (None, "BGM 淡入：关", "BGM 起点直接切入（默认）"),
         )
-        for title, desc, cfg in fade_opts:
-            on = (enabled and cfg is not None and
-                  fi == cfg["fade_in"] and fo == cfg["fade_out"]) or \
-                 (not enabled and cfg is None)
-            card = _TemplateCard(
-                ("✓ " if on else "") + title, desc,
-                (lambda c=cfg: self._apply_bgm_fade(c)),
-                self.asset_host)
-            self.asset_flow.addWidget(card)
+        fade_out_opts = (
+            (2000, "BGM 淡出：2 秒", "每段 BGM 收尾用 2 秒渐出　【导出有效】"),
+            (800, "BGM 淡出：0.8 秒", "短淡出，适合片段衔接　【导出有效】"),
+            (None, "BGM 淡出：关", "BGM 收尾直接切出（默认）"),
+        )
+        for group, cur_ms in ((fade_in_opts, fi), (fade_out_opts, fo)):
+            for ms, title, desc in group:
+                on = (ms is not None and cur_ms == ms) or \
+                     (ms is None and cur_ms <= 0)
+                card = _TemplateCard(
+                    ("✓ " if on else "") + title, desc,
+                    (lambda kind=group, ms_=ms: self._apply_bgm_fade(
+                        {"fade_in" if kind is fade_in_opts else "fade_out":
+                         ms_} if ms_ is not None
+                        else {"off_kind":
+                              "in" if kind is fade_in_opts else "out"})),
+                    self.asset_host)
+                self.asset_flow.addWidget(card)
 
         # ---- 引擎原生转场预设（仅 WebGAL；已在上面的块里给了视频侧入口）----
         for p in TR.catalog():
@@ -4236,19 +4403,37 @@ class VideoWorkbench(QWidget):
             QTimer.singleShot(0, self._fit_asset_card_widths)
 
     def _apply_bgm_fade(self, cfg):
-        """设置 BGM 淡入淡出（v3.7.2）。cfg=None 表示关闭（删键）。
+        """设置 BGM 淡入/淡出（v3.7.2，v3.7.16 拆分）。
 
-        写 proj["bgm_fade"]，单位毫秒；只作用于 BGM/音乐轨（见
-        video_export._fade_of），不碰配音。
+        cfg 形态（**两键独立**，互不覆盖）：
+          {"fade_in": ms}   只改淡入，淡出保持原值
+          {"fade_out": ms}  只改淡出，淡入保持原值
+          {"off_kind": "in"|"out"}  只关掉某一头
+          {"fade_in": 0, "fade_out": 0} / None  全关（删键）
+        单位毫秒；只作用于 BGM/音乐轨（见 video_export._fade_of），不碰配音。
         """
-        if cfg is None:
-            self.proj.pop("bgm_fade", None)
-            msg = "BGM 淡入淡出已关闭（直接切入切出）"
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cur = dict(self.proj.get("bgm_fade") or {})
+        if "off_kind" in cfg:
+            cur["fade_in" if cfg["off_kind"] == "in" else "fade_out"] = 0
         else:
-            self.proj["bgm_fade"] = {"fade_in": int(cfg["fade_in"]),
-                                    "fade_out": int(cfg["fade_out"])}
-            msg = ("BGM 淡入 %dms / 淡出 %dms（导出视频与仅音轨都生效）"
-                   % (int(cfg["fade_in"]), int(cfg["fade_out"])))
+            if "fade_in" in cfg:
+                cur["fade_in"] = max(0, int(cfg["fade_in"]))
+            if "fade_out" in cfg:
+                cur["fade_out"] = max(0, int(cfg["fade_out"]))
+        # 双头都是 0 = 没有任何淡变 -> 删键（老工程零 diff）
+        fi = int(cur.get("fade_in") or 0)
+        fo = int(cur.get("fade_out") or 0)
+        if fi <= 0 and fo <= 0:
+            self.proj.pop("bgm_fade", None)
+            msg = "BGM 淡入/淡出已关闭（直接切入切出）"
+        else:
+            self.proj["bgm_fade"] = {"fade_in": fi, "fade_out": fo}
+            parts = []
+            if fi > 0: parts.append("淡入 %dms" % fi)
+            if fo > 0: parts.append("淡出 %dms" % fo)
+            msg = "BGM %s（导出视频与仅音轨都生效）" % " / ".join(parts)
         self.push_history()
         self._after_edit()
         if self._asset_tab == "transition":
@@ -4280,9 +4465,9 @@ class VideoWorkbench(QWidget):
             self._rebuild_asset_cards()
 
     def _apply_bg_transition(self, kind, preset=None):
-        """设置背景/全片转场（v3.7.1/v3.7.2）。
+        """设置背景/全片转场（v3.7.1/v3.7.2，v3.7.16 移除黑场）。
 
-        kind = crossfade/black/none（基础两档），或传 preset（引擎预设名，
+        kind = crossfade/none（基础两档），或传 preset（引擎预设名，
         用于 slide/zoom/blur/shockwave —— 方向、时长都从预设派生）。
         写 proj["bg_transition"]，**导出视频生效**。
         """
@@ -4330,8 +4515,7 @@ class VideoWorkbench(QWidget):
                 "kind": kind, "duration_ms": int(dlg_ms), "at": "clip",
             }
             msg = ("%s（%dms，仅导出视频；背景片段边界自动过渡）"
-                   % ("背景渐变" if kind == BT.KIND_CROSSFADE
-                      else "背景渐变黑场", dlg_ms))
+                   % ("背景渐变", dlg_ms))
         # 时长已落盘：后续以工程回显为准，别再让「用户改过」标记覆盖预设时长
         self._bg_ms_user_set = False
         self.push_history()
@@ -4626,7 +4810,8 @@ class VideoWorkbench(QWidget):
                 self.btn_add_file.setVisible(not show)
             if self.btn_add_puppet is not None:
                 self.btn_add_puppet.setVisible(not show)
-            self.asset_header.setText("剧情" if show else "素材库")
+            # v3.7.20：标题统一由 _set_asset_title 按页签设置（见 _ASSET_TITLES），
+            # 这里不再写死，避免切到滤镜/转场/特效页时残留「素材库」。
         except Exception:
             pass
         if show:
@@ -4642,9 +4827,9 @@ class VideoWorkbench(QWidget):
             self.asset_scroll.setVisible(not show)
             self.asset_empty.setVisible(False if show else
                                         self.asset_empty.isVisible())
-            self.asset_header.setText("背景" if show else "素材库")
+            # v3.7.20：标题统一由 _set_asset_title 按页签设置。
             if show:
-                # 头行交给面板自己的计数标签；「素材库」标题保留也没关系
+                # 头行交给面板自己的计数标签
                 pass
         except Exception:
             pass
@@ -4652,6 +4837,36 @@ class VideoWorkbench(QWidget):
     def _filter_assets(self, key):
         self._asset_tab = str(key) if key else "media"
         self._rebuild_asset_cards()
+        self._animate_content_fade()
+
+    def _animate_content_fade(self):
+        """v3.7.20：切页签后内容区淡入，给切换一个柔和的过渡反馈。
+
+        对内容区整体做 windowOpacity 0→1（150ms，Out 缓动）。用户选定的
+        「内容区淡入」方案 —— 比下划线/图标动效更柔，且不影响点击响应。
+        要点：
+          · 动画对象复用（快速连点不累积 QPropertyAnimation）；
+          · 只对 _content_host 做透明度，标题/卡片/背景面板都在里面，
+            整体一起淡入，观感统一；
+          · 结束时把 opacity 复位到 1.0，避免后续控件在半透明态被误绘。
+        """
+        host = getattr(self, "_content_host", None)
+        if host is None:
+            return
+        try:
+            anim = getattr(self, "_content_fade_anim", None)
+            if anim is None:
+                anim = QPropertyAnimation(host, b"windowOpacity", self)
+                anim.setDuration(150)
+                anim.setEasingCurve(QEasingCurve.OutCubic)
+                self._content_fade_anim = anim
+            # 复用前先停，避免上一次未播完时状态叠在一起
+            anim.stop()
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.start()
+        except Exception:
+            pass
 
     def _add_asset_to_timeline(self, src, track_id=None):
         """双击卡片：追加到对应轨末尾。track_id 指定时直接用该轨。"""

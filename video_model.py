@@ -974,15 +974,13 @@ def _num(x, dft=0.0):
 
 
 def _sanitize_fig_blend(obj):
-    """立绘边界淡入参数（方案 A，工程级）。返回 dict 或 None。
+    """立绘边界淡入参数（**已废弃**，v3.7.12）。仅为兼容旧工程读入。
 
-    只在**显式写了键**时输出，保证老工程 load→save 零 diff（与 transition
-    同一口径）。两个都缺失时返回 None，导出侧按默认 200/267 处理。
-
-    · fig_blend_ms：同一 FIG 轨内 clip 首尾相接处的交叉淡入时长，夹到
-      [0, 2000]，0 = 关闭（要能关掉，调参/对比复测都靠它）
-    · fig_enter_ms：立绘从无到有（首 clip 起点 >0，或留白后再出现）的
-      入场淡入时长，同上夹到 [0, 2000]，0 = 关闭
+    v3.7.12 用户明确要求「只对场景做过渡动画，人物不做」—— 立绘的
+    clip 边界交叉淡入（fig_blend_plan/blend_frame）已整体移除，
+    这两个键**不再有任何效果**。保留 sanitize 只是把旧工程里的
+    键值原样吞掉（load→save 零 diff），避免 save 时冒出新键；
+    新代码不要再读它们。
     """
     if not isinstance(obj, dict): return None
     out = {}
@@ -1009,8 +1007,9 @@ def _sanitize_bg_transition(raw):
     # v3.7.8：允许 "none" 落盘。UI 的「背景转场：关」现在写的是
     # {"kind":"none"}（而不是删键），这里若把它当脏值丢掉，键会消失，
     # 于是 bg_transition.config() 又回退去读 transition.video_kind，
-    # 「关掉转场」保存重开后就变成「又开了交叉渐变」。
-    if kind not in ("none", "crossfade", "black", "slide", "zoom", "blur",
+    # 「关掉转场」保存重开后变成「又开了交叉渐变」。
+    # v3.7.16：移除 "black"（黑场已整体下线，见 bg_transition 模块头）。
+    if kind not in ("none", "crossfade", "slide", "zoom", "blur",
                     "shockwave"):
         return None
     try:
@@ -1036,14 +1035,25 @@ def _sanitize_bgm_fade(raw):
     """BGM 淡入淡出（工程级）。返回 dict 或 None。
 
     只作用于 BGM/音乐轨（不碰配音）。单位毫秒，夹到 [0, 10000]。
-    两值都为 0 -> None（不写键，保持老工程零 diff）。
+
+    v3.7.16：**{0,0} 必须保留**（不能当"未设置"丢掉）。旧实现两值都为 0
+    就返回 None，于是「我想明确关掉淡入淡出」写 {fade_in:0, fade_out:0}
+    会被丢掉，工程又继承工程级默认 —— 用户只能写 1ms 绕过（听感等于无，
+    但数据是脏的）。现在：
+      · 键**存在**（哪怕值是 0）-> 保留，0 = 明确关闭
+      · 键**不存在**（整个 dict 没有 fade_in/fade_out）-> None（未设置）
+    淡入/淡出**各自独立**：只有 fade_in 键时，fade_out 缺省 0。
     """
     if not isinstance(raw, dict):
         return None
-    fi = int(max(0.0, min(10000.0, _num(raw.get("fade_in"), 0.0))))
-    fo = int(max(0.0, min(10000.0, _num(raw.get("fade_out"), 0.0))))
-    if fi <= 0 and fo <= 0:
-        return None
+    has_in = "fade_in" in raw
+    has_out = "fade_out" in raw
+    if not has_in and not has_out:
+        return None            # 完全没有 fade 键 = 未设置
+    fi = int(max(0.0, min(10000.0, _num(raw.get("fade_in"), 0.0)))) \
+        if has_in else 0
+    fo = int(max(0.0, min(10000.0, _num(raw.get("fade_out"), 0.0)))) \
+        if has_out else 0
     return {"fade_in": fi, "fade_out": fo}
 
 

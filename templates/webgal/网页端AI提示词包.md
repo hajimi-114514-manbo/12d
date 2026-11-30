@@ -154,9 +154,9 @@
 - `731135920-1-30280`、`78896502-1-30216`、`A1`、`AAAA834900-1-30280`
 - `到第二1`、`夜晚书`、`大雨还在下`
 
-### 立绘 model（399 套 / 12 角色，Live2D 整合包）
+### 立绘 model（395 套 / 12 角色，Live2D 整合包）
 
-> **本库分两类：官方原版（97 套）与改模（302 套）。**写脚本**优先用官方原版**——名字干净、无重名副本、经过验证；改模只在剧情明确需要特殊服装时再用。
+> **本库分两类：官方原版（97 套）与改模（298 套）。**写脚本**优先用官方原版**——名字干净、无重名副本、经过验证；改模只在剧情明确需要特殊服装时再用。
 
 #### 官方原版（推荐优先使用，名字可直接照抄）
 
@@ -174,11 +174,11 @@
 
 #### 改模（按改模作者分组，仅在需要特殊服装时使用）
 
-- **夜皇依月**（共 194 套）：tomori 56套、anon 50套、sakiko 49套、taki 12套、soyo 6套、uika 6套、umiri 6套、rana 4套、mutsumi 3套、lib 2套
-- **北极暖水港**（共 59 套）：sakiko 22套、tomori 9套、anon 7套、soyo 7套、taki 4套、umiri 4套、mutsumi 3套、uika 2套、lib 1套
-- **紫铜Kris**（共 21 套）：anon 12套、sakiko 3套、lib 2套、tomori 2套、soyo 1套、uika 1套
-- **未署名**（共 20 套）：sakiko 8套、tomori 5套、soyo 3套、taki 3套、mutsumi 1套
-- **冲矢明逸**（共 8 套）：tomori 3套、uika 2套、lib 1套、nyamu 1套、sakiko 1套
+- **夜皇依月**（共 192 套）：tomori 56套、anon 50套、sakiko 49套、taki 12套、soyo 6套、uika 6套、umiri 6套、rana 4套、mutsumi 3套
+- **北极暖水港**（共 58 套）：sakiko 22套、tomori 9套、anon 7套、soyo 7套、taki 4套、umiri 4套、mutsumi 3套、uika 2套
+- **未署名**（共 21 套）：sakiko 8套、tomori 5套、soyo 3套、taki 3套、mutsumi 1套、lib 1套
+- **紫铜Kris**（共 20 套）：anon 12套、sakiko 3套、tomori 2套、lib 1套、soyo 1套、uika 1套
+- **冲矢明逸**（共 7 套）：tomori 3套、uika 2套、nyamu 1套、sakiko 1套
 
 > 改模完整清单（含每套的中文服装名）见索引文件或 DS ASSETS 查询；**改模目录名常带中文括号和 `(1)` 副本**，照抄时务必逐字复制，别自己规范化。
 

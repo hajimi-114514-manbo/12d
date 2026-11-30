@@ -421,7 +421,8 @@ const poseLastByRef = new Map();                 // ref -> {names, vals}
 let poseBlendArms = 0;
 let poseBlendFails = 0;
 let poseBlendStat = { state: "idle" };
-const __poseLog = window.__poseLog = [];     // 调试环（诊断姿态插值时序）
+window.__MUPPET_PAGE_VER__ = "v3718-natural-fade";
+  const __poseLog = window.__poseLog = [];     // 调试环（诊断姿态插值时序）
 let __poseTicks = 0;
 function __poseSeq() { return __poseTicks; }
 function _plog(o) {
@@ -940,6 +941,18 @@ function slot(id) {
   if (!s) { s = { queue: Promise.resolve(), model: null, ref: "", fit: 1, k: 0, dt: undefined }; slots.set(id, s); }
   return s;
 }
+
+// v3.7.17：**表情参数调试读出**（排查「导出端嘴角/眼部扭曲」）。
+// 表情参数分 set/add/mult 三类，mult 是**连乘** —— 若切换瞬间新旧表情同帧
+// 叠加，mult 参数会被连乘，眼部开合/嘴角 smile 权重就会错乱。这个接口
+// 让宿主侧能逐帧读出真实参数值，判断「旧表情是否真的退场干净」。
+window.__muppetReadParams = function (modelId) {
+  const s = slots.get(modelId);
+  if (!s || !s.model) return null;
+  const im = s.model.internalModel;
+  if (!im || !im.coreModel) return null;
+  return im;
+};
 function enqueue(id, fn) {
   const s = slot(id);
   s.queue = s.queue.then(fn).catch((e) => {
@@ -1108,7 +1121,7 @@ const puppetAPI = {
     const e = list.find(k => k.toLowerCase() === want) ||
               list.find(k => k.toLowerCase().includes(want));
     if (!e) { sendEvt("error", { code: "unknownExpression", name }); return; }
-    s.model.expression(e);
+    try { s.model.expression(e); } catch (eExpr) { /* 切换失败：保留旧状态 */ }
     last.expression[modelId] = e;
     if (keepPhase) return;              // 相位保持连续，动作不断档
     s.k = 0;                            // 同 playMotion：表情切换重走相位
@@ -1763,6 +1776,16 @@ const puppetAPI = {
 window.__muppetOnCmd = function (j) {
   let e;
   try { e = JSON.parse(j); } catch (err) { return; }
+  // v3.7.15：命令日志（诊断动作/表情下发链路；只记关键命令，上限 200 条）
+  try {
+    if (e.cmd === "playMotion" || e.cmd === "setExpression") {
+      (window.__muppetCmdLog = window.__muppetCmdLog || []).push({
+        cmd: e.cmd, name: e.args && e.args.name,
+        keepPhase: e.args && e.args.keepPhase
+      });
+      if (window.__muppetCmdLog.length > 200) window.__muppetCmdLog.shift();
+    }
+  } catch (logErr) { /* 忽略 */ }
   const a = e.args || {};
   switch (e.cmd) {
     case "loadModel": enqueue(a.modelId, () => puppetAPI.loadModel(a.modelRef, a.modelId, a.poseParams)); break;
@@ -2271,6 +2294,8 @@ window.__muppetState = function () {
   const m = one && one.model;
   return {
     booted, pixi: !!window.PIXI, sdk2: !!window.Live2DModelWebGL,
+    // v3.7.15：页面版本标记（验证 HTML 改动是否真的加载到位）
+    pageVer: window.__MUPPET_PAGE_VER__ || "",
     stageChildren: app ? app.stage.children.length : -1,
     models, lastMotion: last.motion, lastExpression: last.expression,
     transform: last.transform,

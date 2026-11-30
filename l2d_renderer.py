@@ -386,10 +386,20 @@ class L2DRenderer(object):
         动作/呼吸/物理因此不会「归零再起步」。
 
         ex 为空串 = 清空表情（回到模型默认脸），走页面侧 resetExpression。
+
+        v3.7.18：**恢复 SDK 原生渐变**。v3.7.15~17 为了「消灭表情残留」把
+        表情改成硬切（instant），实际把预览里自然的交叉淡化一并砍掉了 ——
+        用户明确要求「动作过渡和表情自然过渡要有」。机制核查（bundle
+        index.es 的 MotionQueueManager.startMotion）：新条目进场时会给所有
+        旧条目重设 fadeOut = 模型定义的 expressionFadingDuration（Cubism2
+        默认 500ms），因此旧条目权重 1→0、新条目 0→1，是真正的交叉淡化，
+        **mult 类参数不会连乘**。之前测到的「13 帧残留」就是这 500ms 的
+        渐变本体（30fps ≈ 15 帧），不是缺陷。
         """
         r = self._cmd({"cmd": "setExpression", "args": {
             "modelId": mid, "name": str(ex or ""), "fadeMs": POSE_MS,
-            "keepPhase": bool(keep_phase)}}, timeout=timeout)
+            "keepPhase": bool(keep_phase)}},
+            timeout=timeout)
         if r.get("err"):
             self._last_err = "setExpression: %s" % r["err"]
             return False
@@ -738,7 +748,8 @@ class L2DRenderer(object):
                 # 让新动作立刻接管而**不重置 elapsedTime/相位**。与预览
                 # stage_preview.html 的 playMotion FORCE 路径一致。
                 self._cmd({"cmd": "playMotion", "args": {
-                    "modelId": mid, "name": mo, "fadeMs": POSE_MS, "keepPhase": True}})
+                    "modelId": mid, "name": mo, "fadeMs": POSE_MS,
+                    "keepPhase": True}})
                 # **clip 切换连续性**：新 clip 的 t_local 从 0 开始，k 会比
                 # 上一 clip 的 k 小。seek 默认会判定「回拖」触发 _restartMotion，
                 # 把动作又重置了。这里**不重置 s.k**，而是把 k 映射到「当前相位
@@ -746,7 +757,8 @@ class L2DRenderer(object):
                 # 具体映射在 seek 里做（allowRestart=False 时 target < s.k
                 # 不重启，而是继续推进到 s.k + target）。
                 if ex_changed:
-                    # 动作与表情同时换：表情单独补一条，**不重载模型**
+                    # 动作与表情同时换：表情单独补一条（走 SDK 原生渐变），
+                    # **不重载模型**
                     self._set_expression(mid, ex)
                 self._sig_by_mid[mid] = sig
             elif ex_changed:
