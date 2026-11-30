@@ -309,7 +309,110 @@ grab 像素抽检每个图标中心 110~206 个非背景像素（证明图标真
 时长/目标/属性/区间/播放/复位 6 项全过；分辨率帧率同一行、不重叠、字号
 均 11px。回归 26/26 全绿。
 
+### 2.16 v3.7.21：未保存退出守卫真正生效
+
+用户报「退出时没有保存工程需要提醒确认是否退出」（即现在不提醒）。
+
+**根因**：`VideoWorkbench.project_dirty()` 原来**没有 return**，只调用
+`project_dirty_changed()` 发标题星号通知；而视频窗 `FluentShellWindow.closeEvent`
+（l2d_rig_qt.py:5418）写的是 `dirty = bool(wb.project_dirty())` ——
+`bool(None) == False`，**守卫从来不触发**。（`close_guard.py` 三按钮对话框
+一直都在，只是没被调用到。）
+
+**修法**（video_workbench.py + l2d_rig_qt.py）：
+- `VideoWorkbench` 新增 `_saved_snapshot`：保存/载入后记工程快照
+- `project_dirty()` 改为**返回 bool**：当前工程签名 != 基线即脏；无基线
+  时按「有无实质内容」判；撤销回保存点自动判干净
+- 通知与查询解耦：`project_dirty()` 纯查询；`push_history()` / `_restore_hist()`
+  / 保存成功后显式调 `project_dirty_changed()` 刷标题（避免递归）
+- `_open_video_window` 的标题回调改为读实时 `wb.project_dirty()`，
+  保存后能自动去掉 `*`；`_seed_history()` 也重置基线
+- 主窗 `MainWindow.closeEvent`（rig 工作台）不受影响，仍走自己的判据
+
+**验证**（`D:\scripts\temp\verify_unsaved_exit.py`）：脏判定 6 项、close_guard
+三态 5 项、closeEvent 拦截 3 项全过；真实回调无递归、标题星号联动正确；
+回归 26/26 全绿。**代码已落盘但未重启**（用户此前正在导出视频）。
+
 ## 三、需要 Marvis 接手的事项
+
+### 2.17 v3.7.23：「人物总是眯眯眼」根因 —— 表情队列条目永不退场
+
+用户报「人物总是眯眯眼」，并问「是否可以把人物线路和背景线路区分开」。
+经查**不是线路问题**（背景/立绘是分开的合成层），是**表情队列累积**。
+
+**决定性证据**（脚本逐个切表情后读 SDK 内部队列）：
+
+修复前：
+```
+thinking02 → 队列 1 条目 [mult 0.85, finished=false]
+smile02    → 队列 2 条目 [mult 0.00, finished=false]   ← 旧条目没走
+thinking01 → 队列 2 条目 [mult 0.69, finished=false]   ← 旧条目仍然 live
+serious01  → 队列 2 条目 [mult 0.80, finished=false]
+...（此后恒为 2 条，每个条目 finished 都是 false）
+```
+
+**机制**（读 `live2d.min.js` Cubism2 源码确认）：
+- 表情对象的 fadeIn/fadeOut 都是 500ms，但**表情没有时长**
+  （`getDurationMSec()` 返回 -1），`updateParam` 首次执行时把条目的
+  `_$Do`（结束时刻）设成 **-1 = 永不结束**
+- 权重公式 `aK = (fadeOut==0 || _$Do<0) ? 1 : ...` → **恒为 1**
+- `MotionQueueManager.startMotion` 虽会给旧条目调 `_$qS(fadeOut)`，
+  但已进场条目不会再走那段初始化，实际旧条目长期留着
+
+**为什么表现成眯眯眼**：表情的 mult 参数是**连乘**
+（`multParamFloat`：`v*(1+(val-1)*w)`）。`smile02` 的
+`PARAM_EYE_R_OPEN mult=0`（闭眼笑）只要还在队列里，就会和后续任何表情
+连乘 → 眼睛被乘成 0。而项目里表情序列频繁经过 smile02（c8/c8_2_1/c10/
+c12/c41...），所以**从第一次 smile02 之后，后面所有表情的眼睛都被压住**。
+这解释了用户看到的「总是眯眯眼」以及「同一表情在不同时间点不一样」。
+
+**修法**（`stage_preview.html` 的 `setExpression`）：
+- 切表情前先 `stopAllExpressions()` 清掉旧队列条目
+- 空表情分支同理（先 stop 再 `resetExpression()`）
+- 新表情仍按自身 500ms fade-in 进场 → **自然过渡保留**，
+  区别只是旧表情立即退场、不再连乘
+
+**验证**（`D:\scripts\temp\verify_expr_fix.py`，切 9 个表情）：
+修复后队列**始终 = 1 条**（只有当前表情），逐项 eyeMult 为
+0.85 / 0 / 0.69 / 0.8 / 0 / None / 0.85 / 0.69 / 0.65，全部 `live=1`。
+**PASS**。回归 26/26 全绿。
+
+**测量上的坑（重要，避免重复踩）**：
+- 离屏环境（`QT_QPA_PLATFORM=offscreen`）**渲染不出立绘**：导出画面里
+  只有剪影占位卡（灰色圆头像），任何像素级眼部测量都会得到饱和值
+  （实测多组恒为 75 / 216 / 27）。**不要再试图用离屏导出做像素验证**。
+- 之前用「眼部亮带高度」在**真实成片**上测到的差异（c8 vs c41 差 35+）
+  主要来自**背景不同**，不是表情差异 —— 同一场景内的 smile02 三次
+  测量完全一致（69/69/69）。
+- 可靠的验证途径只有两条：①读 SDK 内部状态（队列/参数）；②在**有图形
+  界面**的实机上导出成片再测。
+
+**终于跑通像素级验证的正确姿势**（2026-11-30 摸出来的，很有用）：
+1. **不要设** `QT_QPA_PLATFORM=offscreen`（用真实 windows 平台，
+   `QApplication.platformName()` == "windows"）
+2. `l2d_animate` 传 **True**（不能传 False：`False` 会
+   `configure(False)` 把泵关掉；传 None 也不会自己启动）
+3. **必须由主线程手动启动泵**：
+   ```python
+   PM.pump().configure(True, fps=30.0, workers=N)
+   PM.pump().start()          # ← 关键，worker 自己不启动
+   w = VE.VideoExportWorker(..., l2d_animate=True)
+   ...
+   PM.pump().stop()
+   ```
+   之前 pump stats 全是 0（requests=0）就是因为漏了 start()。
+   跑通后 stats 形如 `requests=3297 served=3297 failed=0`，
+   导出画面有真实立绘（非背景占比 >90%，剪影卡只有 16%）。
+
+**修复后的实测画面**（`D:\scripts\temp\eye_fixed_real.png`，10 个片段）：
+c8a thinking02=正常睁眼 / c8 smile02=闭眼笑 / c8_1 thinking01=半睁 /
+c8_2 serious01=正常睁眼 / c8_2_1 smile02=闭眼笑 / c8_3 smile01=正常睁眼 /
+c8_4 thinking02=正常睁眼 / c9 thinking01=半睁 / c9_1 serious02=半睁 /
+c10 smile02=闭眼笑。
+**关键：经过多次 smile02 之后，thinking02/serious01/smile01 仍正常睁眼**
+—— 这正是修复前做不到的（那时会被 mult=0 压死）。
+
+## 三（原）需要 Marvis 接手的事项
 
 ### 2.13 v3.7.18：恢复 SDK 原生渐变（撤销 v3.7.15~17 的硬切）
 

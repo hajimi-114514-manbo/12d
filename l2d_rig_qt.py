@@ -5917,7 +5917,11 @@ def _open_video_window(proj_dir=None):
         win.setWindowTitle("木偶工作室 v%s - %s%s" % (
             VERSION, title["name"], "*" if dirty else ""))
 
-    wb.project_dirty_changed = lambda: set_proj(title["name"], True)
+    # v3.7.21：标题星号跟随真实脏状态（保存后能自动清掉）。
+    # project_dirty() 现在返回 bool；保存成功后 save_project 会调这个回调，
+    # 这儿按实时状态刷新，而不是无条件写死 True。
+    wb.project_dirty_changed = lambda: set_proj(
+        title["name"], wb.project_dirty())
     file_btn, edit_btn, _ = _build_video_menus(win, wb, set_proj)
     win.file_btn = file_btn          # 供测试/外部访问三个菜单按钮
     win.edit_btn = edit_btn

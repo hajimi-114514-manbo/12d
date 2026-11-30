@@ -1312,6 +1312,9 @@ class VideoWorkbench(QWidget):
         self._sources = VE.SourceManager()
         self._hist = []
         self._hist_i = -1
+        # v3.7.21：未保存脏状态基线。保存/载入后记下工程快照，
+        # project_dirty() 用「当前 proj 是否与基线一致」判断，供退出守卫读取。
+        self._saved_snapshot = None
         self._t = 0.0
         self._playing = False
         self._tick_busy = False
@@ -2217,6 +2220,10 @@ class VideoWorkbench(QWidget):
     def _seed_history(self):
         self._hist = [V.clone_project(self.proj)]
         self._hist_i = 0
+        # v3.7.21：载入/新建工程后，把当前内容设为「已保存基线」。
+        # 新建未命名工程（无 proj_dir）也设基线，避免一开窗口就弹退出确认；
+        # 真正的「新工程有内容未存」由用户编辑后 push_history 自然变脏。
+        self._saved_snapshot = self._proj_signature(self.proj)
 
     def push_history(self):
         snap = V.clone_project(self.proj)
@@ -2228,7 +2235,7 @@ class VideoWorkbench(QWidget):
         if len(self._hist) > 60:
             self._hist.pop(0)
         self._hist_i = len(self._hist) - 1
-        self.project_dirty()
+        self.project_dirty_changed()     # v3.7.21：刷标题 *（原调 project_dirty()）
 
     def _push_pending(self):
         """属性面板连续改：先记录当前态再改（撤销能回到改之前）。"""
@@ -2252,15 +2259,45 @@ class VideoWorkbench(QWidget):
         self._apply_project(None)
         self._loading = False
         self._refresh_all()
+        self.project_dirty_changed()     # v3.7.21：撤销/重做后刷标题 *
         _se = getattr(self, "script_editor", None)
         if _se is not None:      # F1：撤销/重做后台词表刷新
             _se.refresh()
 
+    def _proj_signature(self, proj=None):
+        """工程内容指纹（排序后 JSON），用于脏判定。"""
+        try:
+            return json.dumps(proj if proj is not None else self.proj,
+                              sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:
+            return repr(proj if proj is not None else self.proj)
+
     def project_dirty(self):
-        self.project_dirty_changed()
+        """是否有未保存改动（**返回 bool**，退出守卫读它）。
+
+        v3.7.21 修：原来这个方法没有 return，只调用 project_dirty_changed()
+        发标题通知；视频窗 closeEvent 写 `dirty = bool(wb.project_dirty())`
+        拿到 bool(None)=False，**守卫从来不触发** —— 用户报「退出时没提醒」。
+        现在以「当前工程 != 最近一次保存/载入的快照」判定：
+          · 撤销回到保存点会正确判为干净（与主流编辑器一致）
+          · 无基线（全新未命名工程且未存过）时，只要 proj 非空就算脏
+        同时保留旧的副作用：通知外层刷标题星号。
+        """
+        base = getattr(self, "_saved_snapshot", None)
+        cur = self._proj_signature()
+        if base is None:
+            # 从未保存过：有实质内容就算脏（空工程不算）
+            try:
+                dirty = bool(self.proj.get("tracks")) or bool(
+                    self.proj.get("dialogue"))
+            except Exception:
+                dirty = False
+        else:
+            dirty = (cur != base)
+        return dirty
 
     def project_dirty_changed(self):
-        pass  # VideoWindow 覆写
+        pass  # VideoWindow 覆写（见 _open_video_window 的 set_proj 闭包）
 
     # ---------- 保存 / 打开 ----------
     def save_project(self, ask=False, force=False):
@@ -2303,6 +2340,10 @@ class VideoWorkbench(QWidget):
             with contextlib.suppress(Exception):
                 self._loaded_mtime = os.path.getmtime(
                     os.path.join(self.proj_dir, META_NAME))
+            # v3.7.21：保存成功后刷新「已保存基线」，退出守卫据此判干净，
+            # 并通知外层刷标题（去掉 *）。
+            self._saved_snapshot = self._proj_signature(self.proj)
+            self.project_dirty_changed()
             self._record_recent()
             TOAST.toast_ok(self, "已保存", os.path.basename(self.proj_dir), duration=2000)
             return True

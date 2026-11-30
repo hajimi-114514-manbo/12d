@@ -638,6 +638,132 @@ function _bindLip(model, modelId) {
   return true;
 }
 
+// ===== v3.7.22：表情参数真值探针（诊断「人物总是眯眯眼」） =====
+//
+// 为什么不能用帧后 getParamFloat：coreModel.loadParam() 在烘焙结束后把
+// 参数数组还原成快照值，帧后读到的永远是动作值（页面里已有同样的警告）。
+// 唯一能读到「动作+表情+物理结算后、烘焙前」真值的地方是
+// beforeModelUpdate —— 与口型钩子同一个窗口。
+//
+// 用途：表情的 mult 是**连乘**（multParamFloat: v*(1+(val-1)*w)），
+// 多个表情条目同时生效就会把同一个参数连乘多次。smile02 的
+// PARAM_EYE_R_OPEN mult=0 一旦挂在队列里没退场，眼睛会被压成 0 ——
+// 也就是用户看到的「总是眯眯眼」。这里把每次 update 后的真值记下来。
+const exprEyeProbe = {
+  runs: 0,
+  last: null,          // { eyeR, eyeL, smileR, exprCount, weights: [...] }
+  history: [],         // 最近若干帧（诊断用，上限 240 条）
+};
+window.__muppetExprEyeProbe = function () { return exprEyeProbe; };
+window.__muppetExprEyeProbeClear = function () {
+  exprEyeProbe.history.length = 0;
+  exprEyeProbe.last = null;
+};
+
+// v3.7.22：**表情参数真值探针**（离屏环境 beforeModelUpdate 不触发，
+// 所以必须由宿主显式调用；slots 是模块私有，外部注入脚本访问不到）。
+// 返回：结算前后的 PARAM_EYE_R_OPEN/L 值 + 队列条目明细 + 是否退场。
+window.__muppetExprTest = function (modelId, dtMs) {
+  const s = modelId ? slots.get(modelId) : null;
+  let sl = s;
+  if (!sl) slots.forEach(q => { if (!sl && q.model) sl = q; });
+  if (!sl || !sl.model) return { err: "no_model" };
+  const im = sl.model.internalModel;
+  const cm = im.coreModel;
+  const em = im.motionManager && im.motionManager.expressionManager;
+  if (!em) return { err: "no_em" };
+  const qm = em.queueManager;
+  const arr = qm.motions || qm._motions || [];
+  const snap = () => {
+    const o = { n: arr.length, items: [] };
+    try { o.eyeR = +cm.getParamFloat("PARAM_EYE_R_OPEN").toFixed(4); } catch (e) {}
+    try { o.eyeL = +cm.getParamFloat("PARAM_EYE_L_OPEN").toFixed(4); } catch (e) {}
+    for (let i = 0; i < arr.length; i++) {
+      const it = arr[i];
+      const mo = it && (it._$w0 || it._motion);
+      let emv = null;
+      if (mo && mo.params) {
+        for (const pp of mo.params) {
+          if (pp && pp.id === "PARAM_EYE_R_OPEN" && pp.calc === "mult") {
+            emv = pp.val; break;
+          }
+        }
+      }
+      o.items.push({ mult: emv, fin: it._$9L, endT: it._$Do,
+                     startT: it._$z2, avail: it._$AT });
+    }
+    return o;
+  };
+  const before = snap();
+  let updErr = null;
+  try { em.updateParameters(cm, dtMs || 16.6667); }
+  catch (e) { updErr = String((e && e.message) || e); }
+  const after = snap();
+  return { before: before, after: after, updErr: updErr,
+           emIsFinished: em.isFinished() };
+};
+
+function _bindExprEyeProbe(model, modelId) {
+  const im = model && model.internalModel;
+  if (!im || typeof im.on !== "function") return false;
+  if (im.__muppetExprEyeProbe) return true;
+  im.__muppetExprEyeProbe = true;
+  im.on("beforeModelUpdate", () => {
+    try {
+      const cm = im.coreModel;
+      if (!cm || typeof cm.getParamFloat !== "function") return;
+      const em = im.motionManager && im.motionManager.expressionManager;
+      const qm = em && em.queueManager;
+      const arr = (qm && (qm.motions || qm._motions)) || [];
+      // 每个表情条目对 PARAM_EYE_R_OPEN 的实际贡献（mult 连乘的因子）
+      const contribs = [];
+      let prod = 1.0;
+      for (let i = 0; i < arr.length; i++) {
+        const it = arr[i];
+        const mo = it && (it._$w0 || it._motion);
+        if (!mo || !mo.params) continue;
+        let emVal = null;
+        for (const pp of mo.params) {
+          if (pp && pp.id === "PARAM_EYE_R_OPEN" && pp.calc === "mult") {
+            emVal = pp.val;
+            break;
+          }
+        }
+        if (emVal === null) continue;
+        // 该条目的当前权重：fadeIn 权重 × fadeOut 权重
+        let w = 1.0;
+        try {
+          const now = vclock.on ? vclock.t : Date.now();
+          const fIn = mo._$dP || 0;
+          const fOut = mo._$eo || 0;
+          const startT = it._$z2 !== undefined ? it._$z2 : -1;
+          const endT = it._$Do !== undefined ? it._$Do : -1;
+          const wIn = fIn === 0 ? 1
+            : Math.max(0, Math.min(1, (now - startT) / fIn));
+          const wOut = (fOut === 0 || endT < 0) ? 1
+            : Math.max(0, Math.min(1, (endT - now) / fOut));
+          w = wIn * wOut;
+        } catch (e) { w = -1; }
+        contribs.push({ eyeMult: emVal, w: w });
+        prod *= (1 + (emVal - 1) * w);
+      }
+      const rec = {
+        eyeR: +cm.getParamFloat("PARAM_EYE_R_OPEN").toFixed(4),
+        eyeL: +cm.getParamFloat("PARAM_EYE_L_OPEN").toFixed(4),
+        smileR: +cm.getParamFloat("PARAM_EYE_R_SMILE").toFixed(4),
+        exprCount: arr.length,
+        prod: +prod.toFixed(4),
+        contribs: contribs,
+      };
+      exprEyeProbe.runs++;
+      exprEyeProbe.last = rec;
+      exprEyeProbe.history.push(rec);
+      if (exprEyeProbe.history.length > 240) exprEyeProbe.history.shift();
+    } catch (e) { /* 忽略 */ }
+  });
+  return true;
+}
+
 function applyPaused() {
   if (app) app.ticker.paused = state.userPaused || clock.manual;
 }
@@ -953,6 +1079,183 @@ window.__muppetReadParams = function (modelId) {
   if (!im || !im.coreModel) return null;
   return im;
 };
+
+// v3.7.22：**表情队列探针**（诊断「人物总是眯眯眼」）。
+//
+// 症状：导出视频里人物眼睛总是半闭。原因极可能是 smile02 表情里的
+//   PARAM_EYE_R_OPEN {calc:"mult", val:0}   ← 乘 0 = 闭眼
+// 而 mult 是**连乘**：只要这个表情条目还在队列里且权重 >0，后续任何表情
+// 的 mult 都会被它压成眯眼（0 × 0.85 = 0），眼睛再也睁不开。
+//
+// Cubism2 的 multParamFloat 语义：
+//   setParamFloat(p, getParamFloat(p) * (1 + (val - 1) * weight))
+// 即「以权重 weight 向乘数 val 插值」—— 两个表情同帧就是两次衰减。
+//
+// 这里把表情队列里的**每个条目**摊开：它是谁（表情名）、当前权重多少、
+// 还在不在。宿主侧据此判断「旧表情是否没退场」。
+window.__muppetExprQueue = function (modelId) {
+  const s = modelId ? slots.get(modelId) : null;
+  let sl = s;
+  if (!sl) slots.forEach(q => { if (!sl && q.model) sl = q; });
+  if (!sl || !sl.model) return { err: "no_model" };
+  const im = sl.model.internalModel;
+  const mm = im && im.motionManager;
+  const em = mm && mm.expressionManager;
+  if (!em) return { err: "no_expression_manager" };
+  const out = { name: "", items: [], count: 0, current: null };
+  // 当前表情名（我们侧记的 last.expression 是权威，SDK 内部是压缩名）
+  out.name = (last.expression && last.expression[modelId]) || "";
+  // Cubism2: em.queueManager.motions = 条目数组；每条 ._$w0 = motion 对象
+  const qm = em.queueManager;
+  const arr = (qm && (qm.motions || qm._motions)) || [];
+  out.count = arr.length;
+  // v3.7.22：运行时类型诊断 —— 确认表情管理器/队列/条目分别用的哪套实现
+  // （Cubism2 的 live2d.min.js 与 bundle 里的 Cubism4 实现字段名不同，
+  //  字段名对不上就说明 updateParam 走了另一条路径，条目永远不被结算）
+  out.diag = {
+    emClass: em.constructor ? em.constructor.name : null,
+    qmClass: qm ? (qm.constructor ? qm.constructor.name : null) : null,
+    qmHasUpdateParam: !!(qm && typeof qm.updateParam === "function"),
+    qmHasDoUpdateMotion: !!(qm && typeof qm.doUpdateMotion === "function"),
+    qmHasMotions: !!(qm && qm.motions),
+    emHasUpdateParameters: typeof em.updateParameters === "function",
+    moClass: (arr[0] && (arr[0]._$w0 || arr[0]._motion))
+             ? ((arr[0]._$w0 || arr[0]._motion).constructor
+                ? (arr[0]._$w0 || arr[0]._motion).constructor.name : null)
+             : null,
+    moHasUpdateParam: (arr[0] && (arr[0]._$w0 || arr[0]._motion))
+                      ? (typeof (arr[0]._$w0 || arr[0]._motion).updateParam
+                         === "function")
+                      : null,
+    moHasUpdateParameters: (arr[0] && (arr[0]._$w0 || arr[0]._motion))
+                           ? (typeof (arr[0]._$w0 || arr[0]._motion)
+                              .updateParameters === "function")
+                           : null,
+    // **决定性**：isFinished() 的返回值。hi.update() 里
+    //   `return this.isFinished() ? !1 : this.updateParameters(t,e)`
+    // 若 isFinished() 恒为 true -> updateParameters 永不被调用 ->
+    // 表情队列只进不出、参数永不结算（就是「眯眯眼」的成因）。
+    emIsFinished: (typeof em.isFinished === "function")
+                    ? em.isFinished() : null,
+    // 手动跑一次 updateParameters 看会发生什么（诊断用，返回错误信息）
+    manualUpdateResult: (() => {
+      try {
+        const before = em.queueManager.motions.length;
+        em.updateParameters(sl.model.internalModel.coreModel, 0.016);
+        const after = em.queueManager.motions.length;
+        return "before=" + before + " after=" + after;
+      } catch (e) {
+        return "ERR:" + ((e && e.message) || e);
+      }
+    })(),
+    // **逐条目手动 updateParam**（绕过队列遍历，逐个调用，看哪个抛异常）。
+    // Cubism2 的 V.prototype.updateParam 外面包着 try/catch，异常被吞成
+    // return true —— 一旦某个条目抛异常，**后面的条目全都不会被结算**，
+    // 而且没有任何报错。这就是「表情不生效 + 队列只增不减」的机制。
+    perItem: (() => {
+      const out2 = [];
+      try {
+        const cm = sl.model.internalModel.coreModel;
+        const arr2 = em.queueManager.motions || [];
+        for (let i = 0; i < arr2.length; i++) {
+          const it = arr2[i];
+          const mo = it && (it._$w0 || it._motion);
+          if (!mo) { out2.push({ i: i, err: "no_motion" }); continue; }
+          let r = "ok";
+          try {
+            mo.updateParam(cm, it);
+          } catch (e) {
+            r = "THROW:" + ((e && e.message) || e);
+          }
+          out2.push({
+            i: i, r: r,
+            startT: it._$z2, endT: it._$Do, fin: it._$9L,
+            fadeInSec: mo._$dP, fadeOutSec: mo._$eo,
+            baseW: it._$V0, avail: it._$AT,
+          });
+        }
+      } catch (e) {
+        return [{ i: -1, err: "OUTER:" + ((e && e.message) || e) }];
+      }
+      return out2;
+    })(),
+  };
+  for (let i = 0; i < arr.length; i++) {
+    const it = arr[i];
+    if (!it) continue;
+    // 条目 -> 表情 motion 对象（Cubism2: _$w0；Cubism4: _motion）
+    const mo = it._$w0 || it._motion || it.motion || null;
+    const w = it._$V0 !== undefined ? it._$V0
+            : (it._weight !== undefined ? it._weight : null);
+    const endT = it._$Do !== undefined ? it._$Do
+               : (it._endTimeSeconds !== undefined ? it._endTimeSeconds : null);
+    const startT = it._$z2 !== undefined ? it._$z2
+                : (it._startTimeSeconds !== undefined ? it._startTimeSeconds : null);
+    const fin = it._$9L !== undefined ? it._$9L
+              : (it._finished !== undefined ? it._finished : null);
+    // v3.7.22：把「退场判定」用到的三个字段也读出来 ——
+    //   _$eo = fadeOut 秒数（0 = 权重恒 1，永不衰减）
+    //   _$AT = available（false -> updateParam 直接 return，永不置完成标志）
+    //   _$dP = fadeIn 秒数
+    // 这三个决定条目能不能正常退场，是「表情残留」的关键证据。
+    const fadeOutSec = it._$eo !== undefined ? it._$eo
+                     : (it._fadeOutSeconds !== undefined ? it._fadeOutSeconds : null);
+    const avail = it._$AT !== undefined ? it._$AT
+                : (it._available !== undefined ? it._available : null);
+    const fadeInSec = it._$dP !== undefined ? it._$dP
+                   : (it._fadeInSeconds !== undefined ? it._fadeInSeconds : null);
+    // **表情对象自己的 fadeIn/fadeOut**（startMotion 给旧条目设 fadeOut 时
+    // 读的就是它 —— getFadeOut() 返回 0 的话旧条目永不衰减！）
+    let moFadeOut = null;
+    let moFadeIn = null;
+    try {
+      if (mo) {
+        if (typeof mo.getFadeOut === "function") moFadeOut = mo.getFadeOut();
+        else if (mo._fadeOutSeconds !== undefined) moFadeOut = mo._fadeOutSeconds;
+        if (typeof mo.getFadeIn === "function") moFadeIn = mo.getFadeIn();
+        else if (mo._fadeInSeconds !== undefined) moFadeIn = mo._fadeInSeconds;
+      }
+    } catch (e) { /* 忽略 */ }
+    let exprName = null;
+    try {
+      if (mo && mo.params && mo.params.length) {
+        exprName = mo.name || mo._name || null;
+      }
+    } catch (e) { /* 忽略 */ }
+    // v3.7.22：用「特征参数」认出这是哪个表情 —— 表情名在 SDK 里是压缩名，
+    // 认不出来。但 PARAM_EYE_R_OPEN 的 mult 乘数极具辨识度：
+    //   smile02 -> 0（闭眼笑）、thinking02 -> 0.85、thinking01 -> 0.69
+    // 认出乘数就等于认出了表情。
+    let eyeMult = null;
+    let smileVal = null;
+    try {
+      if (mo && mo.params && mo.params.length) {
+        for (const pp of mo.params) {
+          if (!pp) continue;
+          if (pp.id === "PARAM_EYE_R_OPEN" && pp.calc === "mult") {
+            eyeMult = pp.val;
+          }
+          if (pp.id === "PARAM_EYE_R_SMILE") {
+            smileVal = pp.val;
+          }
+        }
+      }
+    } catch (e) { /* 忽略 */ }
+    out.items.push({
+      i: i, weight: w, endTime: endT, startTime: startT, finished: fin,
+      name: exprName, eyeMult: eyeMult, smileVal: smileVal,
+      hasMotion: !!mo,
+      moFadeOut: moFadeOut, moFadeIn: moFadeIn,
+      fadeOutSec: fadeOutSec, available: avail, fadeInSec: fadeInSec,
+      // 便于对齐：条目的 fadeOut 剩余（ms）
+      fadeOutLeft: (endT !== null && endT > 0)
+        ? Math.max(0, endT - (vclock.on ? vclock.t : Date.now()))
+        : null,
+    });
+  }
+  return out;
+};
+
 function enqueue(id, fn) {
   const s = slot(id);
   s.queue = s.queue.then(fn).catch((e) => {
@@ -1035,6 +1338,7 @@ const puppetAPI = {
     // 必须在 addChild 之前挂好，否则第一帧就先按动作值画了。
     _bindLip(model, modelId);
     _bindPoseRec(model, modelId);   // 方案 B：每帧记录「最后可见姿态」（按 ref）
+    _bindExprEyeProbe(model, modelId);  // v3.7.22：表情 mult 连乘真值探针
     (figLayer || app.stage).addChild(model);
     // 新的已经挂上去了，这时才拆旧的 —— 同帧内替换，没有空窗
     if (old && old !== model) _retire(old);
@@ -1103,11 +1407,15 @@ const puppetAPI = {
     _poseArm(modelId, s, fadeMs);   // 方案 B：换表情同样从当前姿态插过去
     const raw = String(name || "").trim();
     if (!raw) {
-      // 空表情 = 清空（回到模型默认脸）。Cubism2 的 expressionManager
-      // .resetExpression() 走权重淡出，不会硬切。
+      // 空表情 = 清空（回到模型默认脸）。
+      // v3.7.23：必须先清队列条目再回默认脸 —— 否则旧表情条目（权重恒 1、
+      // $Do=-1 永不退场）继续作用，眼睛/嘴角仍被它压住。
       try {
         const em = s.model.internalModel.motionManager.expressionManager;
-        if (em && em.resetExpression) em.resetExpression();
+        if (em) {
+          if (em.stopAllExpressions) em.stopAllExpressions();
+          if (em.resetExpression) em.resetExpression();
+        }
       } catch (e) { /* 无表情定义的模型：忽略 */ }
       last.expression[modelId] = "";
       if (!keepPhase) {
@@ -1121,6 +1429,34 @@ const puppetAPI = {
     const e = list.find(k => k.toLowerCase() === want) ||
               list.find(k => k.toLowerCase().includes(want));
     if (!e) { sendEvt("error", { code: "unknownExpression", name }); return; }
+    // ===== v3.7.23：修「人物总是眯眯眼」的根因 =====
+    //
+    // 实测证据（trace_expr_seq.py，逐个切换表情读队列）：
+    //   thinking02 -> 队列 1 条目 [mult 0.85, live]
+    //   smile02    -> 队列 2 条目 [mult 0.00, live]   ← 旧的没走
+    //   thinking01 -> 队列 2 条目 [mult 0.69, live]   ← 旧条目仍是 live
+    //   之后一直稳定在 2 条，且**每个条目 finished 都是 false**
+    //
+    // 为什么旧条目不退场（Cubism2 SDK 机制，读 live2d.min.js 确认）：
+    //   · 表情对象的 fadeIn/fadeOut = 500ms，但**表情没有时长**
+    //     （getDurationMSec() 返回 -1），所以 updateParam 首次执行时把
+    //     条目的 _$Do（结束时刻）设成 -1 = 永不结束。
+    //   · 权重公式 aK = (fadeOut==0 || _$Do<0) ? 1 : ...  -> **恒为 1**。
+    //   · MotionQueueManager.startMotion 虽会给旧条目调 _$qS(fadeOut)
+    //     设结束时刻，但 _$qS 只在 `_$Do<0 || 新终点更早` 时才写，
+    //     且**已进场条目不会再走那段初始化**，实际效果是旧条目长期留着。
+    //
+    // 后果：表情的 mult 参数是**连乘**（multParamFloat:
+    //   v*(1+(val-1)*w)）。smile02 的 PARAM_EYE_R_OPEN mult=0 只要还挂在
+    //   队列里，就会和后续任何表情连乘 -> 眼睛被乘成 0 = **总是眯眯眼**。
+    //
+    // 修法：**切表情前先 stopAllExpressions() 清掉旧条目**，只让当前表情
+    // 作用。视觉上仍有 fade-in（新表情按自身 500ms 从 0 淡入），所以
+    // 「自然过渡」保留；不同之处是旧表情立即退场，不再连乘污染。
+    try {
+      const em = s.model.internalModel.motionManager.expressionManager;
+      if (em && em.stopAllExpressions) em.stopAllExpressions();
+    } catch (e0) { /* 忽略 */ }
     try { s.model.expression(e); } catch (eExpr) { /* 切换失败：保留旧状态 */ }
     last.expression[modelId] = e;
     if (keepPhase) return;              // 相位保持连续，动作不断档
