@@ -498,7 +498,6 @@ remote_control 转发）。已新增 **5.6 语音**整节，含：
 ---
 
 ### 2.21 发版 v3.8.0 时发现：中文名文件被静默漏出增量包（2026-12-01 夜）
-
 **这是发版流程里的真 bug，不是理论问题。** 用户说「发吧」之后走
 `make_patch_release.py`，第一次打出来的包只有 **10 个文件**，而
 `git diff --name-only v3.7.1` 明明列了 11 个 —— 少的是
@@ -568,6 +567,43 @@ if not os.path.isfile(...):
 只有把「预期文件数」和「实际入包数」对一遍才发现。
 以后发版前建议先跑 `git -c core.quotepath=false diff --name-only <from>`
 和包内清单 `zipfile.namelist()` 做一次集合比对。
+
+---
+
+### 2.22 v3.8.0 发版记录（2026-12-01 23:40）
+
+用户「发吧」→ 按定档规矩一次性走完 bump + CHANGELOG + 增量包 + 整包 + 上传。
+
+| 项 | 值 |
+|---|---|
+| commit | `44462b0`（定档 bump+CHANGELOG）、`d343520`（发版数据 version.json） |
+| tag | `v3.8.0` → `d343520` |
+| 整包 | `MuppetStudio-Setup-v3.8.0.exe` 433.5 MB，sha256 `c609b06821c0813e…` |
+| 增量包 | `MuppetStudio-Update-v3.8.0-from-v3.7.1.zip` 471.1 KB / 11 文件 |
+| version.json | 16 条 patches，末条 `3.7.1 → 3.8.0` |
+| 远端 | https://github.com/hajimi-114514-manbo/12d/releases/tag/v3.8.0 |
+
+**上传顺序**：先 `--only 增量`（几秒），再 `--only 整包`（约 1 小时，
+433 MB @ ~115 KB/s）。这是刻意分开的 —— 小的先上去，即使整包中途断了，
+老用户也能先拿到增量更新。
+
+**本次定档范围**（v3.7.1 之后 5 个 commit）：
+配音进成品 / 长片截断 / BGM 循环 / 口型两处口径 / ffmpeg 统一入口 /
+边缘光 bevel 落地 / Bestdori 一键导入（模块+UI）/ 联动表校订与接口路径兼容。
+
+**发版验证清单**（都已跑过）：
+1. 全量回归 26/27（`test_render_thumb.py` 的 Qt 崩溃非本版引入）
+2. `version.json` 链路完整：3.5.2 起每一跳都有对应增量包
+3. 增量包 sha256 / size 与 `version.json` 清单逐项一致
+4. 整包解压后 `VERSION = "3.8.0"`、`bestdori_import.py` / `bestdori_ui.py` /
+   `docs/DSH联动命令参考.md` 都在、`HANDOFF_*` 已排除
+5. 增量包含中文路径文件，且 `stage_patch()` 能解包落地（`verify_patch_cjk.py`）
+6. 远端 `version.json` version=3.8.0 / patches=16
+7. Release 正文来自 CHANGELOG v3.8.0 节（5592 字符）
+
+**遗留**：`templates/webgal/motion_table.json` 仍是用户本地手工改的
+（tae 命名空间），**未 commit、未进任何包** —— 那是用户自己的素材，
+agent 不碰。若希望它随包分发，需要用户明确指示。
 
 ---
 
