@@ -383,6 +383,118 @@ Bestdori 一键导入角色：需要 URL 规律（`<服装>_rip/<文件名>`）�
 `/api/characters/all.2.json` 可拿（268 条），角色详情含 `sdAssetBundleName`，
 但 `buildData` 接口当前 SSL 超时/非 JSON，需换镜像或重试策略。
 
+### 2.20 DSH 联动命令参考全面校订 + 接口路径修复（2026-12-01 夜，未发版）
+
+用户要求「记得更新 ai 联动表」。按 docs/DSH联动命令参考.md 与代码逐条实测对照，
+发现文档问题比预想严重：**不是「漏写几条」，而是「写的字段根本不存在」**。
+
+#### ① 端点路径对不上（用户指出，已按兼容方案修）
+
+- 文档自 v3.6 起写 `POST http://127.0.0.1:8765/command`
+- 服务端 `remote_control.py:2103` 只认 `if path != "/cmd"` → 照文档调必然
+  404「未知路由: /command」
+- 反过来，`D:\scripts\` 下**上百个既有脚本全连 `/cmd`**，直接把服务端改成
+  `/command` 会一次性打断它们
+
+**修法（两全）**：服务端同时接受两条路径，内部同一套处理。
+
+```python
+# remote_control.py do_POST()
+if path not in ("/cmd", "/command"):
+    self._send(404, {"ok": False, "msg": "未知路由: %s（支持 /cmd 与 /command）" % path})
+    return
+```
+
+文档补一句「`/cmd` 与 `/command` 等价」，并给 `/ping`（存活/版本/端口）与
+`/state`（等价 `state.get`）两个只读 GET 补上说明。
+
+验证 `D:\scripts\temp\verify_dual_route.py`（独立端口 8797，不碰用户实例）：
+两条路径状态码一致、`data` 完全相同、都未被判未知路由；`/commands` `/cmd2`
+`/` `/api/cmd` 仍全 404。
+
+> ⚠️ **改完必须重启应用**才生效（运行中实例加载的是旧代码）。
+> 重启前实测：`/cmd` → 200，`/command` → 404。
+
+#### ② `state.get` 字段全部写错（AI 会误判「工程是空的」）
+
+旧文档写返回 `width` / `height` / `fps` / `duration` / `track_count` /
+`clip_count` / `dialogue_count` / `act_id` / `playhead` —— **实测一个都不存在**。
+真实字段（对运行中实例 dump）：
+
+```
+tracks  clips  dialogue  t  playing  port  proj_w  proj_h  proj_fps
+```
+
+危害在于**不报错**：AI 按文档读 `data.dialogue_count` 只会拿到 `undefined`，
+很容易判成「这个工程没台词」，然后开始瞎补。已改成实测字段表，并注明
+「要时长用 `track.list` 的 `data.duration`，要幕信息用 `act.list`」。
+
+#### ③ `project.load` 整条命令之前完全没写
+
+AI 不知道有这条命令，就没法接管已存在的工程。已补：参数 `dir`/`path`、
+返回 `dir`/`tracks`/`clips`/`dialogue`/`voice`/`lip`、与 `script.import` 的区别。
+
+顺带核实并写入一个易踩点：`undo` 只还原 `proj` 内容，**`proj_dir` 不还原** ——
+「load A → load B → undo → save」会存到 B 的目录；且 `project.save` 默认拒绝
+覆盖比内存新的磁盘文件，此时保存会被拒。
+
+#### ④ `voice.*` 13 条命令一条都没写
+
+之前在文档里完全不可见，但代码里全都注册着（`voice_commands.py` HANDLERS 13 条 +
+remote_control 转发）。已新增 **5.6 语音**整节，含：
+
+- 分清**音色**（ckpt+pth）与**参考音频**（wav+prompt_text）两个概念
+- `prompt_text` 是硬门槛：AI 听不见声音，静默降级后只会觉得「输出有点怪」
+- `voice.status` 的坑：**`ok:true` 只代表引擎目录在**，能不能合成看 `service_ok`
+- 明确列出**没有的能力**：`voice.map` / `voice.synth` / `voice.batch` 未实现，
+  别调（会把「未知命令」误当成 bug 反复试）
+
+#### ⑤ 补 `project.save` 的 `force`、`say` 不挂配音
+
+`force`（强制覆盖磁盘较新的文件）文档漏了；`say` 补一条警告：它**不收配音参数**，
+配音只能来自合成面板或 `script.import`。
+
+#### ⑥ 配音混音 + 一个新发现的坑写进 export.run
+
+除了 2.19 之前那条「配音不进成品」的修复说明，本轮实测又发现一个**静默致哑**：
+
+> **配音撑不长时间轴**。`project_duration` 只由轨道 clip 决定，
+> `dialogue[].voice` 完全不参与。最后一句配音若超出轨道末尾就被截掉；
+> 极端情况下（配音全在轨道末尾之后）`mix_audio` **返回 `None`** ——
+> 成品一点声音都没有，且不报错。
+
+实测（`D:\scripts\temp\verify_voice_timeline_edge.py`）：轨道 4 秒 + 配音在
+5.0 秒 → `mix_audio` 返回 `None`；把轨道拉到 8 秒后同一句配音 RMS 5656.4 正常响。
+**对「只有配音、没有 BGM」的工程最容易踩。**
+
+#### ⑦ 素材查询节补 Bestdori 说明
+
+角色模型/动作/表情的批量获取**没有联动命令**，走应用内「从 Bestdori 导入」按钮
+（2.20 之前那轮提交的 `bestdori_ui.py`）。写清楚它先拉 `_general` 共享包的全部
+动作表情、再下服装、最后自动 `add_model` 装库。
+
+#### ⑧ 通用约定补「哪些命令走 HTTP 线程」
+
+原文「所有命令在主线程执行」不准确：`voice.*`、`assets.query`、
+`runtime.status/import`、`script.import` 的解析段都在 HTTP 线程直跑
+（所以探测不会卡 UI，代价是**不改工程、不进撤销栈**）。主线程命令有 10 秒
+回包超时（`_REPLY_TIMEOUT`）。
+
+#### 覆盖度
+
+校订后 **74/74 命令全部有文档**（脚本 `D:\scripts\temp\inv_cmds.py`
+自动比对 `_HANDLERS` + `_handle` 特殊分支 + `voice_commands.HANDLERS` 与文档）；
+内部锚点 `check_doc_anchors.py` 全通；事实校验 `audit_doc_facts.py` 全过
+（state 字段 / force / 模板名 / 13 光效 / 6 批处理 action / 8 lip 命令等）。
+
+#### 遗留
+
+- 本轮只改文档 + `remote_control.py` 路由一行，**未 bump VERSION、未发版**
+  （遵守「版本号在决定发版时才定档」的规矩）
+- `templates/webgal/motion_table.json` 仍是用户手工加的 tae 条目，
+  **agent 未触碰**（备份 `motion_table.json.bak-before-tae` 也在）
+- 应用需重启后 `/command` 才可用
+
 ## 三（原）需要 Marvis 接手的事项
 
 ### 2.18 滤镜边缘光（bevel）进导出链（未发版）
@@ -813,6 +925,13 @@ if isinstance(g, dict) and ("BGM" in name or "音乐" in name):
 | `sub_layout_fp.py` | 全工程台词断行指纹导出（改动前后逐条 diff） | `sub_fp_before.json` / `sub_fp_after.json`（diff 0） |
 | `scan_jp_kind.py` | 日文禁则边界样本扫描（178 例） | 违规 0 例 |
 | `ui311.py` | v3.7.11 素材面板：滤镜/转场页去左侧分类列表 + 卡片铺满 + 转场时长行整宽 + 逐张点击 + 保存重开；同脚本可在 HEAD 工作树跑一遍做基线 diff（`MST_ROOT`/`MST_OUT`/`MST_TAG` 三个环境变量） | `ui311_after.json`（0 失败）/ `ui311_base.json`（8 失败＝预期改动点） |
+| `inv_cmds.py` | **联动表覆盖度**：解析 `_HANDLERS` + `_handle` 特殊分支 + `voice_commands.HANDLERS`，与文档里反引号命令名比对，双向列「文档缺失 / 幽灵命令」 | 74/74 全覆盖 |
+| `check_doc_anchors.py` | 文档内部锚点可达性（近似 GitHub 算法）+ 命令覆盖率复算 | 锚点全通 |
+| `audit_doc_facts.py` | **文档事实校验**：state.get 字段 / project.save force / 运镜模板名 / 13 光效 / 6 批处理 action / 8 lip 命令 / 端点写法 | 全过 |
+| `verify_dual_route.py` | `/cmd` 与 `/command` 等价（独立端口 8797，不碰用户实例）：状态码一致、data 相同、错误路径仍 404 | 全过 |
+| `verify_doc_voice_claim.py` | 文档里 export.run 的配音说明：只在 dialogue / 两边都放不叠双份 / 无音频返回 None / 同一文件两处复用 | 全过（B/A = 1.000） |
+| `verify_voice_timeline_edge.py` | **配音撑不长时间轴**的边界：轨道 4s + 配音在 5s → mix_audio 返回 None；轨道拉到 8s 后正常响 | 边界确认 |
+| `patch_cmd_doc.py` | 本轮文档补写的落盘脚本（锚点式替换，8 处，重复运行会因锚点已被替换而报「未找到」） | 已执行 |
 
 **C. 回归怎么跑**（重要，直接 `pytest tests` 会崩）：
 

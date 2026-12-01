@@ -2100,8 +2100,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        if path != "/cmd":
-            self._send(404, {"ok": False, "msg": "未知路由: %s" % path})
+        # v3.8.2：**同时接受 /cmd 与 /command**。
+        # 历史包袱：文档自 v3.6 起一直写 `/command`（给 AI 看的对外承诺），
+        # 而服务端只认 `/cmd` —— 照文档调必然 404「未知路由」。反过来，
+        # D:\scripts 下上百个既有脚本全都连 `/cmd`，直接改名会一次性打断它们。
+        # 所以两个都收：/command 是对外文档口径，/cmd 是既有脚本口径。
+        if path not in ("/cmd", "/command"):
+            self._send(404, {"ok": False, "msg": "未知路由: %s（支持 /cmd 与 /command）" % path})
             return
         # v3.4.0 安全加固（联网审计挂账清偿）：
         # 1) Origin 一律拒绝——浏览器跨站脚本打本机 API 的 CSRF 面；

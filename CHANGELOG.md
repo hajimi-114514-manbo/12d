@@ -7,6 +7,88 @@
 
 ---
 
+## 未发布（2026-12-01 夜）DSH 联动表全面校订 + 接口路径兼容
+
+用户要求「记得更新 ai 联动表」。把 `docs/DSH联动命令参考.md` 与代码逐条实测
+对照后发现：问题不是「漏写几条」，而是**文档里的字段根本不存在**。
+
+### 1. 端点路径对不上（`/command` vs `/cmd`）
+
+文档自 v3.6 起写 `POST .../command`，服务端只认 `if path != "/cmd"`，
+照文档调必然 404。但 `D:\scripts\` 下上百个既有脚本全连 `/cmd`，
+直接改名会一次性打断它们 → **两条路径都收**（内部同一套处理）。
+
+```python
+if path not in ("/cmd", "/command"):
+    self._send(404, {"ok": False,
+                     "msg": "未知路由: %s（支持 /cmd 与 /command）" % path})
+```
+
+文档注明等价关系，并补 `/ping`（存活/版本/端口）与 `/state`（= `state.get`）
+两个只读 GET。⚠️ 需重启应用生效。
+
+### 2. `state.get` 字段全部写错（AI 会误判「工程是空的」）
+
+旧文档写 `width`/`height`/`fps`/`duration`/`track_count`/`clip_count`/
+`dialogue_count`/`act_id`/`playhead` —— **实测一个都不存在**。真实字段只有：
+
+```
+tracks  clips  dialogue  t  playing  port  proj_w  proj_h  proj_fps
+```
+
+危害在于**不报错**：按文档读 `data.dialogue_count` 只会拿到 `undefined`，
+AI 很容易判成「这工程没台词」然后开始瞎补。已换成实测字段表，并注明
+要时长用 `track.list` 的 `data.duration`、要幕信息用 `act.list`。
+
+### 3. `project.load` 整条命令之前完全没写
+
+AI 不知道有它，就没法接管已存在的工程。已补参数/返回/与 `script.import`
+的区别。顺带写入一个易踩点：`undo` 只还原 `proj`，**`proj_dir` 不还原** ——
+「load A → load B → undo → save」会存到 B 的目录，且 `project.save` 默认
+拒绝覆盖比内存更新的磁盘文件。
+
+### 4. `voice.*` 13 条命令一条都没写
+
+代码里全注册着，文档里完全不可见。新增 **5.6 语音**整节：音色 vs 参考音频、
+`prompt_text` 是硬门槛、`voice.status` 的 `ok:true` 只代表引擎目录在
+（能不能合成看 `service_ok`）、以及**明确列出没实现的能力**
+（`voice.map`/`voice.synth`/`voice.batch`，别调）。
+
+### 5. 补 `project.save` 的 `force`、`say` 不挂配音
+
+`force` 漏了。`say` 补警告：它**不收配音参数**，配音只能来自合成面板或
+`script.import`。
+
+### 6. 新发现一个「静默致哑」的坑，已写进 export.run
+
+> **配音撑不长时间轴**：`project_duration` 只由轨道 clip 决定，
+> `dialogue[].voice` 完全不参与。最后一句配音超出轨道末尾就被截掉；
+> 极端情况下 `mix_audio` **返回 `None`** —— 一点声音都没有，且不报错。
+
+实测：轨道 4s + 配音在 5.0s → 返回 `None`；轨道拉到 8s 后 RMS 5656.4 正常响。
+**「只有配音、没有 BGM」的工程最容易踩。**
+
+### 7. 其余
+
+- 素材查询节补 Bestdori 导入说明（没有联动命令，走应用内按钮）
+- 通用约定改正：「所有命令在主线程执行」不准确 —— `voice.*` /
+  `assets.query` / `runtime.*` / `script.import` 解析段在 HTTP 线程直跑
+  （不改工程、不进撤销栈）；主线程命令有 10 秒回包超时
+
+### 验证
+
+- 覆盖度 **74/74**（`inv_cmds.py` 自动比对代码与文档）
+- 锚点全通（`check_doc_anchors.py`）、事实校验全过（`audit_doc_facts.py`）
+- 双路径等价（`verify_dual_route.py`，独立端口 8797）
+- 配音混音 4 场景（`verify_doc_voice_claim.py`，B/A = 1.000）
+- 时间轴边界（`verify_voice_timeline_edge.py`）
+- 回归 25/26（`test_render_thumb.py` 的 `-1073741819` 是 Qt/WebEngine 崩溃，
+  与本轮无关；`test_voice_service_ui.py` 需 `PYTHONIOENCODING=utf-8`）
+
+未 bump VERSION、未发版（遵守「版本号在决定发版时才定档」）。
+
+---
+
 ## 未发布（2026-12-01 深夜）修「配音永远没进成品」+ Bestdori UI 集成
 
 用户实测报告：两话成品**只有 BGM、没有配音**。
