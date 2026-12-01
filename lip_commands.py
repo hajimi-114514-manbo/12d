@@ -38,6 +38,63 @@ def _lip():
 
 
 # ---------------- 内部助手 ----------------
+def _is_live2d_source(path):
+    """该素材路径是不是**可驱动嘴部参数**的 Live2D 模型。
+
+    v3.8.1：判定口径统一到「文件系统实际内容」，不再只看字符串后缀。
+
+    两种合法存法都要认（这是坑的来源）：
+      · 目录      .../figure/anon/casual-2023        <- script.import 存的就是这种
+      · 文件      .../figure/anon/casual-2023/model.json
+      · 相对工程  model/anon-xxx/casual-2023（asset_root 下）-> 用 asset 根拼
+
+    判定顺序（先实证、后退化）：
+      ① 路径存在 -> 看真实内容（目录里有 model.json / *.model3.json）
+      ② 路径已失效（素材库搬迁、盘符换了）-> **退回路径形态判定**：
+         `.json` 结尾或以 model/moc 命名的目录都算 Live2D。
+         这一步是必须的——否则用户工程里路径暂时不可达时，
+         lip.status 会误报「都不是 Live2D」，正是本次要修的那个症状。
+    """
+    p = str(path or "").strip()
+    if not p or p.startswith("color:"):
+        return False
+    pl = p.replace("\\", "/").lower()
+    try:
+        q = os.path.normpath(p)
+        # ① 直接是 model.json 文件
+        if os.path.isfile(q):
+            base = os.path.basename(q).lower()
+            if base == "model.json" or base.endswith(".model3.json"):
+                return True
+            return False
+        # ② 是目录：看里面有没有模型定义
+        if os.path.isdir(q):
+            if os.path.isfile(os.path.join(q, "model.json")):
+                return True
+            with contextlib.suppress(Exception):
+                for nm in os.listdir(q):
+                    if nm.lower().endswith(".model3.json"):
+                        return True
+            return False
+        # ③ 相对路径：用素材库根尝试拼一次
+        with contextlib.suppress(Exception):
+            import asset_paths as AP
+            root = AP.ensure_library(scan=False)
+            if root:
+                q2 = os.path.normpath(os.path.join(root, p))
+                if os.path.isdir(q2) and os.path.isfile(
+                        os.path.join(q2, "model.json")):
+                    return True
+    except Exception:
+        pass
+    # ② 路径不可达 -> 形态判定（不能让失效路径被误判成「不是 Live2D」）
+    if pl.rstrip("/").endswith(("model.json", ".model3.json", ".json")):
+        return True
+    if "/figure/" in pl or pl.startswith("figure/"):
+        return True
+    return False
+
+
 def _aid(wb):
     """当前幕 id（单幕工程返回 None，与既有命令口径一致）。"""
     return getattr(wb, "_cur_aid", None)
@@ -121,12 +178,20 @@ def _lip_status(wb, args):
         if str(c.get("id") or "") in binds:
             n_bound += 1
     # 口型只对 Live2D（cubism2/model.json）有效：定格图和 PNG 立绘没有嘴部参数
+    #
+    # v3.8.1 修「lip.status 说立绘都不是 Live2D」：
+    #   原来只看 path 是否以 model.json/.json 结尾，但 script.import 存的是
+    #   **模型目录**（如 .../figure/anon/casual-2023），于是永远判不成 Live2D
+    #   —— 实测导入后用 lip.auto 会报「当前幕立绘都不是 Live2D」，其实全是。
+    #   现在按**文件系统实际内容**判定（与 webgal_export._is_cubism2_dir 同口径），
+    #   并同时兼容「目录」与「model.json 文件路径」两种存法。
     live2d = 0
     for c in figs:
         src = c.get("source") or {}
-        p = str(src.get("path") or "")
-        if p.lower().replace("\\", "/").rstrip("/").endswith(("model.json",
-                                                              ".json")):
+        p = str(src.get("path") or "").strip()
+        if not p or p.startswith("color:"):
+            continue
+        if _is_live2d_source(p):
             live2d += 1
     data = {
         "figures": len(figs),

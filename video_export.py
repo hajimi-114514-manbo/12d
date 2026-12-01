@@ -1371,14 +1371,61 @@ def _paste_cache_clear():
         _PASTE_CACHE.clear()
 
 
-# ffmpeg 候选（与 l2d_rig_qt.FFMPEG_CANDIDATES 同步；勿 import 那边）
+# ffmpeg 统一入口（v3.8.1）。
+#
+# 用户报「没有 ffmpeg 统一入口」：原来候选项里硬编码了
+# `D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe`（**借用别的软件**），
+# 别人合流得自己抄这条路径。而且那是 --disable-everything 的精简构建，
+# muxer 只编进 wav/mov/ipod，必须显式 `-f mov`（见 mux 处的注释）。
+#
+# 现在按「显式 > 随程序 > 系统 > 已知位置」解析，任何一处命中即可，
+# 外部脚本一律调 ffmpeg_path() 拿路径，不要再自己拼。
 _HERE = os.path.dirname(os.path.abspath(__file__))
-FFMPEG_CANDIDATES = [os.path.join(_HERE, "ffmpeg.exe"),
-                     r"D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe"]
+FFMPEG_CANDIDATES = [
+    os.path.join(_HERE, "ffmpeg.exe"),          # 随程序分发（首选）
+    os.path.join(_HERE, "tools", "ffmpeg.exe"),
+    os.path.join(_HERE, ".runtime", "ffmpeg.exe"),
+    r"C:\ffmpeg\bin\ffmpeg.exe",
+    r"D:\ffmpeg\bin\ffmpeg.exe",
+    r"D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe",   # 遗留借用（保留兜底）
+]
+
+
+def _which(name):
+    """在 PATH 里找可执行文件（不依赖 shutil 的额外行为）。"""
+    import shutil as _sh
+    return _sh.which(name)
 
 
 def ffmpeg_path():
-    return next((p for p in FFMPEG_CANDIDATES if os.path.exists(p)), None)
+    """统一入口：返回可用的 ffmpeg 路径，找不到返回 None。
+
+    解析顺序：
+      ① 环境变量 `MUPPET_FFMPEG`（显式指定，供测试/特殊部署）
+      ② 随程序分发的 ffmpeg.exe（_HERE 及其 tools/.runtime）
+      ③ PATH 里的 ffmpeg
+      ④ 常见安装位置（含遗留的借用路径）
+    """
+    env = os.environ.get("MUPPET_FFMPEG", "").strip()
+    if env and os.path.isfile(env):
+        return env
+    for p in FFMPEG_CANDIDATES:
+        if os.path.isfile(p):
+            return p
+    got = _which("ffmpeg")
+    if got:
+        return got
+    return None
+
+
+def ffmpeg_mux_args(output_base):
+    """给 mux 用的输出格式参数。
+
+    本机精简 ffmpeg 的 mov muxer **不注册 .mp4 扩展名映射**（完整版才会
+    自动认），所以必须显式 -f mov。对外统一收在这里，调用方不必再记。
+    """
+    return ["-f", "mov"] if output_base.lower().endswith(
+        (".mp4", ".m4v", ".mov")) else []
 
 
 # ---------------- 视频编码器选型 ----------------
@@ -3145,7 +3192,28 @@ def mix_audio(proj, sr=44100, aid=None):
             # 该 clip 需要的素材长度（speed>1 则消耗更多素材）
             need = int(round(clip_dur * sr * speed))
             s1 = s0 + need
-            seg = samples[s0:s1]
+            # ===== v3.8.1 修「BGM 播完一遍就静音」=====
+            # 原来直接 samples[s0:s1]，素材用完就没了：BGM 素材只有 46~87 秒，
+            # 而 clip 常被拉成 100~400 秒，放完一遍后半段彻底无声（实测 17 分钟
+            # 片子里 154-207s / 414-673s / 881-932s 三大段没声音，占全长近 40%）。
+            #
+            # 修法：素材不够长时**循环铺满**（听感等同单曲循环）。
+            # 只对 BGM/音乐轨做 —— 语音/音效循环没有意义（同一句话重复播很怪），
+            # 而且语音有 voice.dur 校正，本来就不该循环。
+            # 判定口径与 _fade_of 的 is_bgm 一致（轨名 BGM / 音乐）。
+            _trn = str(tr.get("name") or "").upper()
+            _is_music = ("BGM" in _trn) or ("音乐" in str(tr.get("name") or ""))
+            if need > 0 and len(samples) - s0 < need and _is_music:
+                tail = samples[s0:] if s0 < len(samples) else samples
+                if not len(tail):
+                    tail = samples
+                if len(tail):
+                    reps = int(need / float(len(tail))) + 1
+                    seg = np.tile(tail, reps)[:need]
+                else:
+                    continue
+            else:
+                seg = samples[s0:s1]
             if not len(seg): continue
             if speed != 1.0:
                 # 变速：重采样到 clip_dur 的采样数
@@ -3502,11 +3570,36 @@ try:
                 enc_pool = ThreadPoolExecutor(max_workers=1,
                                               thread_name_prefix="venc")
                 pending = deque()          # 已交给编码线程、尚未写完的帧数
+                # v3.8.1 修「长片导出截断在 ~397 秒」：
+                #   原来 pending **无上限堆积**——每帧 append 一个 future，
+                #   12660 帧就是 12660 个 BGR 数组钉在内存里（1080p 约 6MB/帧
+                #   → 峰值可达数十 GB 交换）。实测 1036 秒工程连续三次都停在
+                #   397~399s / 11910~11920 帧且**不报错**，正是写循环跑飞、
+                #   编码线程跟不上后 cv2.VideoWriter 内部状态损坏/丢帧的表现。
+                # 这里加**背压**：pending 超过 nw*4 就先等最老的写完，
+                # 内存恒定，编码器也不会被超长队列压垮。
+                _PEND_MAX = max(8, nw * 4)
+                # 编码失败时记录原因（write 返回 False 或抛异常都算）
+                enc_err = []
+
+                def _wait_one():
+                    """等最老的编码任务完成，并检查它是否失败。"""
+                    if not pending:
+                        return
+                    try:
+                        fu = pending.popleft()
+                        okw = fu.result()
+                    except Exception as e:      # write 抛异常
+                        enc_err.append(repr(e))
+                        return
+                    # cv2.VideoWriter.write 无返回值（None）；返回 False 才异常
+                    if okw is False:
+                        enc_err.append("VideoWriter.write 返回 False")
 
                 def _flush_encoder():
                     """等编码线程把已入队的帧全部写完。"""
                     while pending:
-                        pending.popleft().result()
+                        _wait_one()
 
                 while written < n:
                     if self._cancel:
@@ -3528,13 +3621,41 @@ try:
                     # 编码线程写盘；写循环不阻塞在上面
                     pending.append(enc_pool.submit(
                         vw.write, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)))
+                    # 背压：队列太长就先消化最老的
+                    while len(pending) >= _PEND_MAX:
+                        _wait_one()
                     written += 1
                     if written % max(1, n // 50) == 0:
                         self.progress.emit(int(written / n * 80))
                 _flush_encoder()
                 pool.shutdown(wait=False)
                 enc_pool.shutdown(wait=True)
+                written_real = written
                 vw.release()
+                # v3.8.1：编码失败必须**明确报出来**，不能静默出半截片。
+                # 原来这里什么都不查，用户拿到 397 秒的成片还以为导出成功了。
+                if enc_err:
+                    self.done.emit(
+                        False,
+                        "视频编码中断（已写 %d/%d 帧）：%s\n"
+                        "常见原因：内存/句柄耗尽或编码器状态损坏。"
+                        "建议降低分辨率/线程数后重试。"
+                        % (written_real, n, enc_err[0]))
+                    return
+                # 帧数核对：cv2 的 mp4v 在极端情况下会静默丢帧
+                try:
+                    _cap = cv2.VideoCapture(self.path)
+                    _got = int(_cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    _cap.release()
+                except Exception:
+                    _got = -1
+                if _got > 0 and abs(_got - n) > max(2, n * 0.01):
+                    self.done.emit(
+                        False,
+                        "视频帧数不符：应写 %d 帧，实际落盘 %d 帧"
+                        "（编码器丢帧，建议降低分辨率/线程数重试）"
+                        % (n, _got))
+                    return
                 self.progress.emit(80)
                 # 混音合流。**必须无条件混音**：早先这里写成
                 # `mix_audio(...) if self.scale >= 1.0 else None`，导致所有
@@ -3565,8 +3686,8 @@ try:
                 # 这就是「导出没有声音」的真因（与分辨率档位无关）。
                 r = subprocess.run(
                     [ff, "-y", "-i", self.path, "-i", wavp,
-                     "-c:v", "copy", "-c:a", "aac", "-shortest",
-                     "-f", "mov", finalp],
+                     "-c:v", "copy", "-c:a", "aac", "-shortest"]
+                    + ffmpeg_mux_args(finalp) + [finalp],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE, creationflags=0x08000000, timeout=600)
                 self.progress.emit(98)

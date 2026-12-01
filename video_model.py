@@ -1627,20 +1627,83 @@ def figure_who(track=None):
     return ""
 
 
+_WHO_ALIAS = None
+
+
+def _who_alias():
+    """角色别名表 -> {名称: set(该角色的所有写法)}。
+
+    v3.8.1：立绘轨名用 **slug**（`FIG-anon` -> "anon"），而台词/语音的
+    who 用**中文名**（"爱音"、"千早爱音"）。两者直接比字符串永远不相等，
+    于是角色过滤形同虚设 —— 这正是「同屏两人必串台」的一半成因。
+
+    这里把 character_library.ROLE_INFO 的 slug/cn 建成双向等价组，
+    并对中文名同时收录「全名」和「去掉姓氏前缀后的名」（千早爱音 -> 爱音），
+    因为台词里常常只写名字。建表失败（无 character_library）时退回空表，
+    行为与旧版一致。
+    """
+    global _WHO_ALIAS
+    if _WHO_ALIAS is not None:
+        return _WHO_ALIAS
+    alias = {}
+    try:
+        import character_library as CL
+        for slug, cn in CL.ROLE_INFO:
+            names = {str(slug).strip().lower(), str(cn).strip().lower()}
+            cn_s = str(cn)
+            # 中文全名去掉常见姓氏前缀（2 字姓如「千早」「长崎」「椎名」）
+            if len(cn_s) >= 3:
+                names.add(cn_s[2:].lower())
+            if slug == "lib":
+                continue
+            for n in names:
+                if n:
+                    alias.setdefault(n, set()).update(names)
+        # 用户自建分类也并进来
+        with contextlib.suppress(Exception):
+            for it in CL._load_custom_roles():
+                slug = str(it.get("slug") or "").strip().lower()
+                cn = str(it.get("cn") or "").strip().lower()
+                if slug and cn:
+                    grp = {slug, cn}
+                    for n in grp:
+                        alias.setdefault(n, set()).update(grp)
+    except Exception:
+        alias = {}
+    _WHO_ALIAS = alias
+    return alias
+
+
 def voice_matches_who(vc, who):
     """语音是否属于该角色。返回 True/False/None（None = 无从判断）。
 
     **只有能确定时才返回 True/False**：语音没填 role、或立绘轨没有角色名，
     一律返回 None —— 调用方据此退回「纯时间重叠」，绝不用猜测去筛语音。
-    判定用双向包含（`爱音` ⊂ `千早爱音`），因为分轨名与台词里的角色名
-    宽严不一。
+
+    v3.8.1：判定加上**别名等价**（见 _who_alias）。立绘轨名是 slug
+    （`FIG-anon` -> "anon"），台词 who 是中文名（"爱音"/"千早爱音"），
+    直接比字符串永远不等 —— 这是同屏串台的一半成因。现在两者先各自
+    展开成「等价组」再求交。
     """
     w = str(who or "").strip().lower()
     r = str((vc or {}).get("role") or "").strip().lower()
     if not w or not r:
         return None
+    # ① 原样双向包含（旧逻辑，单角色工程照旧生效）
     if w == r or w in r or r in w:
         return True
+    # ② 别名等价组求交（slug <-> 中文名）
+    al = _who_alias()
+    if al:
+        gw = set(al.get(w) or {w})
+        gr = set(al.get(r) or {r})
+        if gw & gr:
+            return True
+        # 组内再做一次双向包含（"千早爱音" vs 别名 "爱音"）
+        for a in gw:
+            for b in gr:
+                if a and b and (a == b or a in b or b in a):
+                    return True
     return False
 
 
@@ -1691,6 +1754,25 @@ def overlap_voices(proj, clip, aid=None, track=None, who=None):
     vs.sort(key=lambda v: float(v.get("t") or 0.0))
     if not vs:
         return out, False
+    # ===== v3.8.1 修「同屏两人必串台」 =====
+    #
+    # 用户实测：乐器店那场爱音和多惠同屏，lip.auto 把多惠的
+    # 「いらっしゃいませ」绑到爱音立绘上，50 条绑定全错。手工按
+    # 「立绘轨角色 == 台词 who」重配才对上。
+    #
+    # 旧逻辑的致命处：
+    #     if yes and not unknown: return yes, True
+    #     return vs, False        # ← 只要有一条语音角色不明，就退回全量
+    # 同屏场景里几乎总有几条语音没填 role，于是**永远**走全量回落，
+    # 角色过滤形同虚设 —— 谁时间先重叠就绑谁，两人同屏必串。
+    #
+    # 新口径（分层，先严后宽）：
+    #   ① 有**明确同角色**的语音 -> 只留它们（哪怕还有别人角色不明）
+    #      —— 角色信息是最强信号，同屏时正是靠它区分，不能被"未知"拖回全量。
+    #   ② 没有任何同角色语音，但**全部**语音都能判定角色 -> 说明这句确实
+    #      不该给这个立绘，返回空（宁可不动嘴，也别绑错人）。
+    #   ③ 角色全不明（该工程压根没填 role）-> 退回纯时间重叠（旧行为，
+    #      单角色场景下这是正确的）。
     yes, unknown = [], False
     for vc in vs:
         m = voice_matches_who(vc, who) if who else None
@@ -1698,10 +1780,13 @@ def overlap_voices(proj, clip, aid=None, track=None, who=None):
             yes.append(vc)
         elif m is None:
             unknown = True
-    if yes and not unknown:
-        # 全部语音都能判角色、且有同角色的 -> 只留同角色
+    if yes:
+        # ① 有同角色语音就只留它们（同屏区分的关键）
         return yes, True
-    # 有人角色不明（或全都不明）-> 宁可多动嘴也不漏嘴，退回全量重叠
+    if who and not unknown:
+        # ② 全部能判角色、却都不是这个角色 -> 不给这个立绘绑（避免绑错人）
+        return out, True
+    # ③ 角色信息缺失 -> 纯时间重叠（单角色工程的正确行为）
     return vs, False
 
 
