@@ -495,6 +495,82 @@ remote_control 转发）。已新增 **5.6 语音**整节，含：
   **agent 未触碰**（备份 `motion_table.json.bak-before-tae` 也在）
 - 应用需重启后 `/command` 才可用
 
+---
+
+### 2.21 发版 v3.8.0 时发现：中文名文件被静默漏出增量包（2026-12-01 夜）
+
+**这是发版流程里的真 bug，不是理论问题。** 用户说「发吧」之后走
+`make_patch_release.py`，第一次打出来的包只有 **10 个文件**，而
+`git diff --name-only v3.7.1` 明明列了 11 个 —— 少的是
+`docs/DSH联动命令参考.md`，**正是用户这轮要求更新的那张「AI 联动表」**。
+
+#### 根因
+
+`make_patch_release.py` 的 `changed_files()` 用 `git diff --name-only`
+拿文件名。git 默认 `core.quotepath=true`，会把非 ASCII 路径输出成
+**带引号 + 八进制转义**的形式：
+
+```
+"docs/DSH\350\201\224\345\212\250\345\221\275\344\273\244\345\217\202\350\200\203.md"
+```
+
+下游逐行 `strip()` 之后当成真实路径去 `os.path.isfile()` → **False**
+→ 命中「已删除的文件不进增量包」那条分支 → **静默跳过**。
+不报错、不提示，包就是个少了文件的包。
+
+#### 影响面（回查历史）
+
+| 版本 | 漏掉的文件 |
+|---|---|
+| v3.7.1（from v3.7.0） | `templates/webgal/网页端AI提示词包.md` |
+| v3.8.0（修复前） | `docs/DSH联动命令参考.md` |
+
+> 也就是说**上一个版本就已经漏了**，只是漏的是给提示词包而非程序逻辑，
+> 用户没察觉。这属于「不报错的慢性问题」，比崩溃更难发现。
+
+#### 修法
+
+两处一起改，双保险：
+
+```python
+# ① -c core.quotepath=false 让路径按 UTF-8 原样输出
+# ② -z 用 NUL 分隔，彻底绕开引号/转义（文件名含换行也不会错位）
+out = sh("-c", "core.quotepath=false", "diff", "--name-only", "-z", from_ref, "--")
+names = [n.replace("\\", "/") for n in out.split("\0") if n.strip()]
+```
+
+另外 `sh()` 原来把参数直接交给 `subprocess.run`（即 `argv[0]` 得是 `git`），
+现在改成统一拼 `["git"] + args`，才能把 `-c` 这类全局选项放进子命令前。
+
+还把「跳过」从静默改成**打印出来**：
+
+```python
+if not os.path.isfile(...):
+    skipped.append(rel)   # 列出来，别让「路径解析失败」伪装成「文件已删除」
+```
+
+#### 验证
+
+`D:\scripts\temp\verify_patch_cjk.py`：
+
+- `stage_patch()` 解包 12 个文件，`docs/DSH联动命令参考.md` **落地成功**，
+  内容确认是新版（26332 字符，含双路径说明）
+- 无八进制转义残骸文件名
+- 模拟 `.bat` 的 `relpath` 还原 + 覆盖，中文路径正确
+- 其余 10 个文件全在
+
+修复后增量包 **10 → 11 个文件**，471.1 KB。
+
+#### 教训
+
+凡是「按路径集合做打包/同步/删除」的脚本，**必须显式关掉 git 的路径转义**，
+或者用 `-z`。中文项目里这条是硬要求 —— 而且这类 bug **不会报错**，
+只有把「预期文件数」和「实际入包数」对一遍才发现。
+以后发版前建议先跑 `git -c core.quotepath=false diff --name-only <from>`
+和包内清单 `zipfile.namelist()` 做一次集合比对。
+
+---
+
 ## 三（原）需要 Marvis 接手的事项
 
 ### 2.18 滤镜边缘光（bevel）进导出链（未发版）
