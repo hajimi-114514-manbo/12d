@@ -7,6 +7,72 @@
 
 ---
 
+## 未发布（2026-12-01 深夜）新增 Bestdori 角色导入模块
+
+用户第 6 条踩坑：「素材库缺角色，补起来很绕」——邦邦 25 个角色库里只有 12 个，
+补多惠走的是 Bestdori + 自写脚本，四个坑（URL 规律 / `.bytes` 后缀 /
+共享 bundle / motion_table 注册）每次都要重来。要求做成「一键导入」。
+
+新增 `bestdori_import.py`（纯 Python，无 Qt 依赖，脚本与 UI 都能调）。
+
+### 接口规范（用户实测给出，本机逐条复核通过）
+
+| 用途 | 地址 |
+|---|---|
+| 全站索引 | `/api/explorer/jp/assets/_info.json` → 246 bundle、**3657 服装、112 个 `_general`** |
+| 单包清单 | `/api/explorer/jp/assets/live2d/chara/<键>.json`（键**不带** `_rip`） |
+| 实际下载 | `/assets/jp/live2d/chara/<键>_rip/<文件名>`（路径**要带** `_rip`） |
+
+### 实现时新发现（用户的规范里没有的两点）
+
+1. **`NNN_general` 没有 `buildData.asset`** —— 它是纯文件集合。所以
+   「把动作全拉下来」不能走 buildData，要直接读 `_general` 的**文件清单**
+   （清单返回的已是 `angry01.mtn` 真名，不带 `.bytes`）。
+   实现里做成**两条路自动降级**：清单优先，失败才回落到服装包 buildData 汇总。
+2. **清单接口不带 `.bytes`**，而服装包 buildData 带 —— 两条路的文件名处理
+   规则不同，不能混用同一套剥后缀逻辑。
+
+### 四个坑的处理（全部实测验证）
+
+| 坑 | 处理 |
+|---|---|
+| `.bytes` 必须剥 | `strip_bytes()`：`.mtn.bytes`→`.mtn`；`.exp.json` 不动。**下载后校验文件头**，非 `# Live2D Animator` 即判失败 |
+| HTML 404 不抛异常 | `_is_html()` 显式识别（14451 字节的 `<!DOCTYPE` 页），当错误处理 |
+| 只下主包=残模型 | 按 buildData 的 `bundleName` 逐个补共享包；贴图按数组序保号 |
+| `_general` 只下一次 | `pull_motions` 只解 `NNN_general`，112 个包 = 全站动作集 |
+
+### 下载性能
+
+每文件一次 HTTPS 往返，Bestdori 单文件约 1.5s。改造后：
+`requests` 连接池（keep-alive）+ 6 路并发 → **0.69s/文件**（2.1×）。
+实测拉多惠一套：**34 动作 + 21 表情，0 坏文件，108 秒**。
+
+### CLI（不依赖 Qt）
+
+```
+python bestdori_import.py info                     # 看规模
+python bestdori_import.py roles                    # 内置角色号映射
+python bestdori_import.py pull tae --out <目录>     # 拉一个角色的动作池
+python bestdori_import.py pull-all --out <目录>     # 拉全部（114 角色）
+python bestdori_import.py pull-all --ids 002,037   # 或指定
+python bestdori_import.py costume 002_casual-2023 --role tae --out <目录>
+```
+
+### 产出的目录结构（与本地素材库现有约定一致）
+
+```
+<out>/<角色slug>/
+    .mtn_exp/motions/PARAM_IMPORT__37/<slug>/*.mtn
+    .mtn_exp/expressions/__base__/<slug>/*.exp.json
+    <服装名>/model.json + .chara/*
+        （model.json 的 motions/expressions 指向 ../.mtn_exp/...）
+```
+
+`character_library.add_model` 已能识别 `../.mtn_exp` 依赖并整体复制，
+所以产物可直接用「导入模型」装进素材库。
+
+回归 26/26 全绿。
+
 ## 未发布（2026-12-01 晚）修 5 个工作流缺陷：BGM 循环 / 长片截断 / 口型两处 / ffmpeg 入口
 
 用户交出「做这一话踩到 6 个坑」的报告，前 4 个是工作室缺陷。本轮修掉其中
