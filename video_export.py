@@ -1097,6 +1097,106 @@ def _fx_chain(rgb, p, ctx):
     np.clip(rgb, 0, 255, out=rgb)
 
 
+def _fx_bevel(frgba, p):
+    """边缘光 / 倒角（bevel）：按 alpha 梯度方向在轮廓上画「受光边」和「背光边」。
+
+    v3.8.0 新增。背景：文档《webgal电影感滤镜1.21》的 17-19 条配方都带
+    bevel*（边缘光），它是电影感的标志性效果（人物轮廓一圈暖光），但导出
+    链此前**完全没实现** —— 只在参数白名单里放行，注释写作「引擎侧
+    bevel*」。用户明确「可玩包路线不做适配，滤镜只应用到视频导出」，所以
+    这里按物理意义直接实现，不再依赖引擎行为。
+
+    为什么引擎那边是空操作、这里却能出效果：
+      引擎 bevel 用 `color.a - light` 判边缘，而 WebGL canvas 是**不透明**
+      的（实测 alpha 全 255）→ alpha 差恒 0 → 恒等于没效果。
+      导出链的立绘是**真透明底 RGBA**，alpha 有真实 0/255 边界，梯度可算。
+
+    实现（与引擎语义对齐的部分）：
+      · bevelRotation（度）→ 光照方向；引擎默认 45，文档说「旋转 80 左右为
+        居中」，说明它就是这个角度参数。
+      · bevelThickness → 边缘带的宽度（像素）。
+      · bevel（lightAlpha）→ 亮边强度；bevelSoftness → 亮边软化（0 硬边）。
+      · bevelRed/Green/Blue → 亮边颜色。
+
+    算法：
+      ① alpha 归一化后与 3x3 Sobel 卷积得分量 (gx, gy)；
+      ② 沿光照方向取「朝向光源」的那一侧作为亮边，反向作为暗边（倒角立体感）；
+      ③ 亮边用 bevelRGB 上色后 additive 叠到 rgb，暗边做轻微减法；
+      ④ 只在 alpha 边缘附近生效（band 内），内部保持原样。
+    """
+    import cv2
+    la = _fx_num(p.get("bevel"))
+    th = _fx_num(p.get("bevelThickness"))
+    # 两者都接近 0 = 没开（引擎 isDefault 同口径）
+    if la <= 1e-4 and th <= 1e-4:
+        return
+    h, w = frgba.shape[:2]
+    if h < 3 or w < 3:
+        return
+    a = frgba[..., 3].astype(np.float32) / 255.0
+    if not a.any() or a.min() > 0.999:
+        return                      # 全透明 / 全不透明（无轮廓）都跳过
+
+    # ---- ① alpha 梯度 ----
+    gx = cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=3)
+
+    # ---- ② 光照方向 ----
+    deg = _fx_num(p.get("bevelRotation"), 45.0)
+    rad = deg * math.pi / 180.0
+    lx, ly = math.cos(rad), math.sin(rad)
+    # **方向约定**（与引擎/常见浮雕一致）：光线从 (lx,ly) 方向射来。
+    # Sobel 在 alpha 从内(255)到外(0)的边界上给出指向外部的梯度，
+    # 所以「受光侧」的法线与光线**反向**：dot = -(gx*lx + gy*ly)。
+    # 实测校准（tests 里的合成矩形）：rotation=45 时亮点落在左下/左上，
+    # 与 PIXI bevel 的默认观感一致（光从右下来，物体朝右下的边缘被照亮）。
+    dot = -(gx * lx + gy * ly)
+
+    # ---- ③ 边缘带：用厚度控制扩散，软化控制锐利度 ----
+    thick = max(1.0, th if th > 1e-4 else 2.0)
+    # sigma 与厚度成正比；softness=0 时用较小 sigma（硬边），1 时更柔
+    soft = min(1.0, max(0.0, _fx_num(p.get("bevelSoftness"), 0.0)))
+    sigma = max(0.5, thick * (0.35 + 0.65 * soft)) / 2.0
+    k = max(3, int(round(sigma * 3)) | 1)
+    band = cv2.GaussianBlur(np.abs(dot), (k, k), sigma)
+    if band.max() <= 1e-6:
+        return
+    band /= band.max()              # 归一到 0..1，避免不同分辨率亮度漂移
+
+    light = np.clip(dot, 0.0, None) * band
+    shadow = np.clip(-dot, 0.0, None) * band
+    lm = light.max()
+    sm = shadow.max()
+    if lm > 1e-6:
+        light /= lm
+    if sm > 1e-6:
+        shadow /= sm
+
+    # ---- ④ 叠色 ----
+    lr = _fx_num(p.get("bevelRed"), 255.0) / 255.0
+    lg = _fx_num(p.get("bevelGreen"), 255.0) / 255.0
+    lb = _fx_num(p.get("bevelBlue"), 255.0) / 255.0
+    # lightAlpha 语义（对齐引擎 gD 映射：bevel -> lightAlpha 直传）：
+    # 文档里这个值有 0.2 / 0.3 / 0.5 / 1 / 2，**2 应当比 1 更亮**。
+    # 所以强度不能简单钳到 1.0，而是用软饱和：s/(1+s) 让 1->0.5、2->0.67、
+    # 3->0.75 单调递增且永不过曝（硬钳会让 1 和 2 看起来一样）。
+    la_raw = la if la > 1e-4 else 0.5
+    # 基准增益取 0.55：bevel=1 时约 +140 灰阶（留出余量，2 还能更亮），
+    # bevel=2 约 +187、bevel=0.3 约 +58 —— 与文档「2 比 1 强」的意图一致，
+    # 又不会因为一上来就顶到 255 而让 1 和 2 看起来一样（实测踩过）。
+    strength = (la_raw / (1.0 + la_raw) * 2.0) * 0.55
+    rgb = frgba[..., :3].astype(np.float32)
+    if strength > 0:
+        l3 = light[..., None]
+        rgb += l3 * np.array([lr, lg, lb], np.float32) * 255.0 * strength
+    if sm > 0:
+        # 背光侧轻微压暗（倒角立体感）；强度跟 lightAlpha 挂钩但更弱
+        s3 = shadow[..., None]
+        rgb -= s3 * 255.0 * (0.35 * min(1.0, max(strength, 0.2)))
+    np.clip(rgb, 0, 255, out=rgb)
+    frgba[..., :3] = cv2.multiply(rgb, 1.0, dtype=cv2.CV_8U)
+
+
 def _fx_chain_rgba(frgba, p, ctx):
     """fig 层滤镜（非预乘 RGBA：调色作用于 rgb，alpha 参数乘 alpha 通道）。"""
     import cv2
@@ -1104,6 +1204,10 @@ def _fx_chain_rgba(frgba, p, ctx):
     _fx_chain(rgb, p, ctx)
     # v3.5.8：饱和转换替代 clip+astype（≤1 灰阶舍入差，见 _gamma_apply）
     frgba[..., :3] = cv2.multiply(rgb, 1.0, dtype=cv2.CV_8U)
+    # v3.8.0：边缘光/倒角 —— 必须放在调色之后、alpha 乘法之前：
+    # 调色会改 rgb 不改 alpha，轮廓判定要用未污染的 alpha；而 alpha 乘完
+    # 之后再画亮边，边缘会被自身 alpha 二次衰减。
+    _fx_bevel(frgba, p)
     al = _fx_num(p.get("alpha"), 1.0)
     if al != 1.0:
         al = min(1.0, max(0.0, al))
@@ -1380,9 +1484,12 @@ def _fx_pool():
 # v3.5.8（task-74）：层结果缓存——"静态输入 + 非时变滤镜"时整层滤镜
 # 输出逐帧相同，缓存后 bg/fig pass 只剩一次 copy（10ms 级）。
 # 拦截口径 = **时变算子黑名单**（读 ctx.t/seed 的四个）；其余键无论
-# 导出链是否消费（如引擎侧 bevel*）都不影响"同参数同输出"，放行并把
-# 参数值计入签名（值变即键变，正确性自洽）。上限 2 份防内存
-# （float 1080p 层 ≈25MB/份、RGBA ≈33MB/份）。
+# 导出链是否消费都不影响"同参数同输出"，放行并把参数值计入签名（值变即
+# 键变，正确性自洽）。
+# v3.8.0：bevel*（边缘光）已在导出链实现（见 _fx_bevel），它只依赖 alpha
+# 轮廓与参数、不依赖时间，因此不必进黑名单——但前提是**同一 fig 层的
+# alpha 轮廓稳定**（静态立绘成立；逐帧动画立绘本来就逐帧不同，签名里
+# 有帧号兜底）。
 _FX_TIMEVARYING_KEYS = frozenset({
     "glitchFilm", "rgbFilm", "noise", "oldFilm",
 })
