@@ -7,339 +7,170 @@
 
 ---
 
-## 未发布（2026-12-01 夜）DSH 联动表全面校订 + 接口路径兼容
+## v3.8.0（2026-12-01 深夜）总述：配音真的进成品 + Bestdori 一键导入 + 5 个工作流缺陷 + 边缘光落地 + 联动表校订
 
-用户要求「记得更新 ai 联动表」。把 `docs/DSH联动命令参考.md` 与代码逐条实测
-对照后发现：问题不是「漏写几条」，而是**文档里的字段根本不存在**。
+本版把 v3.7.1 之后积累的 5 个 commit 一次性定档。全部由用户实测反馈驱动，
+其中两条是**「成品废掉」级别**的静默故障（配音全丢、长片截断），都是
+「不报错但结果不对」那一类，靠用户盯着成片才发现的。
 
-### 1. 端点路径对不上（`/command` vs `/cmd`）
+### 一、配音永远没进成品（最严重：两话成片只有 BGM）
 
-文档自 v3.6 起写 `POST .../command`，服务端只认 `if path != "/cmd"`，
-照文档调必然 404。但 `D:\scripts\` 下上百个既有脚本全连 `/cmd`，
-直接改名会一次性打断它们 → **两条路径都收**（内部同一套处理）。
+**用户报告**：「语音没声音：是软件问题」。他自己用 ffmpeg 手工混音绕过了。
 
-```python
-if path not in ("/cmd", "/command"):
-    self._send(404, {"ok": False,
-                     "msg": "未知路由: %s（支持 /cmd 与 /command）" % path})
-```
+**复现**：工程里 50 条 `dialogue[].voice`、文件全部存在，但「原始混音」与
+「清空全部 voice 后混音」**逐样本完全相同**（RMS 680.3 / 680.3，平均差 0.000）。
 
-文档注明等价关系，并补 `/ping`（存活/版本/端口）与 `/state`（= `state.get`）
-两个只读 GET。⚠️ 需重启应用生效。
+**根因**：`mix_audio()` 只遍历 `tracks[].clips`，从来没读过 `dialogue`。
+用户当初把配音也放上「日语配音」轨时导出会 BGM+语音重复，他据此清空了那条轨
+（理由「语音真相在 dialogue，导出器会从那里取」）—— **这个假设是错的**。
 
-### 2. `state.get` 字段全部写错（AI 会误判「工程是空的」）
+**修法**：轨道循环后补混 `V.voice_clips(proj, aid)`（这个函数早把 dialogue
+投影成带 id/t/dur/path 的列表，只是从没人调用）。关键细节：
+- **去重**按 `(规范路径, 起点秒)`：同一份配音两边都放**不会叠成双份**；
+  同一文件在不同时间点摆放仍各混一次（那是复用素材）。
+- 时长以 `voice.dur`（合成后实测）为准，不照 `clip.dur` 切 —— 否则每句话
+  尾巴被切掉（实测 clip.dur 只有真实时长的 75%~91%）。
 
-旧文档写 `width`/`height`/`fps`/`duration`/`track_count`/`clip_count`/
-`dialogue_count`/`act_id`/`playhead` —— **实测一个都不存在**。真实字段只有：
+**验证**：4 组场景全过 —— 只在 dialogue RMS 3522.7；两边都放 B/A = **1.000**；
+同一文件两处复用两处都响、中间空隙 RMS 0.0；无 voice 仍返回 None。
+真实工程混音 RMS **680.3 → 1641.0**，清空 voice 后回落 680.3。
 
-```
-tracks  clips  dialogue  t  playing  port  proj_w  proj_h  proj_fps
-```
+### 二、长片导出静默截断在 ~397 秒
 
-危害在于**不报错**：按文档读 `data.dialogue_count` 只会拿到 `undefined`，
-AI 很容易判成「这工程没台词」然后开始瞎补。已换成实测字段表，并注明
-要时长用 `track.list` 的 `data.duration`、要幕信息用 `act.list`。
+**根因**：编码 future 队列 `pending` **无上限堆积**（12660 帧 = 12660 个 BGR
+数组钉内存），且 `_flush_encoder` 只 `result()` **不查失败** → write 出错被
+静默吞掉、出半截片还报成功。
 
-### 3. `project.load` 整条命令之前完全没写
+**修法**：背压（>nw*4 先消化）+ 失败明确上报 + 导出后**回读帧数核对**，
+不符就返回失败而不是交半截片。
 
-AI 不知道有它，就没法接管已存在的工程。已补参数/返回/与 `script.import`
-的区别。顺带写入一个易踩点：`undo` 只还原 `proj`，**`proj_dir` 不还原** ——
-「load A → load B → undo → save」会存到 B 的目录，且 `project.save` 默认
-拒绝覆盖比内存更新的磁盘文件。
+**验证**：1036 秒工程 **31082 帧全落盘**，485.7 MB，内存峰值 1060 MB。
 
-### 4. `voice.*` 13 条命令一条都没写
+### 三、BGM 播完一遍就静音（静默丢音近 40%）
 
-代码里全注册着，文档里完全不可见。新增 **5.6 语音**整节：音色 vs 参考音频、
-`prompt_text` 是硬门槛、`voice.status` 的 `ok:true` 只代表引擎目录在
-（能不能合成看 `service_ok`）、以及**明确列出没实现的能力**
-（`voice.map`/`voice.synth`/`voice.batch`，别调）。
+`seg = samples[s0:s1]` 素材用完即止。BGM 素材只有 46~87 秒，clip 常被拉成
+100~400 秒 → 后半段彻底静音（实测 17 分钟片子里 154-207 / 414-673 /
+881-932 秒三大段无声）。
 
-### 5. 补 `project.save` 的 `force`、`say` 不挂配音
+**修法**：不足时 `np.tile` 循环铺满，**只对 BGM/音乐轨**（语音循环没意义，
+且配音有 voice.dur 实时长校正）。
+**验证**：素材 50.5 秒 + clip 300 秒 → 素材用尽后 RMS 2384（原 0），
+第 1/2 遍 RMS 2403.0/2403.0 完全一致（是循环不是变调）。
 
-`force` 漏了。`say` 补警告：它**不收配音参数**，配音只能来自合成面板或
-`script.import`。
+### 四、口型两处口径错
 
-### 6. 新发现一个「静默致哑」的坑，已写进 export.run
+**① `lip.status` 永远说「立绘不是 Live2D」**：只看路径是否以 `model.json`
+结尾，而 `script.import` 存的是**目录**。改为按文件系统实际内容判定
+（含 `*.model3.json`），兼容「目录 / model.json / 相对素材库路径」三种存法；
+路径失效时退回形态判定（防素材库搬迁后误报）。
+**踩坑**：只做文件系统判定会让 `tests/test_lip_commands.py` 的假路径用例挂掉，
+必须保留形态判定兜底。
 
-> **配音撑不长时间轴**：`project_duration` 只由轨道 clip 决定，
-> `dialogue[].voice` 完全不参与。最后一句配音超出轨道末尾就被截掉；
-> 极端情况下 `mix_audio` **返回 `None`** —— 一点声音都没有，且不报错。
+**② `lip.auto` 同屏必串台（50 条绑定全错）**，双重根因：
+- `overlap_voices` 只要有语音「角色不明」就退回**全量重叠** —— 同屏场景里
+  几乎总有一条旁白，于是角色过滤形同虚设，谁先重叠就绑谁；
+- `voice_matches_who` 直接比字符串，而立绘轨名是 **slug**（`FIG-anon` → `anon`）、
+  台词 who 是**中文名**（`爱音`）→ 永不相等。
 
-实测：轨道 4s + 配音在 5.0s → 返回 `None`；轨道拉到 8s 后 RMS 5656.4 正常响。
-**「只有配音、没有 BGM」的工程最容易踩。**
+修法：① 分层判定（有同角色就用 / 全都能判却都不是→不绑 / 全不明才退回）；
+② 新增 `_who_alias()` 建 slug↔中文名等价组（含去姓氏短名），并**再扫一遍
+素材库实际角色目录** `figure/<slug>/` + 从 `bestdori_import.ROLE_IDS` 补中文名，
+所以 `tae` ≡ `多惠` ≡ `花园多惠`，手工加的角色不用再改名。
+验证：同屏爱音/灯各绑各的（vc:0 / vc:1），有旁白时不串台。
 
-### 7. 其余
+### 五、ffmpeg 路径统一
 
-- 素材查询节补 Bestdori 导入说明（没有联动命令，走应用内按钮）
-- 通用约定改正：「所有命令在主线程执行」不准确 —— `voice.*` /
-  `assets.query` / `runtime.*` / `script.import` 解析段在 HTTP 线程直跑
-  （不改工程、不进撤销栈）；主线程命令有 10 秒回包超时
+`FFMPEG_CANDIDATES` 原来硬编码借用路径
+`D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe`。改为
+`MUPPET_FFMPEG` 环境变量 > 随程序分发 > PATH > 常见位置；新增
+`ffmpeg_mux_args()` 封装「精简版 ffmpeg 的 mov muxer 必须显式 `-f mov`」。
 
-### 验证
+### 六、滤镜：边缘光（bevel）真正落地到导出链
 
-- 覆盖度 **74/74**（`inv_cmds.py` 自动比对代码与文档）
-- 锚点全通（`check_doc_anchors.py`）、事实校验全过（`audit_doc_facts.py`）
-- 双路径等价（`verify_dual_route.py`，独立端口 8797）
-- 配音混音 4 场景（`verify_doc_voice_claim.py`，B/A = 1.000）
-- 时间轴边界（`verify_voice_timeline_edge.py`）
-- 回归 25/26（`test_render_thumb.py` 的 `-1073741819` 是 Qt/WebEngine 崩溃，
-  与本轮无关；`test_voice_service_ui.py` 需 `PYTHONIOENCODING=utf-8`）
+用户给了《webgal电影感滤镜1.21》文档并要求「接着改进滤镜效果」，
+同时明确**「可玩包路线不做适配，滤镜只应用到视频导出」**。
 
-未 bump VERSION、未发版（遵守「版本号在决定发版时才定档」）。
+文档 17~19 条配方都带 `bevel`，但导出链之前**完全忽略**这个键（no-op）。
+新增 `_fx_bevel()`：alpha 通道 Sobel 取梯度 → 点积定明暗向 →
+高斯模糊出光/影带 → 亮部相加、暗部相减，**放在调色之后、alpha 乘法之前**。
+
+**两个实测纠错**：
+- 方向一开始反了（亮的那侧反而变暗，130 → 103.9）→ `dot = -(gx*lx + gy*ly)`
+  后 130 → 178.6；
+- 强度一开始饱和（bevel=1 与 2 结果完全相同，都 +54.7）→ 改软饱和
+  `la/(1+la)*2*0.55`，现在 0.3 → +18.9、1 → +40.2、2 → +50.0，单调可分。
+
+16 个电影感预设的 bg/fig 参数全部落地（此前 `bevel*` 被导出忽略）。
+
+### 七、Bestdori 一键导入角色（新模块 + UI 集成）
+
+用户要求「动作数据来源 Bestdori…可以把动作全拉下来」，之后「这次做一下 UI 集成」。
+
+**新模块 `bestdori_import.py`**（约 650 行，不依赖 Qt，可单独 CLI 跑）：
+- 索引 `/api/explorer/jp/assets/_info.json`（全站 3657 套服装 / 112 个 `_general`）
+- 清单 `/api/explorer/jp/assets/live2d/chara/<键>.json`
+- 下载 `/assets/jp/live2d/chara/<键>_rip/<文件>`
+
+**四个踩出来的坑**（都写进注释了）：
+1. **`_rip` 后缀**：清单接口的键**不带** `_rip`，下载路径**必须带**；
+2. **`.bytes` 后缀**：Unity 包里是 `*.mtn.bytes` / `*.exp.json.bytes`，
+   但 `_general` 的清单接口返回的已是真名，不能重复剥；
+3. **404 返回 HTML 而不是 HTTP 错误**：必须显式识别 `<!doctype`/`<html`，
+   否则会把 404 页面当模型文件存下来（实测 002_general 就踩过）；
+4. **`NNN_general` 没有 `buildData.asset`**：它是纯文件集合，只能走清单接口；
+   因此实现为「清单优先、buildData 兜底」双路。
+
+性能：`requests.Session` + 连接池 + 6 路并发，单文件 1.47 秒 → 0.69 秒。
+
+**UI**：角色页右上角「从 Bestdori 导入」按钮 → 对话框（角色下拉 / 服装下拉
+联网拉取 / 「下载后自动装进素材库」/ 进度条）→ QThread 后台跑，主窗口不假死。
+「只拉动作/表情，不下模型」选项用于给已导入模型补动作集。
+装库复用 `character_library.add_model`（自动处理 `.mtn_exp` 共享池）。
+端到端实测：多惠 **34 动作 + 21 表情**，0 个 HTML 伪装文件。
+
+### 八、DSH 联动表全面校订 + 接口路径兼容
+
+用户要求「记得更新 ai 联动表」。逐条实测对照后发现：问题不是「漏写几条」，
+而是**文档里的字段根本不存在**。
+
+1. **端点路径对不上**：文档自 v3.6 起写 `/command`，服务端只认 `/cmd`，
+   照文档调必然 404。但 `D:\scripts` 下上百个既有脚本全连 `/cmd`，直接改名会
+   一次性打断它们 → **两条路径都收**，内部同一套处理。文档注明等价关系并
+   补 `/ping`、`/state` 两个只读 GET。
+2. **`state.get` 字段全部写错**：旧文档写的 `width`/`height`/`fps`/`duration`/
+   `track_count`/`clip_count`/`dialogue_count`/`act_id`/`playhead`
+   **实测一个都不存在**，真实字段只有 `tracks`/`clips`/`dialogue`/`t`/
+   `playing`/`port`/`proj_w`/`proj_h`/`proj_fps`。危害在于**不报错** ——
+   按文档读 `data.dialogue_count` 只会拿到 `undefined`，AI 容易判成
+   「这工程没台词」然后瞎补。
+3. **`project.load` 整条命令之前完全没写**，AI 不知道有它就没法接管已有工程。
+4. **`voice.*` 13 条命令一条都没写**（代码里全注册着）。新增 5.6 语音整节：
+   音色 vs 参考音频、`prompt_text` 是硬门槛、`voice.status` 的 `ok:true`
+   只代表引擎目录在（能不能合成看 `service_ok`）、以及**明确列出没实现的**
+   `voice.map`/`voice.synth`/`voice.batch`，免得 AI 反复试。
+5. 补 `project.save` 的 `force`；`say` 补警告「**不收配音参数**」。
+6. 通用约定改正：「所有命令在主线程执行」不准确 —— `voice.*`、`assets.query`、
+   `runtime.*`、`script.import` 解析段在 HTTP 线程直跑（不改工程、不进撤销栈）。
+
+**顺带实测出一个还没人知道的坑**（已写进 export.run）：
+
+> **配音撑不长时间轴**。`project_duration` 只由轨道 clip 决定，
+> `dialogue[].voice` 完全不参与。最后一句配音若超出轨道末尾就被截掉；
+> 极端情况下 `mix_audio` **返回 `None`** —— 成品一点声音都没有，且不报错。
+> 实测：轨道 4 秒 + 配音在 5.0 秒 → 返回 `None`；轨道拉到 8 秒后同一句
+> 配音 RMS 5656.4 正常响。**「只有配音、没有 BGM」的工程最容易踩。**
+
+覆盖度校订后 **74/74 命令全部有文档**（自动脚本比对代码与文档），
+内部锚点全通，事实校验全过。
+
+### 九、质量
+
+- 回归 **26/27**（`test_render_thumb.py` 的 `-1073741819` 是 Qt/WebEngine
+  崩溃，用 `git stash` 退回 HEAD 同样复现，非本版引入）
+- 关键修复都有独立验证脚本（配音混音 4 场景、长片 31082 帧、BGM 循环、
+  口型绑定、bevel 强度曲线、双路径等价、时间轴边界）
 
 ---
-
-## 未发布（2026-12-01 深夜）修「配音永远没进成品」+ Bestdori UI 集成
-
-用户实测报告：两话成品**只有 BGM、没有配音**。
-
-### 1. 配音不进混音（严重，等于成片没人声）
-
-**复现**：工程里 50 条 `dialogue[].voice` 文件全部存在，但
-「原始混音」与「清空全部 voice 后混音」**逐样本完全相同**
-（RMS 680.3 / 680.3，平均差 0.000）。
-
-**根因**：`mix_audio()` 只遍历 `tracks[].clips`，而配音的真相在
-**`dialogue[].voice`** 里 —— 那个循环里从头到尾没读过 dialogue。
-用户曾经建模时把配音也放上「日语配音」轨，导出就 BGM+语音重复，
-他据此清空了那条轨（理由「语音真相在 dialogue，导出器会从那里取」）
-—— 这个假设是错的，导出器根本不从 dialogue 取。
-
-**修法**：轨道循环结束后补混 `V.voice_clips(proj, aid)`（这个函数
-早就把 dialogue 投影成带 id/t/dur/path 的列表，只是从没人调）。
-关键细节：
-· **去重**：按 `(规范路径, 起点秒)` 记录「已从轨道混过的音频」，
-  同一份若两边都放就跳过，避免叠成双份（正是用户当初踩的另一个坑）；
-· 时长以 `voice.dur`（合成后实测）为准，文件短就按文件长度；
-· 采样率不一致时重采样，越界安全截断。
-
-**验证**（4 组）：
-| 场景 | 结果 |
-|---|---|
-| 配音只在 dialogue | RMS 3522.7（有声）✅ |
-| 配音同时在轨道 + dialogue | B/A = **1.000**（不叠双份）✅ |
-| 同一文件 dialogue 两处复用 | 两处都响（不同起点合法）✅ |
-| 无 voice 工程 | 仍返回 None（零回归）✅ |
-
-真实工程复测：混音 RMS 从 680.3 → **1641.0**，清空 voice 后回落 680.3。
-
-### 2. `_who_alias` 认不出手工加的角色（小缺口）
-
-用户手工加进素材库的 `tae`（多惠）不在 `character_library.ROLE_INFO`
-的 12 个内置角色里，于是 `FIG-tae` 与台词「多惠」匹配不上，得把轨改名
-成 `FIG-多惠`。
-
-**修法**：别名表在建表时**再扫一遍素材库实际角色目录**
-（`asset_library/figure/<slug>/`），并从 `bestdori_import.ROLE_IDS`
-补中文名（含去姓氏短名）。现在 `tae` ≡ 多惠 ≡ 花园多惠 三者互通，
-`FIG-tae` 不用改名也能正确配对。
-
-### 3. Bestdori 导入 UI 集成（新品）
-
-新增 `bestdori_ui.py`：角色页右上角「从 Bestdori 导入」按钮。
-
-- **对话框**：角色下拉（10 个常用角色，可扩展到全站 114）、服装下拉
-  （联网拉该角色全部服装，实测多惠 105 套）、
-  「下载后自动装进素材库」复选框、进度条 + 进度文字
-- **后台线程**：拉 50~60 个文件要几十秒到几分钟，全部放 QThread，
-  主窗口不假死；支持取消
-- **装库**：下载完成后调 `character_library.add_model` 复用既有导入逻辑
-  （自动处理 `.mtn_exp` 共享池依赖）
-- **只拉动作**选项：给已导入的模型补全动作集，不必重下模型
-
-端到端实测（走 UI 的 worker）：多惠 **34 动作 + 21 表情，0 个 HTML
-伪装文件**，进度回调正常。
-
-回归 26/26 全绿。
-
-## 未发布（2026-12-01 深夜）新增 Bestdori 角色导入模块
-
-用户第 6 条踩坑：「素材库缺角色，补起来很绕」——邦邦 25 个角色库里只有 12 个，
-补多惠走的是 Bestdori + 自写脚本，四个坑（URL 规律 / `.bytes` 后缀 /
-共享 bundle / motion_table 注册）每次都要重来。要求做成「一键导入」。
-
-新增 `bestdori_import.py`（纯 Python，无 Qt 依赖，脚本与 UI 都能调）。
-
-### 接口规范（用户实测给出，本机逐条复核通过）
-
-| 用途 | 地址 |
-|---|---|
-| 全站索引 | `/api/explorer/jp/assets/_info.json` → 246 bundle、**3657 服装、112 个 `_general`** |
-| 单包清单 | `/api/explorer/jp/assets/live2d/chara/<键>.json`（键**不带** `_rip`） |
-| 实际下载 | `/assets/jp/live2d/chara/<键>_rip/<文件名>`（路径**要带** `_rip`） |
-
-### 实现时新发现（用户的规范里没有的两点）
-
-1. **`NNN_general` 没有 `buildData.asset`** —— 它是纯文件集合。所以
-   「把动作全拉下来」不能走 buildData，要直接读 `_general` 的**文件清单**
-   （清单返回的已是 `angry01.mtn` 真名，不带 `.bytes`）。
-   实现里做成**两条路自动降级**：清单优先，失败才回落到服装包 buildData 汇总。
-2. **清单接口不带 `.bytes`**，而服装包 buildData 带 —— 两条路的文件名处理
-   规则不同，不能混用同一套剥后缀逻辑。
-
-### 四个坑的处理（全部实测验证）
-
-| 坑 | 处理 |
-|---|---|
-| `.bytes` 必须剥 | `strip_bytes()`：`.mtn.bytes`→`.mtn`；`.exp.json` 不动。**下载后校验文件头**，非 `# Live2D Animator` 即判失败 |
-| HTML 404 不抛异常 | `_is_html()` 显式识别（14451 字节的 `<!DOCTYPE` 页），当错误处理 |
-| 只下主包=残模型 | 按 buildData 的 `bundleName` 逐个补共享包；贴图按数组序保号 |
-| `_general` 只下一次 | `pull_motions` 只解 `NNN_general`，112 个包 = 全站动作集 |
-
-### 下载性能
-
-每文件一次 HTTPS 往返，Bestdori 单文件约 1.5s。改造后：
-`requests` 连接池（keep-alive）+ 6 路并发 → **0.69s/文件**（2.1×）。
-实测拉多惠一套：**34 动作 + 21 表情，0 坏文件，108 秒**。
-
-### CLI（不依赖 Qt）
-
-```
-python bestdori_import.py info                     # 看规模
-python bestdori_import.py roles                    # 内置角色号映射
-python bestdori_import.py pull tae --out <目录>     # 拉一个角色的动作池
-python bestdori_import.py pull-all --out <目录>     # 拉全部（114 角色）
-python bestdori_import.py pull-all --ids 002,037   # 或指定
-python bestdori_import.py costume 002_casual-2023 --role tae --out <目录>
-```
-
-### 产出的目录结构（与本地素材库现有约定一致）
-
-```
-<out>/<角色slug>/
-    .mtn_exp/motions/PARAM_IMPORT__37/<slug>/*.mtn
-    .mtn_exp/expressions/__base__/<slug>/*.exp.json
-    <服装名>/model.json + .chara/*
-        （model.json 的 motions/expressions 指向 ../.mtn_exp/...）
-```
-
-`character_library.add_model` 已能识别 `../.mtn_exp` 依赖并整体复制，
-所以产物可直接用「导入模型」装进素材库。
-
-回归 26/26 全绿。
-
-## 未发布（2026-12-01 晚）修 5 个工作流缺陷：BGM 循环 / 长片截断 / 口型两处 / ffmpeg 入口
-
-用户交出「做这一话踩到 6 个坑」的报告，前 4 个是工作室缺陷。本轮修掉其中
-5 条（第 6 条 Bestdori 角色导入另开专项）。
-
-### 1. mix_audio 没有 BGM 循环（严重，静默丢音近 40%）
-
-`video_export.py` 写的是 `seg = samples[s0:s1]`，素材用完就没了。BGM 素材
-只有 46~87 秒，clip 常被拉成 100~400 秒 → 放完一遍后半段彻底静音。用户实测
-17 分钟片子里 154-207s / 414-673s / 881-932s 三大段无声。
-
-**修法**：素材不够长时循环铺满（`np.tile`），**只对 BGM/音乐轨** ——
-语音/音效循环没有意义（同一句话重复播很怪），且有 voice.dur 校正。
-
-验证：素材 50.5s + clip 300s → 全程有声，素材用尽后 RMS 2384（原 0），
-第 1/2 遍 RMS 完全一致（2403.0 / 2403.0，是循环不是拉长变调）；
-语音轨正确不循环。
-
-### 2. 长片导出截断在 ~397 秒（严重，6.6 分钟以上全废）
-
-1036 秒工程连续三次都停在 397~399s / 11910~11920 帧，**不报错**。
-
-**根因**：编码 future 队列 `pending` **无上限堆积** —— 每帧 append 一个
-future、到结尾才一次性 `_flush_encoder()`，12660 帧就是 12660 个 BGR 数组
-钉在内存；且 `_flush_encoder` 只 `result()` **不检查失败**，`vw.write` 出
-问题被静默吞掉 → 出半截片还报成功。
-
-**修法**：① 背压（`pending` 超过 nw*4 就先消化最老的，内存恒定）；
-② 编码失败明确上报（write 抛异常 / 返回 False 都记）；
-③ 导出后回读帧数核对，不符即报错而不是静默交付。
-
-验证：1036 秒工程（31082 帧）**完整落盘 31082 帧**，485.7 MB，
-**内存峰值 1060 MB**（背压生效），耗时 329 秒。
-
-### 3. lip.status 的 Live2D 判定口径与导入器不一致
-
-原来只看 `source.path` 是否以 `model.json` 结尾，但 `script.import` 存的是
-**模型目录**（`.../figure/anon/casual-2023`）→ 永远判不成 Live2D，导入完用
-`lip.auto` 会报「当前幕立绘都不是 Live2D」。
-
-**修法**：改按**文件系统实际内容**判定（目录里有 model.json /
-`*.model3.json` 即真），同时兼容目录、model.json 文件、相对素材库路径三种
-存法。路径失效时退回形态判定，避免素材库搬迁后误报。
-
-### 4. lip.auto 同屏两人必串台
-
-乐器店那场爱音与多惠同屏，多惠的「いらっしゃいませ」被绑到爱音，50 条全错。
-
-**双重根因**：
-① `overlap_voices` 旧逻辑 `if yes and not unknown: return yes` 否则退回
-   **全量重叠** —— 同屏时总有语音没填 role，于是角色过滤永远失效；
-② `voice_matches_who` 直接比字符串，而立绘轨名是 **slug**（`FIG-anon`
-   → "anon"）、台词 who 是**中文名**（"爱音"）→ 永远不相等。
-
-**修法**：
-① 分层判定：有同角色语音就只留它们（不再被「未知」拖回全量）；全部能判
-   角色却都不是 → 不给这个立绘绑（宁可不绑也不绑错）；角色全不明才退回
-   时间重叠（单角色工程的正确行为）。
-② 新增 `_who_alias()`：用 `character_library.ROLE_INFO` 建 slug↔中文名
-   等价组，中文全名同时收录去姓氏短名（千早爱音 → 爱音），自建分类也并入。
-
-验证：同屏爱音/灯各绑自己的语音（vc:0 / vc:1）；有旁白（无 who）时爱音
-仍不串到灯；单角色无 role 工程保持旧行为。
-
-### 5. 没有 ffmpeg 统一入口
-
-`FFMPEG_CANDIDATES` 硬编码了借用别家软件的路径
-`D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe`，外部脚本合流得自己抄。
-
-**修法**：统一解析链 `MUPPET_FFMPEG` 环境变量 > 随程序分发 > PATH > 常见
-安装位置（遗留路径保留兜底）；新增 `ffmpeg_mux_args()` 把「精简版 mov muxer
-必须显式 `-f mov`」收进函数，调用方不必再记。
-
-回归 26/26 全绿。
-
-## 未发布（2026-12-01）滤镜：导出链实现边缘光（bevel）
-
-用户要求「根据《webgal电影感滤镜1.21》文档接着改进滤镜效果」，并明确
-「可玩包路线不做适配，之后的滤镜需要应用到视频导出」。
-
-### 差距分析（先查后改，不是拍脑袋）
-
-逐条解析文档 31 条 setTransform 配方，与项目 film_filters.py（16 个预设）
-及 video_export.py 已实现算子三方对比：
-
-| 项 | 结论 |
-|---|---|
-| 配方覆盖 | 文档 31 条 = 16 组「背景+人物」，项目 16 个预设**全部对应**，无遗漏 |
-| 参数出处 | 项目预设用到的参数**全部**能在文档里找到，无编造 |
-| 未实现算子 | **只有 bevel 系列 7 个**（bevel / bevelThickness / bevelRotation / bevelSoftness / bevelRed / bevelGreen / bevelBlue），出现在 17~19 条配方里 |
-
-### 为什么之前没实现（有据可查，不是偷懒）
-
-stage_preview.html 里记录过 2026-11-20 的实测证据链：引擎 bevel 用
-color.a - light 判边缘，而 WebGL canvas 的 alpha **全 255**（opaque）
-→ alpha 差恒 0 → **bevel 在引擎里本来就是空操作**；参考图那圈暖光其实
-来自 bloom。所以预览侧主动关掉了它以求与引擎一致。
-
-但导出链不一样：立绘是**真透明底 RGBA**，alpha 有真实 0/255 边界，
-轮廓梯度可算。用户又明确不做可玩包适配，所以这里按物理意义直接实现。
-
-### 实现（video_export._fx_bevel）
-
-- evelRotation（度）→ 光照方向；evelThickness → 边缘带宽度；
-  evel（=引擎 lightAlpha）→ 亮边强度；evelSoftness → 锐利度；
-  evelRGB → 亮边颜色
-- alpha 归一化后与 3x3 Sobel 求梯度 → 沿光照方向分出**受光边**（提亮）
-  与**背光边**（轻微压暗）→ 亮边用 bevelRGB 上色叠加
-- 只在 alpha 边缘带生效，立绘内部逐像素不变
-- 强度用软饱和 s/(1+s)*2*0.55，使文档里的 0.2/0.3/0.5/1/2 呈单调递增
-  （实测 0.3→+18.9、1→+40.2、2→+50.0 灰阶），且不会一上来顶到 255
-- 放在 _fx_chain_rgba 的调色之后、alpha 乘法之前（边缘判定要用未污染
-  的 alpha；先乘 alpha 会让亮边被自身 alpha 二次衰减）
-
-### 验证
-
-- 单元（D:\scripts\temp\verify_bevel_fx.py）：零回归 / 内部不污染 /
-  受光边亮于背光边 / 亮边偏暖 / 强度单调 / 全透明与全不透明边界 —— 13 项全过
-- 端到端（erify_bevel_e2e.py，真实立绘 + 文档「火光/爆炸」配方，
-  含/不含 bevel 两组对比导出）：全帧差 7.85、人物区差 21.50（区外 7.84）、
-  轮廓带 140.4→144.2 —— 差异确实集中在人物轮廓
-- 回归 26/26 全绿
 
 ## v3.7.1（2026-11-30 深夜）总述：转场闪烁清理 + 表情眯眯眼根因 + UI 打磨 + 未保存退出守卫
 
