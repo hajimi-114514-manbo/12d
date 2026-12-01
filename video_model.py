@@ -60,6 +60,7 @@
   - 时间吸附精度 0.01s；重叠判定容差 EPS=0.005s。
 """
 import copy
+import io
 import os
 import re
 import contextlib
@@ -1666,6 +1667,54 @@ def _who_alias():
                 cn = str(it.get("cn") or "").strip().lower()
                 if slug and cn:
                     grp = {slug, cn}
+                    for n in grp:
+                        alias.setdefault(n, set()).update(grp)
+        # v3.8.2：**再扫一遍素材库实际角色目录**。
+        # 用户手工往 asset_library/figure/ 里加了角色（如 tae/多惠），
+        # 但没走「导入模型」注册分类，_load_custom_roles 里就没有它 ——
+        # 于是 FIG-tae 与台词「多惠」匹配不上（用户实测反馈的小缺口）。
+        # 这里直接看目录：figure/<slug>/ 存在即收录，中文名从
+        # 目录里的「改模作者」「角色名」等线索或 common 命名猜。
+        with contextlib.suppress(Exception):
+            import asset_paths as AP
+            root = AP.ensure_library(scan=False)
+            fig = os.path.join(root, "figure") if root else ""
+            if fig and os.path.isdir(fig):
+                for slug in sorted(os.listdir(fig)):
+                    d = os.path.join(fig, slug)
+                    if not os.path.isdir(d) or slug.startswith("."):
+                        continue
+                    s_low = slug.strip().lower()
+                    grp = {s_low}
+                    # 目录里若有一份 role_cn.txt / 角色名.txt 就采用它
+                    for fn in ("role_cn.txt", "角色名.txt", "name.txt"):
+                        fp = os.path.join(d, fn)
+                        if os.path.isfile(fp):
+                            with contextlib.suppress(Exception):
+                                cn = io.open(fp, encoding="utf-8") \
+                                    .read().strip().splitlines()[0].strip()
+                                if cn:
+                                    grp.add(cn.lower())
+                                    if len(cn) >= 3:
+                                        grp.add(cn[2:].lower())
+                            break
+                    # 内置表里有中文名就用它（tae 之外的角色目录都能对上）
+                    with contextlib.suppress(Exception):
+                        if s_low in CL._ROLE_NAME:
+                            cn = str(CL._ROLE_NAME[s_low])
+                            grp.add(cn.lower())
+                            if len(cn) >= 3:
+                                grp.add(cn[2:].lower())
+                    # Bestdori 角色表里也有中文名（tae / 多惠 这种手工加的角色
+                    # 只靠内置 ROLE_INFO 认不出来，从那里补）
+                    with contextlib.suppress(Exception):
+                        import bestdori_import as BI
+                        for _cid, (_sl, _cn) in BI.ROLE_IDS.items():
+                            if _sl.lower() == s_low:
+                                grp.add(str(_cn).lower())
+                                if len(_cn) >= 3:
+                                    grp.add(str(_cn)[2:].lower())
+                                break
                     for n in grp:
                         alias.setdefault(n, set()).update(grp)
     except Exception:

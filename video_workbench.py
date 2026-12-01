@@ -1481,6 +1481,14 @@ class VideoWorkbench(QWidget):
         self.btn_import_model.clicked.connect(self._import_model)
         self.btn_import_model.setVisible(False)
         lh.addWidget(self.btn_import_model)
+        # v3.8.2：从 Bestdori 一键导入（补角色/动作不再靠手写脚本）
+        self.btn_bestdori = PushButton("从 Bestdori 导入", self._content_host)
+        self.btn_bestdori.setToolTip(
+            "从 Bestdori 拉取角色模型与全部动作/表情（自动补共享包）\n"
+            "邦邦 Live2D 素材的非官方来源；需要联网")
+        self.btn_bestdori.clicked.connect(self._import_from_bestdori)
+        self.btn_bestdori.setVisible(False)
+        lh.addWidget(self.btn_bestdori)
         _ch.addLayout(lh)
         _cols.addWidget(self._content_host, 1)
         ll.addWidget(self._tree_cols, 1)
@@ -2799,6 +2807,8 @@ class VideoWorkbench(QWidget):
         # 早退分支若跳过了它，用户会对着「没有模型」的提示找不到按钮。
         with contextlib.suppress(Exception):
             self.btn_import_model.setVisible(filt == "media")
+        with contextlib.suppress(Exception):
+            self.btn_bestdori.setVisible(filt == "media")
         # v3.6.2：运镜编辑器只在特效页出现（其他页它没意义，还占掉半屏）
         # v3.7.12：显隐针对外层的 ScrollArea（_cam_panel 的父级已换）
         # 面板套进 ScrollArea 后，QScrollArea 默认不把内部 widget 的最小宽度
@@ -2955,6 +2965,29 @@ class VideoWorkbench(QWidget):
         # 缩略图渠道①「导入后渲染」：这里只负责如实告知，不假装成功
         if tmode == "render":
             self._render_imported_thumb(entry)
+
+    def _import_from_bestdori(self):
+        """从 Bestdori 拉取角色模型与全部动作/表情（v3.8.2）。
+
+        为什么要有这条路：邦邦 114 个角色、素材库里往往只有十几个，
+        以前补角色要手写脚本走 Bestdori，四个坑（URL 规律 / .bytes 后缀 /
+        共享 bundle / 动作注册）每次重来。这个入口把这些一次性做掉。
+        """
+        try:
+            import bestdori_ui as BUI
+        except Exception as e:
+            TOAST.toast_err(self, "Bestdori 导入不可用", repr(e), duration=5000)
+            return
+        presets = (self._tree_sel.get("media") or "")
+        dlg = BUI.BestdoriImportDialog(self, preset_role=presets)
+        dlg.exec()
+        if dlg.install_done():
+            # 装库成功 -> 刷新角色页（新分类/新模型立刻可见）
+            with contextlib.suppress(Exception):
+                self._thumb_cache = {}
+            with contextlib.suppress(Exception):
+                self._rebuild_asset_cards()
+            TOAST.toast_ok(self, "Bestdori 导入", "已装进素材库", duration=3000)
 
     def _render_imported_thumb(self, entry):
         """导入后渲染缩略图（渠道①）。

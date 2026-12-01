@@ -3147,6 +3147,11 @@ def mix_audio(proj, sr=44100, aid=None):
     buf = np.zeros(total, np.int16)
     any_a = False
     vdur_map = _voice_dur_map(proj, aid)
+    # v3.8.2：记录「已从轨道混过的音频(路径,起点的秒)」，避免配音重复混。
+    # 用户可能把同一段配音既挂在 dialogue[].voice、又手工放到音频轨上
+    # （第一话就踩过：那时导出会 BGM+语音重复）。这里按 (规范路径, 起点)
+    # 做去重键——同一文件在不同时间点摆放是合法的（同一句话复用两次）。
+    _mixed_from_tracks = set()
     # v3.7.7 多幕修复：原来直接遍历 proj["tracks"]（v2 多幕工程顶层没有
     # tracks -> 空列表 -> 整条音轨静默丢失）。改为按当前幕取轨（aid=None
     # 时与旧版完全一致）。
@@ -3252,6 +3257,69 @@ def mix_audio(proj, sr=44100, aid=None):
             take = min(len(seg), total - at)
             _place(buf, seg[:take], at)
             any_a = True
+            # 登记「这条音频已被轨道混过」（供后面 voice 去重）
+            with contextlib.suppress(Exception):
+                _mixed_from_tracks.add(
+                    (os.path.normcase(os.path.normpath(str(path))),
+                     round(cstart, 2)))
+
+    # ===== v3.8.2 修「配音永远没进成品」=====
+    #
+    # 用户实测：第一话 17 条、第二话 50 条配音，混音结果与「清空 voice」
+    # **逐样本完全相同** —— 说明 dialogue[].voice 从头到尾没被读过。
+    #
+    # 根因：上面那个循环只遍历 tracks[].clips。而配音的真相在
+    # **dialogue[].voice** 里（不是轨道 clip）。用户曾经建模时把配音也
+    # 放上了「日语配音」轨，导出就 BGM+语音重复；他据此清空了那条轨
+    # （理由是「语音真相在 dialogue，导出器会从那里取」）—— 这个假设
+    # 是错的，导出器根本不读 dialogue。于是两话成品都只有 BGM。
+    #
+    # 现在：循环结束后补混 voice_clips()（它已经把 dialogue[].voice 投影成
+    # 带 id/t/dur/path 的列表，只是从没人调用）。
+    #
+    # 去重：同一 (路径, 起点) 若已从轨道混过就跳过，避免用户两边都放时
+    # 叠成双份（这正是用户当初踩的另一个坑）。
+    try:
+        _vcs = V.voice_clips(proj, aid)
+    except Exception:
+        _vcs = []
+    _n_voice = 0
+    for vc in _vcs:
+        try:
+            vpath = str(vc.get("path") or "")
+            if not vpath or not os.path.isfile(vpath):
+                continue
+            vt = float(vc.get("t") or 0.0)
+            vd = float(vc.get("dur") or 0.0)
+            if vd <= 0:
+                continue
+            nkey = (os.path.normcase(os.path.normpath(vpath)), round(vt, 2))
+            if nkey in _mixed_from_tracks:
+                continue                      # 轨道上已经混过这份，别叠双份
+            samples, s2 = extract_audio(vpath)
+            if samples is None or not len(samples):
+                continue
+            if s2 != sr and s2 > 0:
+                k = sr / float(s2)
+                idx = (np.arange(int(len(samples) * k)) / k).astype(np.int32)
+                idx = np.clip(idx, 0, len(samples) - 1)
+                samples = samples[idx]
+            at = int(round(max(0.0, vt) * sr))
+            if at >= total:
+                continue
+            # 时长以 voice.dur（合成后实测）为准；文件比它短就按文件长度
+            need = int(round(vd * sr))
+            seg = samples[:need] if need > 0 else samples
+            if not len(seg):
+                continue
+            take = min(len(seg), total - at)
+            buf[at:at + take] = np.clip(
+                buf[at:at + take].astype(np.int32)
+                + seg[:take].astype(np.int32), -32768, 32767).astype(np.int16)
+            any_a = True
+            _n_voice += 1
+        except Exception:
+            continue
     return buf if any_a and np.any(buf) else None
 
 
