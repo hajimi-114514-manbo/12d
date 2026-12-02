@@ -2396,20 +2396,57 @@ def _cmd_export_parallel(wb, args):
 
     def worker():
         try:
+            import video_export as _VE
+            # v3.8.5：**启动时就重置进度快照**。
+            # 原来只在结束时写一次 -> 导出全程 export.progress 显示的是
+            # 上一次的状态（或"没有正在进行的导出"），轮询方看不出在跑。
+            # 剧本创作会话实测：短工程完全捕不到进度。
+            with __import__("contextlib").suppress(Exception):
+                _VE.export_progress_reset(path, fps=fps, frames_total=total)
+                _VE.export_progress_set_stage("parallel")
+
+            # 段完成时把进度换算成帧数写进快照，让 export.progress 有意义。
+            # run_parallel 每完成一段回调一次 (done_parts, total_parts, msg)。
+            # run_parallel 的 on_progress 签名为 (done, total, msg)，
+            # 其中 (done, total) 在**帧级**回调时是「已写帧 / 总帧数」，
+            # 在段级回调时同样是帧数（内部已换算）。
+            #
+            # 注意：并行导出是乱序完成的，回调值可能**回退**
+            # （实测序列 100 -> 50 -> 100 -> 200），因为「扫描到的已写帧」
+            # 和「已完成段的累计帧」是两条线，交织上报。
+            # 进度条不能倒退，所以这里取 max 单调化。
+            _last_prog = {"v": -1}
+
+            def _on_prog(done_f, total_f, msg=""):
+                with __import__("contextlib").suppress(Exception):
+                    if not isinstance(done_f, int) or done_f < 0:
+                        _VE.export_progress_set_stage("merging")
+                        return
+                    # 用外层已算好的 total（总帧数）。
+                    # 原来写的是 total_frames_hint —— 那个变量**从未定义**，
+                    # 于是这里每帧抛 NameError 被 suppress 吞掉，
+                    # 进度永远不更新（实测排查半小时才定位）。
+                    v = min(int(total or 0) or 10 ** 9, max(0, done_f))
+                    if v < _last_prog["v"]:
+                        v = _last_prog["v"]      # 单调不回退
+                    _last_prog["v"] = v
+                    _VE.export_progress_update(v, stage="parallel")
+
             ok, msg, info = _EP.run_parallel(
                 proj, path, fps, (W, H), seg_frames,
                 proj_path=proj_snapshot, aid=aid, animate=bool(anim),
                 workers=workers, scale=scale, parallel=parallel,
-                timeout_per_part=7200)
+                timeout_per_part=7200, on_progress=_on_prog)
             box["done"] = (ok, msg, info)
-            # 把结果也写进 export.progress 快照，方便 export.progress 查
             with __import__("contextlib").suppress(Exception):
-                import video_export as _VE
-                _VE.export_progress_reset(path, fps=fps, frames_total=total)
+                _VE.export_progress_set_stage("done" if ok else "failed")
                 _VE.export_progress_done(ok, msg)
         except Exception as e:
             box["done"] = (False, "并行导出异常：%r" % (e,), {})
             box["err"] = repr(e)
+            with __import__("contextlib").suppress(Exception):
+                import video_export as _VE2
+                _VE2.export_progress_done(False, "并行导出异常：%r" % (e,))
 
     th = _th.Thread(target=worker, daemon=True, name="par-export")
     th.start()

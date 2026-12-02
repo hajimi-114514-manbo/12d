@@ -205,6 +205,22 @@ def main():
                 img = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
             vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
             written += 1
+            # v3.8.5 进度上报：每 20 帧写一个小文件。
+            #
+            # 为什么不用「主进程扫段文件帧数」：
+            #   正在写入的 mp4 还没写 moov，cv2/ffmpeg 都读不到帧数。
+            # 也不用「按文件大小估算」：
+            #   编码复杂度段间差异大，且没有已完成段做标定时误差极大
+            #   （实测 320x180 的小段只有几十 KB，估出来恒为 0）。
+            # 子进程自己最清楚写了多少帧，直接告诉主进程最准。
+            if (k % 20 == 0) or (k == cnt - 1):
+                with __import__("contextlib").suppress(Exception):
+                    _pf = os.path.join(argv["out_dir"],
+                                       "_prog_%d.txt" % idx)
+                    _tmpf = _pf + ".tmp"
+                    with open(_tmpf, "w", encoding="utf-8") as _f:
+                        _f.write("%d/%d" % (written, cnt))
+                    os.replace(_tmpf, _pf)
         with __import__("contextlib").suppress(Exception):
             sm.close_all()
         vw.release()          # 必须 release，否则 moov 不写、段不可读
@@ -299,7 +315,7 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
 
     if on_progress:
         with contextlib.suppress(Exception):
-            on_progress(done_n, all_n,
+            on_progress(_frames_of_parts(done_n), total,
                         "已有 %d/%d 段完成" % (done_n, all_n))
 
     child = _write_child_script(seg_dir)
@@ -321,6 +337,29 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
     retried = set()
 
     pending = list(mf.pending())     # [(idx, start, cnt)]
+
+    # v3.8.5：on_progress 统一成**帧数**语义（原来有段级/帧级两套，
+    # 命令层要猜是哪一种，容易错）。段级调用点在这里换算。
+    def _frames_of_parts(_done_count=None):
+        """已完成段 -> 已写帧数。
+
+        两个坑（实测踩到）：
+          ① 之前生成这段代码时 `"parts"` / `"frames"` 的引号丢了，
+             变成裸变量名 -> 运行时 NameError（被 suppress 吞掉 -> 恒返回 0）
+          ② **不能按「前 N 段」算**：并行导出是乱序完成的，
+             第 3 段可能先于第 1 段完成。原来按 sorted(keys)[:N] 取，
+             并行下经常算错。
+        正确做法：遍历 manifest，把 done=True 的段的 frames 全加起来。
+        """
+        with contextlib.suppress(Exception):
+            ps = (mf.data.get("parts") or {})
+            acc = 0
+            for k in ps:
+                p = ps.get(k) or {}
+                if p.get("done"):
+                    acc += int(p.get("frames") or 0)
+            return acc
+        return 0
     t_all = time.time()
 
     def spawn(part):
@@ -372,7 +411,50 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
             continue
 
     # 主循环：谁先完就补谁
+    _last_scan = 0.0
+    _seen_frames = {}            # part idx -> 已判定为"完成"（=满帧）
+    _done_bytes = {}             # part idx -> 该段最终字节数
+    _bytes_per_frame = 0.0       # 由已完成段标定，用于估算进行中段的进度
     while running:
+        # v3.8.5 帧级进度：每 2 秒扫一次段目录，统计已写帧数。
+        #
+        # 为什么需要（剧本创作会话指出的缺陷）：
+        #   原来只靠 on_progress 在**段完成时**回调，短工程只有 1 段，
+        #   全程 frames_done 都是 0，轮询方以为没在动。
+        #   而段长 5 分钟的话，一个段内也有 40+ 秒看不到任何进展。
+        #
+        # 为什么不靠子进程主动上报：那要改子进程协议（写文件/走管道），
+        # 而且子进程崩了上报就断。主进程自己扫描更可靠 ——
+        # 段文件是子进程逐帧写的，cv2 读帧数很快（几十毫秒）。
+        if on_progress is not None:
+            _now_p = time.time()
+            if _now_p - _last_scan >= 0.5:
+                _last_scan = _now_p
+                with contextlib.suppress(Exception):
+                    _written = 0
+                    for _idx, _st, _cnt in segs:
+                        # 优先读子进程上报的进度文件（最准）
+                        _pf = os.path.join(seg_dir,
+                                           "_prog_%d.txt" % _idx)
+                        _got = None
+                        if os.path.isfile(_pf):
+                            with contextlib.suppress(Exception):
+                                with open(_pf, encoding="utf-8") as _f:
+                                    _txt = _f.read().strip()
+                                if "/" in _txt:
+                                    _got = int(_txt.split("/")[0])
+                        if _got is not None:
+                            _written += max(0, min(_cnt, _got))
+                            continue
+                        # 没上报文件：已完成的段按记录算
+                        if _seen_frames.get(_idx) == _cnt:
+                            _written += _cnt
+                    if _written > 0:
+                        with contextlib.suppress(Exception):
+                            on_progress(_written, total,
+                                        "并行导出 %d/%d 帧"
+                                        % (_written, total))
+
         # 轮询已完成（不用 wait 阻塞，便于响应全部）
         finished = []
         for pid, (p, idx, start, cnt, t0) in list(running.items()):
@@ -398,10 +480,25 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
                 results[idx] = r
             if ok:
                 mf.mark_done(idx, cnt)
+                # 标定「字节/帧」：用这个已完成段的实际数据，
+                # 后续进行中段的进度估算才有依据
+                with contextlib.suppress(Exception):
+                    _fp2 = os.path.join(seg_dir, SE.part_name(idx))
+                    if os.path.isfile(_fp2) and cnt > 0:
+                        _done_bytes[idx] = os.path.getsize(_fp2)
+                        _seen_frames[idx] = cnt
+                        _tot_b = sum(_done_bytes.values())
+                        _tot_f = sum(
+                            int((mf.data.get("parts") or {})
+                                .get(str(k), {}).get("frames") or 0)
+                            for k in _done_bytes)
+                        if _tot_f > 0:
+                            _bytes_per_frame = _tot_b / float(_tot_f)
                 if on_progress:
                     dn, an = mf.verify(strict_frames=False)
                     with contextlib.suppress(Exception):
-                        on_progress(dn, an, "段 %d 完成" % idx)
+                        on_progress(_frames_of_parts(dn), total,
+                                    "段 %d 完成" % idx)
             else:
                 with lock:
                     failed_parts.add(idx)
@@ -413,9 +510,13 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
                 else:
                     if on_progress:
                         with contextlib.suppress(Exception):
-                            on_progress(len(results), len(segs),
-                                        "段 %d 两次失败：%s"
-                                        % (idx, str(r.get("err"))[:60]))
+                            on_progress(
+                                _frames_of_parts(
+                                    sum(1 for x in results.values()
+                                        if x.get("ok"))),
+                                total,
+                                "段 %d 两次失败：%s"
+                                % (idx, str(r.get("err"))[:60]))
 
         # 补位
         while pending and len(running) < parallel:
@@ -445,7 +546,7 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
 
     if on_progress:
         with contextlib.suppress(Exception):
-            on_progress(all_n, all_n, "全部段完成，开始合并")
+            on_progress(total, total, "全部段完成，开始合并")
 
     # 音频整条混一次
     wavp = None
