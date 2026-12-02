@@ -6026,6 +6026,30 @@ def run_app():
     # 界面主题：深色 / 浅色（半透明磨砂白）。用户上次的选择存在
     # %APPDATA%\MuppetStudio\ui_theme.json，apply 时读回来并套上全局 QSS。
     TH.apply(app)
+    # v3.8.3：**重启后自动打开指定工程**。app_control 在重启前把目标目录
+    # 写进 %APPDATA%\MuppetStudio\_next_project.json（一次性、带 TTL），
+    # 这里读出来就直接进工作台并打开它，**跳过欢迎页**。
+    # 用途：DSH 联动的 app.restart{dir:...} 让 AI 能「重启并打开某工程」。
+    _next_proj = None
+    with contextlib.suppress(Exception):
+        import app_control as _AC
+        _next_proj = _AC.read_next_project()
+    if _next_proj:
+        try:
+            import video_workbench as _VW
+            if _VW.VideoWorkbench.is_video_project(_next_proj):
+                _r = _open_video_window(_next_proj)
+                if _r is not None:
+                    _win, _wb = _r
+                    _show_maximized(_win)
+                    # 工作台要在主线程起联动服务后才有命令通道
+                    with contextlib.suppress(Exception):
+                        _rc_start(_win._wb)
+                    sys.exit(app.exec())
+        except SystemExit:
+            raise
+        except Exception:
+            pass          # 自动打开失败：退回欢迎页，不阻断启动
     # 启动先进欢迎页（选项目类型 / 打开历史项目），选定后才进工作台。
     # 测试与内部调用仍可直接 MainWindow()，不受门控影响。
     wel, _holder = _welcome_gate()

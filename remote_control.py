@@ -547,12 +547,40 @@ def _cmd_snapshot(wb, args):
         return False, "合成失败: %s" % e, None
     try:
         from PIL import Image
+        # v3.8.3 修「snapshot 返回陈旧内容」（剧本创作会话实测报告）：
+        # 原来文件名是 `muppet_snap_%d.png % int(time.time())`，**只精确到秒**。
+        # 同一秒内连拍两次 -> 第二次直接覆盖第一次 -> 两次拿到同一个路径
+        # 同一个文件 -> md5 必然相同。报告里那两个 md5 都是 31b78093518a
+        # 就是这么来的（不是合成缓存串了，是文件名撞了）。
+        # 现在用「秒 + 毫秒 + 微秒 + 唯一后缀」，并在极端情况下重试。
+        import uuid as _uuid
+        _stem = time.strftime("muppet_snap_%Y%m%d_%H%M%S",
+                              time.localtime())
+        _ms = int((time.time() % 1) * 1000)
         path = os.path.join(tempfile.gettempdir(),
-                            "muppet_snap_%d.png" % int(time.time()))
+                            "%s_%03d_%s.png"
+                            % (_stem, _ms, _uuid.uuid4().hex[:8]))
+        # 双保险：绝不返回已存在的路径（覆盖会让调用方读到旧图）
+        _n = 0
+        while os.path.exists(path) and _n < 8:
+            path = os.path.join(tempfile.gettempdir(),
+                                "%s_%03d_%s%02d.png"
+                                % (_stem, _ms, _uuid.uuid4().hex[:8], _n))
+            _n += 1
         Image.fromarray(arr).save(path)
     except Exception as e:
         return False, "保存快照失败: %s" % e, None
-    return True, "快照已保存", {"path": path}
+    # 回包带上尺寸/指纹，调用方可以据此判断「这张是不是最新的」
+    _h = ""
+    with contextlib.suppress(Exception):
+        import hashlib as _hl
+        import numpy as _np
+        _h = _hl.md5(_np.ascontiguousarray(arr).tobytes()).hexdigest()[:12]
+    return True, "快照已保存", {"path": path,
+                                "w": int(arr.shape[1]),
+                                "h": int(arr.shape[0]),
+                                "fingerprint": _h,
+                                "t": float(getattr(wb, "_t", 0.0))}
 
 
 def _cmd_webgal_export(wb, args):
@@ -1785,6 +1813,194 @@ def _cmd_export_run(wb, args):
     return False, "kind 只能是 video/audio/srt", None
 
 
+def _cmd_export_stop(wb, args):
+    """export.stop{}：**强制停止**正在跑的视频导出。
+
+    v3.8.2 新增。此前联动只有 export.run（视频是异步的），AI 启了长导出
+    之后**没有任何手段叫停**，只能等它跑完或用户手点界面。用户要求补上。
+
+    参数：
+      wait   bool   默认 false。给了就等工作线程真的退出再回包
+      timeout number wait=true 时的等待上限（秒），默认 5，上限 60
+
+    停止是**协作式**的：置标志 + 中止渲染泵，工作线程在下一片帧的循环头
+    检查到标志后收尾（关线程池、释放编码器、发 done(False,"已取消")），
+    界面走既有的 _export_done 清理路径（收泵、恢复导出按钮）——不是
+    把线程硬杀，所以不留半成品状态，半成品文件由调用方自己删。
+
+    音频/字幕（kind=audio/srt）是**同步**的，在主线程队列里当场跑完，
+    不存在「运行中被取消」的状态 —— 这时返回 ok=true + `noop`，说明
+    没有可停止的异步任务。
+    """
+    worker = getattr(wb, "_export_worker", None)
+    if worker is None:
+        return True, "当前没有正在进行的视频导出", {"stopped": False,
+                                                    "reason": "no_worker"}
+    if not worker.isRunning():
+        return True, "视频导出已结束，没有正在运行的导出", {"stopped": False,
+                                                            "reason": "not_running"}
+    path = str(getattr(worker, "path", "") or "")
+    # 置取消标志。abort 唤醒可能卡在渲染泵上的合成线程，否则要等到
+    # REQUEST_TIMEOUT 超时才生效。
+    try:
+        worker.cancel()
+    except Exception as e:
+        return False, "取消失败：%s" % e, {"stopped": False, "reason": "cancel_error"}
+
+    if not args.get("wait"):
+        return True, "已请求停止视频导出（%s）" % (path or "未指定路径"), {
+            "stopped": True, "requested": True, "path": path}
+
+    want = float(args.get("timeout") or 5.0)
+    want = max(0.0, min(60.0, want))
+    t0 = time.monotonic()
+    while worker.isRunning() and (time.monotonic() - t0) < want:
+        time.sleep(0.1)
+    if worker.isRunning():
+        return True, "已请求停止，但 %.0f 秒内工作线程仍未退出" % want, {
+            "stopped": False, "requested": True, "path": path,
+            "reason": "timeout"}
+    return True, "已停止视频导出（%s）" % (path or "未指定路径"), {
+        "stopped": True, "path": path}
+
+
+# ================= v3.8.3 全权掌控：重启与选工程 =================
+#
+# 用户要求「你可以重启木偶并且选择项目打开」，且明确**不要鉴权**。
+# 两条命令分工：
+#   app.open_project  在当前进程里直接换工程（首选，快、无残留窗口）
+#   app.restart       真正重启进程（换工程失败/需要重载运行时/用户要求时用）
+
+def _cmd_app_open_project(wb, args):
+    """app.open_project{dir}：在当前进程里打开/切换视频工程。**不重启。**
+
+    与菜单「文件 → 打开工程」同口径（`VideoWorkbench.load_dir`），
+    也做了保存守卫：当前工程有未保存改动时**默认拒绝**，避免静默丢改动。
+
+    参数：
+      dir     string  工程目录（必填，需含 video_project.json）
+      save    bool    有未保存改动时先保存再切（默认 false）
+      force   bool    丢掉未保存改动直接切（默认 false）
+    """
+    import os as _os
+    d = str(args.get("dir") or args.get("path") or "").strip()
+    if not d or not _os.path.isdir(d):
+        return False, "工程目录不存在：%s" % (d or "(空)"), None
+    if not _os.path.isfile(_os.path.join(d, "video_project.json")):
+        return False, "不是视频工程（缺 video_project.json）：%s" % d, None
+
+    # ---- 未保存改动守卫：默认拒绝，别静默丢用户的改动 ----
+    dirty = False
+    try:
+        dirty = bool(wb.project_dirty())
+    except Exception:
+        dirty = False
+    if dirty:
+        if args.get("force"):
+            pass                                   # 明确要求丢弃
+        elif args.get("save"):
+            try:
+                if not wb.save_project(force=True):
+                    return False, "切工程前保存失败，已中止（可传 force 丢弃改动）", None
+            except Exception as e:
+                return False, "切工程前保存异常：%s，已中止" % e, None
+        else:
+            return False, ("当前工程有未保存改动。传 save=true 先保存，"
+                           "或 force=true 丢弃改动后再切"), {
+                "dir": d, "dirty": True}
+
+    try:
+        ok = wb.load_dir(d)
+    except Exception as e:
+        return False, "打开工程失败：%s: %s" % (type(e).__name__, e), None
+    if not ok:
+        return False, "打开工程失败（load_dir 返回 False）：%s" % d, None
+    n_clips = sum(len(t.get("clips") or [])
+                  for t in (wb.proj.get("tracks") or []))
+    return True, "已打开工程 %s" % _os.path.basename(d), {
+        "dir": d, "tracks": len(wb.proj.get("tracks") or []),
+        "clips": n_clips, "restarted": False}
+
+
+def _cmd_app_restart(wb, args):
+    """app.restart{dir?}：**重启木偶工作室**（可指定重启后打开哪个工程）。
+
+    用户要求「你可以重启木偶并且选择项目打开」。实现：写「待打开工程」
+    记录 -> startDetached 起新进程 -> 当前进程走正常退出序列。
+
+    参数：
+      dir     string  重启后要打开的工程目录（可选；给了就跳过欢迎页直接进）
+      delay   number  延迟几秒再退（默认 0.5，给 HTTP 回包留时间）
+      force   bool    有未保存改动也重启（默认 false）
+      save    bool    重启前先保存当前工程（默认 false）
+
+    ⚠️ 本命令会**让应用退出**：回包发出去之后进程才退（delay 就是干这个的）。
+    """
+    import os as _os
+    import app_control as AC
+
+    d = str(args.get("dir") or args.get("proj_dir") or "").strip()
+    if d:
+        if not _os.path.isdir(d):
+            return False, "工程目录不存在：%s" % d, None
+        if not _os.path.isfile(_os.path.join(d, "video_project.json")):
+            return False, "不是视频工程（缺 video_project.json）：%s" % d, None
+
+    # ---- 未保存改动守卫 ----
+    dirty = False
+    try:
+        dirty = bool(wb.project_dirty())
+    except Exception:
+        dirty = False
+    if dirty and not (args.get("force") or args.get("save")):
+        return False, ("当前工程有未保存改动。传 save=true 先保存，"
+                       "或 force=true 丢弃改动后再重启"), {
+            "dirty": True, "restarted": False}
+    if dirty and args.get("save"):
+        try:
+            if not wb.save_project(force=True):
+                return False, "重启前保存失败，已中止（可传 force 丢弃改动）", None
+        except Exception as e:
+            return False, "重启前保存异常：%s，已中止" % e, None
+
+    # ---- 记下重启后要打开的工程（一次性、带 TTL）----
+    if d:
+        ok, msg = AC.write_next_project(d)
+        if not ok:
+            return False, "无法记录目标工程：%s" % msg, None
+
+    # ---- 起新进程 ----
+    ok, how, pid = AC.spawn_new_instance()
+    if not ok:
+        with contextlib.suppress(Exception):
+            AC.clear_next_project()      # 没起来就别留脏记录
+        return False, "拉起新进程失败：%s" % how, None
+
+    delay = float(args.get("delay") or 0.5)
+    delay = max(0.0, min(30.0, delay))
+
+    # ---- 延迟退出（先让 HTTP 回包发出去）----
+    def _quit_later():
+        try:
+            from PySide6.QtWidgets import QApplication
+            # 退出序列照常跑（aboutToQuit 里会停联动服务、销毁 WebEngine）
+            QApplication.instance().quit()
+        except Exception:
+            pass
+
+    with contextlib.suppress(Exception):
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(int(delay * 1000), _quit_later)
+
+    return True, ("正在重启（新进程 pid=%s，%.1fs 后本进程退出%s）"
+                  % (pid or "?", delay,
+                     "，重启后打开 %s" % _os.path.basename(d) if d else "")), {
+        "restarted": True, "pid": pid, "argv": how,
+        "next_project": d, "delay": delay,
+        "async": True,
+        "hint": "本进程即将退出；命令通道会短暂断开，稍后重连即可"}
+
+
 def _cmd_project_save(wb, args):
     """保存工程。args: path（可选，另存为）/ force（强制覆盖磁盘较新时也存）。
 
@@ -1890,7 +2106,12 @@ _HANDLERS = {
     "transition.set": _cmd_transition_set,
     "bgm.fade": _cmd_bgm_fade,
     "export.run": _cmd_export_run,
+    # v3.8.2：强制停止正在跑的视频导出（此前联动只能启动、无法叫停）
+    "export.stop": _cmd_export_stop,
     "project.save": _cmd_project_save,
+    # ---- v3.8.3 全权掌控：重启与选工程 ----
+    "app.open_project": _cmd_app_open_project,
+    "app.restart": _cmd_app_restart,
     "history.do": _cmd_history,
     "timeline.play": _cmd_timeline_play,
     # ---- 语音（v3.6.2 后）：转发到 voice_commands ----

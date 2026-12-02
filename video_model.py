@@ -965,6 +965,167 @@ def clone_project(proj):
 # ---------------- 序列化 / 校验 ----------------
 _KINDS = ("image", "video", "puppet", "audio")
 
+# v3.8.3：sanitize 期间收集的「puppet 路径形态错误」告警。
+# 为什么用模块级列表而不是返回值：sanitize_project 的签名与返回结构被
+# 几百处调用方依赖，动它会牵连全身。这个表只增不改，调用方**可选**去读，
+# 不读也不影响既有行为（零回归）。
+_puppet_path_warnings = []
+
+
+def puppet_path_warnings(clear=False):
+    """取 puppet 路径形态告警（见 puppet_path_problem）。
+
+    每次 sanitize_project / _sanitize_clip 会把新发现的记进来；
+    clear=True 取走后清空（调用方通常在开始一次载入/保存前清）。
+    """
+    global _puppet_path_warnings
+    rows = list(_puppet_path_warnings)
+    if clear:
+        _puppet_path_warnings = []
+    return rows
+
+
+def clear_puppet_path_warnings():
+    global _puppet_path_warnings
+    _puppet_path_warnings = []
+
+
+# v3.8.3：被 sanitize 丢弃的 motion/expression 值（见 _sanitize_preset）。
+# 同样是「只增不改、调用方可选去读」，不读也零影响。
+_preset_warnings = []
+
+
+def preset_warnings(clear=False):
+    """取「无效 motion/expression 键」告警，按出现次数降序。
+
+    clear=True 取走后清空。每条 {"value": 键名, "n": 出现次数}。
+    """
+    global _preset_warnings
+    agg = {}
+    for r in _preset_warnings:
+        v = str(r.get("value") or "")
+        if not v: continue
+        agg[v] = agg.get(v, 0) + int(r.get("n") or 1)
+    if clear:
+        _preset_warnings = []
+    rows = [{"value": k, "n": v} for k, v in agg.items()]
+    rows.sort(key=lambda x: -x["n"])
+    return rows
+
+
+def clear_preset_warnings():
+    global _preset_warnings
+    _preset_warnings = []
+
+
+# ---------------- v3.8.3：motion/expression 存在性体检 ----------------
+#
+# 为什么不能靠 sanitize 拦：`_cubism_key_ok` **故意放行**「含 / 的前缀式键」
+# （`anon/nf01`）—— 因为素材库里确有大批模型用这种形态，而表里查不到时
+# 宁可放过也不能误杀真实动作（误杀的后果是「人物全都不动」，更糟）。
+# 所以 `anon/nf01` 能顺利通过 sanitize、存进工程，然后**渲染时静默无效**。
+#
+# 剧本创作会话实测：它把动作名当表情名用（anon/nf01 是动作不是表情），
+# 20 处无效键，保存不报错、渲染不报错，直到导出发现表情不对才回头查。
+#
+# 这里加一个**只读、不阻断**的体检：拿工程里实际用到的键去 catalog 比对，
+# 不在里面的列出来给用户看。不改数据、不改 sanitize 行为（零回归）。
+
+
+def audit_presets(proj, aid=None):
+    """体检工程里 motion/expression 键是否真的存在于 catalog。
+
+    返回 {"ok": bool, "bad_motion": [...], "bad_expression": [...],
+          "checked": int, "skipped": bool}
+    每条形如 {"clip": "c1", "value": "anon/nf01", "track": "FIG-anon"}。
+
+    **纯只读**：不改 proj、不抛异常。catalog 拿不到时 skipped=True。
+    这是给 UI「保存时提示」和联动命令用的，不参与渲染决策。
+    """
+    out = {"ok": True, "bad_motion": [], "bad_expression": [],
+           "checked": 0, "skipped": False}
+    try:
+        if _MT is None:
+            out["skipped"] = True
+            return out
+        mot = set(_MT.motion_ids())
+        expr = set(_MT.expression_ids())
+        if not mot and not expr:
+            out["skipped"] = True
+            return out
+        view = act_view(proj, aid) if aid is not None else proj
+        tracks = view.get("tracks") or []
+    except Exception:
+        out["skipped"] = True
+        return out
+
+    for tr in tracks:
+        if not isinstance(tr, dict): continue
+        tname = str(tr.get("name") or "")
+        for c in (tr.get("clips") or []):
+            if not isinstance(c, dict): continue
+            out["checked"] += 1
+            mv = str(c.get("motion") or "")
+            ex = str(c.get("expression") or "")
+            # 只在 catalog 非空的那一类上比对，避免半截表误伤
+            if mv and mot and mv not in mot:
+                out["bad_motion"].append(
+                    {"clip": str(c.get("id") or ""), "value": mv,
+                     "track": tname})
+            if ex and expr and ex not in expr:
+                out["bad_expression"].append(
+                    {"clip": str(c.get("id") or ""), "value": ex,
+                     "track": tname})
+    out["ok"] = not (out["bad_motion"] or out["bad_expression"])
+    return out
+
+
+def audit_presets_text(proj, aid=None, limit=5):
+    """体检结果的一句话摘要（给 toast / 联动回包用）；没问题返回 ""。"""
+    r = audit_presets(proj, aid)
+    if r.get("skipped") or r.get("ok"):
+        return ""
+    parts = []
+    bm, be = r["bad_motion"], r["bad_expression"]
+    if bm:
+        head = "、".join(x["value"] for x in bm[:limit])
+        more = "" if len(bm) <= limit else " 等 %d 个" % len(bm)
+        parts.append("%d 个动作键无效（%s%s）" % (len(bm), head, more))
+    if be:
+        head = "、".join(x["value"] for x in be[:limit])
+        more = "" if len(be) <= limit else " 等 %d 个" % len(be)
+        parts.append("%d 个表情键无效（%s%s）" % (len(be), head, more))
+    return "；".join(parts)
+
+
+def puppet_path_problem(path):
+    """检查 puppet 源路径是否可用；有问题返回人话说明，正常返回 ""。
+
+    v3.8.3（剧本创作会话实测报告驱动）：立绘 clip 的 `source.path` 必须是
+    **模型目录**，不能是 `model.json` 文件。传文件名时 `PuppetSource` 会拼出
+        .../school_winter-2023/model.json/layers_meta.json
+    这种永远不存在的路径，然后抛 ValueError；而取帧处原本 `except: continue`
+    把它吞掉了 —— 结果就是**数据全对、画面全空、零报错**。
+
+    实测代价：报告方花了 1 个多小时才定位（110 条立绘 clip 全是错的）。
+
+    这里把「不可能成功的形态」提前判出来，让错误第一时间暴露。
+    判定故意保守 —— 只拦**确定没用**的形态，不猜别的：
+      · 以 .json 结尾           -> PuppetSource 的每条分支都拼不出来
+      · 以 model.json 结尾      -> 同上（最常见的那种写错）
+    返回空串表示「形态上没问题」（目录存不存在由调用方另行判断，
+    因为工程可能从别的机器拷来、素材库还没挂上）。
+    """
+    p = str(path or "").strip()
+    if not p:
+        return ""
+    low = p.lower().replace("\\", "/").rstrip("/")
+    if low.endswith(".json"):
+        return ("puppet 的 path 要传**模型目录**，不是 model.json 文件：%s\n"
+                "（传文件名会拼出 model.json/layers_meta.json，永远不存在）"
+                % p)
+    return ""
+
 
 def _num(x, dft=0.0):
     try:
@@ -1527,6 +1688,12 @@ def _sanitize_preset(raw, ids_fn):
 
     motion_table 不可用（import 失败）时宽松透传非空字符串，绝不因表缺失
     拒绝整个 clip（G5 的键名形态在此兜底下同样放行）。
+
+    v3.8.3：被丢弃时**登记告警**。剧本创作会话实测：把动作名当表情名用了
+    （`expression: "anon/nf01"`，而 anon 的表情里没有 nf01），19 处无效键
+    **静默不渲染**、保存也不报错，直到导出发现人物表情不对才回头查。
+    这里不改变「丢键不丢 clip」的既有语义（零回归），只是把丢弃这件事
+    记到 _preset_warnings，供 UI/联动在保存时提示。
     """
     if not isinstance(raw, str) or not raw.strip(): return None
     if _MT is None: return raw
@@ -1534,7 +1701,14 @@ def _sanitize_preset(raw, ids_fn):
         ids = ids_fn()
     except Exception:
         return raw
-    return raw if _motion_value_ok(raw, ids) else None
+    if _motion_value_ok(raw, ids):
+        return raw
+    # 无效键：登记后照旧丢弃（不丢 clip，零回归）
+    try:
+        _preset_warnings.append({"value": raw, "n": 1})
+    except Exception:
+        pass
+    return None
 
 
 # ---- 口型匹配（v3.6.4）------------------------------------------------
@@ -1939,6 +2113,16 @@ def _sanitize_clip(c, seen_clip_ids):
     if not isinstance(src, dict) or src.get("kind") not in _KINDS: return None
     path = str(src.get("path") or "")
     if not path: return None
+    # v3.8.3：puppet 源的路径形态校验。
+    # **不丢弃 clip**（丢数据比留个坏 clip 危险得多，用户还想修）；
+    # 只登记到工程级告警表，保存/载入时提示。判定与 puppet_path_problem
+    # 同一口径 —— 那一处是唯一真源，别在两处各写一套。
+    if src["kind"] == "puppet":
+        _why = puppet_path_problem(path)
+        if _why:
+            _puppet_path_warnings.append(
+                {"clip": str(c.get("id") or ""), "path": path,
+                 "why": _why})
     cid = str(c.get("id") or "")
     if cid in seen_clip_ids: cid = ""            # 让调用方后面重排；先保留 clip
     start = max(0.0, _num(c.get("start"), 0.0))

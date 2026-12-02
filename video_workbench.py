@@ -2354,10 +2354,34 @@ class VideoWorkbench(QWidget):
             self.project_dirty_changed()
             self._record_recent()
             TOAST.toast_ok(self, "已保存", os.path.basename(self.proj_dir), duration=2000)
+            # v3.8.3：保存后体检 motion/expression 键。
+            # 剧本创作会话实测：把动作名当表情名用（anon/nf01），20 处无效键，
+            # 保存不报错、渲染也不报错，直到导出发现表情不对才回头查。
+            # 这里**只提示不阻断**（表情选错只是效果不好，不该拦保存）。
+            # 用延迟调用：别让体检拖慢「已保存」的反馈。
+            with contextlib.suppress(Exception):
+                from PySide6.QtCore import QTimer as _QT
+                _QT.singleShot(400, self._audit_presets_toast)
             return True
         except Exception as e:
             TOAST.toast_err(self, "保存失败", repr(e), duration=4000)
             return False
+
+    def _audit_presets_toast(self):
+        """保存后提示「动作/表情键无效」（v3.8.3）。纯提示，不改数据。"""
+        try:
+            import video_model as _V
+            txt = _V.audit_presets_text(
+                self.proj, getattr(self, "_cur_aid", None))
+            if not txt:
+                return
+            TOAST.toast_warn(
+                self, "有动作/表情键无效",
+                txt + "\n（不会影响保存，但这些键渲染时会被忽略；"
+                      "用 catalog.get 查可用键名）",
+                duration=7000)
+        except Exception:
+            pass
 
     def save_as(self):
         """另存为：选目录 -> 写 video_project.json -> 切 proj_dir -> _record_recent。
@@ -6077,12 +6101,35 @@ class VideoWorkbench(QWidget):
         self.act_export.setText("准备立绘…")
         QApplication.processEvents()
         n_states = 0
+        _l2d_want = 0
         try:
             import l2d_prefetch as LP
+            # 工程里有几个立绘状态（用于判断「该有 L2D 却没渲染出来」）
+            _l2d_want = len(LP.L2DPrefetch.collect_states(self.proj))
             n_states = LP.build_for_project(self.proj)
         except Exception:
             n_states = 0
-        if n_states:
+        # v3.8.3：预渲染失败的**明确提示**。
+        # 用户报「导出视频没有渲染 L2D」，排查发现预渲染返回 0 时导出会
+        # 静默退回剪影占位卡（画面里是个黑影），且全程不报错。
+        # 现在：工程里确实有立绘、却一个状态都没渲染出来 -> 明确告知原因。
+        if _l2d_want and not n_states:
+            _why = ""
+            with contextlib.suppress(Exception):
+                import l2d_renderer as _L2R
+                _rd = _L2R.shared_renderer()
+                if _rd is None:
+                    _why = "渲染器未创建"
+                elif not _rd.ready():
+                    _why = "渲染器未就绪"
+                else:
+                    _why = getattr(_rd, "_last_err", "") or "渲染结果为空"
+            TOAST.toast_warn(
+                self, "立绘未能渲染",
+                "工程有 %d 个立绘状态，但一个都没渲染出来（%s）。"
+                "本次导出立绘会显示为剪影占位卡。" % (_l2d_want, _why or "原因未知"),
+                duration=7000)
+        elif n_states:
             TOAST.toast_info(self, "立绘已预渲染", "%d 个立绘状态已就绪（导出视频含完整 L2D）" % n_states, duration=4000)
         # 逐帧动画（方案 A）：泵必须在**主线程**起 —— QTimer 要活在有事件
         # 循环的线程里，而 VideoExportWorker.run() 在 QThread，那儿起不了。

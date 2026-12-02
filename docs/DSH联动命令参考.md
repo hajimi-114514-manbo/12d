@@ -82,6 +82,56 @@
 {"cmd": "project.new", "args": {"width": 1920, "height": 1080, "fps": 30}}
 ```
 
+### `app.open_project`
+在当前进程里**打开/切换**视频工程。**不重启、不关窗口。**
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| dir | string | — | **必填**，工程目录（需含 `video_project.json`） |
+| save | bool | false | 有未保存改动时先保存再切 |
+| force | bool | false | 丢弃未保存改动直接切 |
+
+```json
+{"cmd": "app.open_project", "args": {"dir": "D:/work/番剧/第二话"}}
+```
+
+返回 `dir` / `tracks` / `clips` / `restarted:false`。
+
+> **未保存改动守卫**：当前工程有未保存改动时**默认拒绝**并返回
+> `ok:false` + `data.dirty:true`。要切就给 `save:true`（先存）或
+> `force:true`（丢弃）。这条是防止 AI 静默把用户的改动弄丢。
+>
+> **切换工程优先用它，不要用 `app.restart`** —— 不用重启、不留残留窗口、
+> 不打断别的东西。`app.restart` 只在「需要重载代码/运行时」时才用。
+
+### `app.restart`
+**重启木偶工作室进程**（可选：重启后直接打开某个工程）。
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| dir | string | — | 重启后要打开的工程目录；给了就跳过欢迎页直接进 |
+| delay | number | 0.5 | 延迟几秒再退（给 HTTP 回包留时间），0~30 |
+| save | bool | false | 重启前先保存当前工程 |
+| force | bool | false | 有未保存改动也重启 |
+
+```json
+{"cmd": "app.restart", "args": {"dir": "D:/work/番剧/第二话"}}
+{"cmd": "app.restart", "args": {"force": true}}
+```
+
+返回 `restarted:true` / `pid`（新进程）/ `next_project` / `async:true`。
+
+> ⚠️ **这条会让当前进程退出。** 回包先发出去，`delay` 秒后才真正退出，
+> 所以调用方拿到 `ok:true` 是正常的，随后命令通道会短暂断开、稍后重连。
+>
+> ⚠️ **它会打断正在进行的视频导出。** 如果别的会话正在导出，先跟它确认。
+> 需要「停导出但别关软件」请用 `export.stop`。
+>
+> 实现：写「待打开工程」记录（`%APPDATA%\MuppetStudio\_next_project.json`，
+> 一次性 + 120 秒有效期）→ `QProcess.startDetached` 起新进程 → 当前进程走
+> 正常退出序列（会停联动服务、销毁 WebEngine）。
+> **不用 `os.execl`**：Windows 上替换镜像时 Qt 退出清理来不及跑，实测崩溃。
+
 ### `project.save`
 保存当前工程。
 
@@ -857,6 +907,43 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 {"cmd": "export.run", "args": {"kind": "audio", "path": "D:/out/bgm.wav"}}
 {"cmd": "export.run", "args": {"kind": "video", "path": "D:/out/成片.mp4"}}
 ```
+
+### `export.stop`
+**强制停止**正在跑的视频导出。`export.run` 的 `kind=video` 是异步的，
+启了长片导出后要叫停就用这条（2026-12-02 新增 —— 此前联动只能启动、无法停止）。
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| wait | bool | false | `true` = 等导出线程真的退出再回包 |
+| timeout | number | 5 | `wait=true` 的等待上限（秒），钳到 0~60 |
+
+```json
+{"cmd": "export.stop", "args": {}}
+{"cmd": "export.stop", "args": {"wait": true, "timeout": 10}}
+```
+
+返回 `stopped` / `requested` / `path` / `reason`：
+
+| reason | 含义 | `stopped` |
+|---|---|---|
+| `no_worker` | 还没发起过导出 | false |
+| `not_running` | 导出已经跑完了 | false |
+| `timeout` | 取消已发出，但线程在 timeout 内没退出 | false（`requested: true`） |
+| 无（正常停住） | 已停止 | **true** |
+
+> **默认 `wait=false` 是刻意的**：立即返回，不必等线程收尾。要确认「真的停了、
+> 文件句柄已释放」再传 `wait: true`。
+>
+> **停止是协作式的，不是硬杀线程**：置取消标志 + 中止渲染泵，工作线程在下一片
+> 帧的循环头看到标志后收尾（关线程池、释放编码器、发 `done(False,"已取消")`），
+> 界面走既有的 `_export_done` 清理（收泵、恢复导出按钮）。所以不会留下卡死的
+> 按钮或半关闭的编码器。
+>
+> **半成品文件不会自动删**。`export.stop` 只停任务，输出的 `.mp4` 仍是中断时的
+> 半截文件 —— 确认不要了请自己删，别把它当成片。
+>
+> `kind=audio` / `kind=srt` 是**同步**的，在主线程队列里当场跑完，不存在「运行中被
+> 取消」的状态；对它们调 `export.stop` 会返回 `no_worker`，属正常。
 
 - `video` 是**异步**的（后台线程），返回 `data.async: true`；进度看应用界面
 - `audio`/`srt` 是同步的，返回时文件已就绪

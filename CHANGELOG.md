@@ -7,6 +7,180 @@
 
 ---
 
+## 未发布（2026-12-02）修两类静默错误 + 立绘运镜 + L2D 导出 + 重启选工程
+
+本批全部由「做片子踩到坑」驱动，其中前两项是**别的会话实测报告**指出来的。
+核心主题：**失败可以不阻断，但不能不留痕。**
+
+### 一、立绘运镜在视频导出里完全没生效
+
+`camera_path.py` 早能把多段路径拼成 `setTempAnimation:[关键帧]`，
+`_apply_camera_path()` 也会写进 `proj["effects"]`，WebGAL 导出与实时预览
+都认 —— **唯独视频导出不认**：`_parse_effect_cmd()` 只解析 `setTransform`，
+其余一律返回 None。
+
+实测（造左黑右白背景 + 1 秒右移 200px 的运镜）：
+```
+t=0 与 t=1 平均像素差 = 0.000     ← 一动不动
+_parse_effect_cmd(setTempAnimation) -> None
+_active_fx(t=1.0) -> {}
+```
+206 个演出特效里 **149 个是 animation 类**，全都没进视频导出。
+
+修法：新增 `_parse_camera_cmd()` / `camera_at()` / `_camera_lift()`，
+把采样结果**叠加进 layout dict**（x/y/scale/rot/opacity），再交给既有的
+`_paste_rgba` 应用 —— 复用已有变换数学，不另开合成路径。
+**两条合成路径都接**（无滤镜逐轨叠加 + 滤镜分层），否则大多数工程仍看不到。
+
+验证：平移位移 100.0px、缩放 1.0→1.6 像素翻倍、`target=bg-main` 不影响立绘、
+结束后保持末帧、空 effects 逐像素一致。
+
+> 背景层运镜本轮**没做**（用户明确：先做立绘）。
+
+### 二、实时预览的立绘运镜没有按层作用
+
+预览把运镜无条件作用在**整个 stagebox**（背景 DOM + 立绘 PIXI canvas
+一起动），而导出口径是 `-target` 决定作用层。两边不一致。
+
+修法：页面 `setCamera` 支持 `layer`，新建 `#figcam` 包裹 PIXI canvas 独立变换；
+Python 侧解析 `-target` 按层归类，`bg`/`fig` **各自取最后一条**（独立构图不能
+被对方盖掉），幂等键也按层分开。真 WebEngine 端到端验证：fig 层动、stage 层
+不动、reset 有效。
+
+### 三、导出视频不渲染 L2D（用户实测：「导出没有渲染 l2d 模型」）
+
+**渲染器本身没坏** —— 真窗口下能渲出 38163 种颜色。根因在预渲染缓存：
+
+```python
+if self._built and not force: return self.stats["states"]
+```
+
+而 `_start_export` 调的是 `build_for_project(self.proj)`，**没传 force**。
+→ 整个会话只真正渲染第一次。之后改了 clip 的 motion/expression 再导出，
+新状态不在缓存里 → `PuppetSource.frame()` 取不到 → **静默退回剪影占位卡**。
+
+更糟：所有失败分支（无 keys / 渲染器未就绪）也把 `_built` 置 True 返回 0。
+一旦首次导出赶上渲染器冷启动（实测 1.6s），**此后每次导出都只有剪影**。
+
+修法：改成**增量补齐** —— 每次按当前工程重新收集，缺哪个补哪个；
+渲染器未就绪**不置** `_built`，下次能重试；返回缓存可用数。
+
+另在 `_start_export` 加明确提示：工程有立绘却一个都没渲染出来时弹
+「立绘未能渲染（原因）」，不再静默。
+
+### 四、取帧失败静默吞异常（别的会话花 1 小时才定位）
+
+真实事故：立绘 `source.path` 写成 `.../model.json`（应是目录），
+`PuppetSource` 抛 ValueError，而取帧处是 `except Exception: continue`
+→ 该 clip 整条不画。数据齐全（tracks=4 clips=129 dialogue=160）、
+clip 计数正常、零报错，导出的 mp4 里一个人都没有。
+
+修法：加线程安全的失败登记表（clip id / 异常类型 / 素材路径 / 出现次数 /
+哪条合成路径），导出完成时 msg 末尾带摘要：
+
+```
+｜⚠ 3 次取帧失败，画面可能缺内容；首个：clip=bad_clip ValueError: ...
+```
+同一 clip 多帧只累计次数，最多记 64 种。**接了三处**：主合成的无滤镜路径、
+分层路径、转场取帧。
+
+### 五、`snapshot` 返回陈旧图片（别的会话实测：两个 png md5 完全相同）
+
+查下来**不是缓存，是文件名撞了**：
+
+```python
+"muppet_snap_%d.png" % int(time.time())    # 只精确到秒
+```
+同一秒内连拍两次 → 第二次覆盖第一次 → 两次拿到同一个路径同一个文件。
+（报告方看到"两个文件 md5 都是 31b78093518a"就是这个原因。）
+
+底层合成验证是干净的：A→B→A 切换 5 次，像素严格是 A,B,A,B,A，无串缓存。
+
+修法：文件名改「日期_时分秒_毫秒_UUID8」，并保证**绝不返回已存在的路径**。
+回包新增 `fingerprint`（画面内容 md5 前 12 位）和 `t`（对应时间点），
+调用方据此判断「画面变了没 / 拿的是不是新图」。
+
+### 六、补两条静默校验（采纳别的会话的建议）
+
+**① puppet 源路径形态校验**（`video_model.puppet_path_problem`）
+路径以 `.json` 结尾时登记告警（**不丢 clip**，丢数据更危险）。
+报错文案直接写明「要传模型目录，不是 model.json 文件」。
+告警表 `puppet_path_warnings()` 只增不改，调用方可选去读（零回归）。
+
+**② motion/expression 存在性体检**（`video_model.audit_presets`）
+为什么不能靠 sanitize 拦：`_cubism_key_ok` **故意放行**含 `/` 的前缀式键
+（`anon/nf01`），因为素材库里确有这种形态，误杀会导致"人物全都不动"。
+所以这类键能通过 sanitize、存进工程，然后渲染时静默无效。
+
+修法：加**只读、不阻断**的体检 —— 拿工程实际用到的键去 catalog 比对。
+接在保存之后（延迟 400ms，不拖慢反馈），有无效键就弹提示：
+
+```
+有动作/表情键无效
+1 个表情键无效（anon/nf01）
+（不会影响保存，但这些键渲染时会被忽略；用 catalog.get 查可用键名）
+```
+
+### 七、DSH 联动：重启与选工程（用户要求「你可以重启木偶并且选择项目打开」）
+
+新模块 `app_control.py`：
+- `app.open_project{dir}` —— 在当前进程换工程，**不重启**（首选，快、无残留窗口）
+- `app.restart{dir?}` —— 真重启：写「待打开工程」记录 → `startDetached`
+  起新进程 → 当前进程走正常退出序列
+
+**为什么不用 os.execl**：Windows 上替换镜像时 Qt 退出清理来不及跑，实测崩在
+`Release of profile requested but WebEnginePage still not deleted`。
+`startDetached` + 正常退出才干净。
+
+「待打开工程」走文件（`%APPDATA%\MuppetStudio\_next_project.json`）而非命令行
+（安装后 argv 不一定是我们拼的）。一次性消费 + 120s TTL（防上次崩溃导致
+两天后莫名打开老工程）。启动时读到它就直接进工作台、**跳过欢迎页**。
+
+两条命令都带**未保存改动守卫**：脏工程默认拒绝，要 `save=true` 或 `force=true`。
+
+### 八、`export.stop`（用户：「目前联动没法强杀任务」）
+
+视频导出是异步的，以前**没有任何手段叫停**。新增：
+
+```json
+{"cmd": "export.stop", "args": {}}
+{"cmd": "export.stop", "args": {"wait": true, "timeout": 10}}
+```
+
+协作式停止（置标志 + 中止渲染泵），不是硬杀线程 → 界面走既有 `_export_done`
+清理，不留卡死按钮。默认不阻塞；`wait=true` 等线程真退出（钳 0~60s）。
+**半成品 mp4 不会自动删**，文档已写明。
+
+### 九、DSH 联动表全面校订（用户：「记得更新 ai 联动表」）
+
+逐条实测对照后发现：问题不是漏写，而是**文档里的字段根本不存在**。
+
+- **`state.get` 字段全错**：旧文档写 `width`/`duration`/`track_count`/
+  `clip_count`/`dialogue_count`/`act_id`/`playhead` —— 实测一个都不存在。
+  真实字段只有 `tracks`/`clips`/`dialogue`/`t`/`playing`/`port`/`proj_w`/
+  `proj_h`/`proj_fps`。危害在于**不报错**：读 `data.dialogue_count` 只会拿到
+  `undefined`，AI 容易判成「这工程没台词」然后瞎补。
+- **`project.load` 整条命令没写**、**`voice.*` 13 条一条没写**（新增 5.6 整节）
+- 端点 `/command` vs `/cmd` 不一致 → **两条都收**（`D:\scripts` 下上百个
+  既有脚本全连 `/cmd`，改名会一次性打断它们）
+
+覆盖度校订后 **74/74**，锚点全通。
+
+### 十、权限边界落成代码
+
+用户明确：「你不碰剧本命令，你只改代码层和开关软件」。
+`app_control._FORBIDDEN_WRITE` + `is_forbidden_write()` + `assert_writable()`：
+剧本留言板**禁止写入**，大小写/正斜杠/`..` 变体全拦。这不是注释约定，是运行时检查。
+
+### 质量
+
+- 回归 **26/27**（`test_render_thumb.py` 的 `-1073741819` 是 Qt/WebEngine 崩溃，
+  `git stash` 退到 HEAD 同样复现，非本批引入）
+- 每个修复都有独立验证脚本：立绘运镜 7 项、预览分层（真 WebEngine）、
+  L2D 真窗口渲染、取帧留痕 6 项、snapshot 4 项、告警 7 项、权限边界 7 项
+
+---
+
 ## v3.8.0（2026-12-01 深夜）总述：配音真的进成品 + Bestdori 一键导入 + 5 个工作流缺陷 + 边缘光落地 + 联动表校订
 
 本版把 v3.7.1 之后积累的 5 个 commit 一次性定档。全部由用户实测反馈驱动，

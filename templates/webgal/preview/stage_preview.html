@@ -2066,18 +2066,46 @@ const puppetAPI = {
   async setCamera(cam) {
     // 引擎那些特效是「容器级」的 scale / position / rotation / blur 关键帧
     // （推近、拉远、摇摄、震动…），这里把算好的当前帧参数用 CSS transform
-    // 作用在**整个舞台**上（背景层 + 立绘 canvas 一起动，与引擎语义一致）。
+    // 作用到目标层上。
     //
-    // 注意：只做视觉近似——引擎是真·关键帧插值 + 各种 filter 链，
-    // 精确效果以 WebGAL 导出/视频导出为准。但没有它，149 个镜头特效在
-    // 预览里完全看不到（用户报「显示不了特效」的主因）。
+    // v3.8.3（用户要求「效果在实时预览里也要体现」）：
+    //   原来**无条件作用在整个 stagebox** 上 —— 背景(DOM) + 立绘(PIXI canvas)
+    //   一起动。但导出口径是 setTempAnimation 的 -target 决定作用层：
+    //   `-target=fig-*` 只动立绘、`-target=bg-main` 只动背景。两边不一致
+    //   就会出现「预览里人动了、导出来只有人动/背景也动」的错位。
+    //   现在按 cam.layer 决定作用对象：
+    //     "fig"  -> 只动立绘容器（#figcam 包裹 PIXI canvas）
+    //     "bg"   -> 只动背景层（#bglayer）
+    //     "stage"/缺省 -> 整个舞台（保持旧行为，兼容既有调用方）
+    const c = cam || {};
+    const layer = c.layer || "stage";
     const box = document.getElementById("stagebox");
     if (!box) return;
-    const c = cam || {};
+    // 立绘层包裹器：PIXI 的 canvas 挂在 stagebox 下，这里用一个独立 div
+    // 做"整层变换"，避免直接改 canvas 的样式影响 PIXI 内部的 hit-test。
+    let figWrap = document.getElementById("figcam");
+    if (!figWrap) {
+      figWrap = document.createElement("div");
+      figWrap.id = "figcam";
+      figWrap.style.cssText =
+        "position:absolute;inset:0;z-index:1;pointer-events:none;" +
+        "transform-origin:50% 50%;";
+      box.appendChild(figWrap);
+      // 把当前已存在的 canvas 收进包裹器（PIXI 的 view 由 app 创建）
+      const cv = box.querySelector("canvas");
+      if (cv) figWrap.appendChild(cv);
+    }
+    const bgLayer = document.getElementById("bglayer");
+    const target = layer === "fig" ? figWrap
+                 : (layer === "bg" ? bgLayer : box);
+    if (!target) return;
+
     if (!c.active) {
-      box.style.transform = "";
-      box.style.transformOrigin = "50% 50%";
-      state.camera = "";
+      target.style.transform = "";
+      target.style.transformOrigin = "50% 50%";
+      target.style.filter = "";
+      target.style.opacity = "";
+      state.camera = state.cameraByLayer ? state.cameraByLayer : "";
       return;
     }
     const sx = c.scaleX === undefined ? 1 : Number(c.scaleX);
@@ -2094,18 +2122,23 @@ const puppetAPI = {
       parts.push("scale(" + sx + ", " + sy + ")");
     }
     if (Math.abs(rot) > 0.001) parts.push("rotate(" + rot + "deg)");
-    box.style.transformOrigin = "50% 50%";
-    box.style.transform = parts.join(" ");
+    target.style.transformOrigin = "50% 50%";
+    target.style.transform = parts.join(" ");
     // 动画里的 blur / alpha 也一并反映（震动/闪白类特效会用到）
     if (c.blur !== undefined && Number(c.blur) > 0) {
-      box.style.filter = "blur(" + Math.min(30, Number(c.blur)) + "px)";
-    } else if (box.style.filter && box.style.filter.indexOf("blur(") === 0) {
-      box.style.filter = "";
+      target.style.filter = "blur(" + Math.min(30, Number(c.blur)) + "px)";
+    } else if (target.style.filter &&
+               target.style.filter.indexOf("blur(") === 0) {
+      target.style.filter = "";
     }
     if (c.alpha !== undefined) {
-      box.style.opacity = String(Math.max(0, Math.min(1, Number(c.alpha))));
+      target.style.opacity = String(Math.max(0, Math.min(1, Number(c.alpha))));
     }
-    state.camera = parts.join(" ");
+    if (layer === "stage") state.camera = parts.join(" ");
+    else {
+      state.cameraByLayer = state.cameraByLayer || {};
+      state.cameraByLayer[layer] = parts.join(" ");
+    }
   },
 };
 

@@ -819,6 +819,18 @@ if HAS_WEBENGINE:
                 except Exception:
                     continue
                 if not (isinstance(kfs, list) and kfs): continue
+                # v3.8.3：解析 -target，决定这条运镜**作用在哪一层**。
+                # 引擎语义：fig-* 只动立绘、bg-main 只动背景。原来预览
+                # 完全不看 target，一律作用在整个舞台（背景+立绘一起动），
+                # 与导出口径不一致。
+                _mt = _re.search(r"-target=(\S+)", cmd)
+                _tgt = _mt.group(1).rstrip(";").strip() if _mt else "bg-main"
+                if _tgt.startswith("fig"):
+                    _layer = "fig"
+                elif _tgt in ("bg-main", "stage", ""):
+                    _layer = "bg"
+                else:
+                    _layer = "stage"        # 其他 target 保持旧的整舞台行为
                 # 引擎 v1 关键帧语义：kf0 是起始状态（在 t0 生效），
                 # kf1..n 是后续状态，从上一帧过渡过来耗时本帧 duration 毫秒。
                 # times[0]=0（kf0 生效），times[i]=times[i-1]+kfs[i].duration。
@@ -837,7 +849,7 @@ if HAS_WEBENGINE:
                 # 但**仍会先被 pick 中**（从而 _cam_key 有值）。
                 # 提前 continue 会让这类特效完全不进候选（实测回归：
                 # realtime_preview_test 3a 推送 setCamera 从 1 条变 0 条）。
-                out.append((et, kfs, total_ms, times))
+                out.append((et, kfs, total_ms, times, _layer))
             out.sort(key=lambda x: x[0])
             self._cam_cache_key = key
             self._cam_cache = out
@@ -862,19 +874,38 @@ if HAS_WEBENGINE:
                 # 走 _apply_filter 建好的缓存：它把 setTransform 过滤掉了，
                 # 这里单独缓存 setTempAnimation（口径不同、不能混用）
                 best = self._camera_effects_cache(view)
-                # 取 t 之前最后一条（缓存已按 t 升序，扫到 >t 即停）
-                picked = None
-                for et, kfs, total_ms, times in best:
+                # 取 t 之前最后一条（缓存已按 t 升序，扫到 >t 即停）。
+                # v3.8.3：**按层各自取最后一条** —— 背景和立绘可以是两条
+                # 独立运镜（「独立构图」），原实现只取全局最后一条，另一层
+                # 的运镜会被直接丢掉。
+                picked_by_layer = {}
+                for et, kfs, total_ms, times, layer in best:
                     if et > t + 1e-6: break
-                    picked = (et, kfs, total_ms, times)
-                if not picked:
+                    picked_by_layer[layer] = (et, kfs, total_ms, times)
+                if not picked_by_layer:
                     if getattr(self, "_cam_key", None) is not None:
                         self._cam_key = None
                         self._send("setCamera", {"active": False})
                     return
-                t0, kfs, total_ms, times = picked
+                emitted = False
+                for _layer, (_t0, _kfs, _tms, _times) in picked_by_layer.items():
+                    if self._emit_camera_layer(_layer, _t0, _kfs, _tms,
+                                               _times, t):
+                        emitted = True
+                if not emitted:
+                    return
+            except Exception:
+                pass
+
+        def _emit_camera_layer(self, layer, t0, kfs, total_ms, times, t):
+            """把某一层（bg/fig/stage）的运镜按当前时刻采样后下发。
+
+            返回 True=有下发；False=该时刻无有效进度（保持不变）。
+            """
+            try:
+                import json as _json
                 total = total_ms / 1000.0
-                if total <= 1e-9: return
+                if total <= 1e-9: return False
                 el = max(0.0, min(t - t0, total))    # 结束后保持末帧
                 el_ms = el * 1000.0
                 # 段定位：落在 [times[i], times[i+1]) 的段 i（段 i 从 kfs[i]
@@ -930,7 +961,7 @@ if HAS_WEBENGINE:
                 rot = _pair("rotation")
                 blur = _pair("blur")
                 alpha = _pair("alpha")
-                cam = {"active": True, "p": round(p, 4)}
+                cam = {"active": True, "p": round(p, 4), "layer": layer}
                 if sx is not None: cam["scaleX"] = round(sx, 4)
                 if sy is not None: cam["scaleY"] = round(sy, 4)
                 # position 是「舞台百分比偏移」（引擎里 ±50 约等于半个屏）
@@ -939,12 +970,21 @@ if HAS_WEBENGINE:
                 if rot is not None: cam["rot"] = round(rot, 3)
                 if blur is not None: cam["blur"] = round(max(0.0, min(30.0, blur)), 3)
                 if alpha is not None: cam["alpha"] = round(max(0.0, min(1.0, alpha)), 3)
+                # v3.8.3：幂等键按层分开存（bg/fig 各一份），否则两层交替
+                # 下发会互相把对方的 key 冲掉，导致每帧都重发。
+                _keys = getattr(self, "_cam_keys", None)
+                if not isinstance(_keys, dict):
+                    _keys = self._cam_keys = {}
                 key = _json.dumps(cam, sort_keys=True)
-                if key == getattr(self, "_cam_key", None): return
+                if key == _keys.get(layer):
+                    return False
+                _keys[layer] = key
+                # 兼容旧字段（有测试/调用方读 _cam_key）
                 self._cam_key = key
                 self._send("setCamera", cam)
+                return True
             except Exception:
-                pass
+                return False
 
         def _send_transform(self, cid, lay):
             self._send("setTransform", {"modelId": cid, "x": lay[0],

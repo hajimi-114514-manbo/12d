@@ -61,30 +61,64 @@ class L2DPrefetch(object):
     def build(self, proj, force=False):
         """主线程调用：收集全工程立绘状态并逐一渲染。
 
-        返回 成功渲染的状态数；渲染器不可用时返回 0（导出侧自动回退
-        占位卡/原有路径，不阻断导出）。
+        返回本次缓存里可用的状态数；渲染器不可用时返回 0（导出侧自动
+        回退占位卡/原有路径，不阻断导出）。
+
+        v3.8.3 修「导出视频不渲染 L2D」（**真实缺陷，用户实测报告**）：
+        原实现开头是
+            if self._built and not force: return self.stats["states"]
+        而 `_start_export` 调的是 `build_for_project(self.proj)`（没传 force）。
+        于是**整个会话只真正渲染第一次**：之后用户改了 clip 的 motion /
+        expression 再导出，新状态不在缓存里 -> `PuppetSource.frame()` 取不到
+        -> 静默退回剪影占位卡，导出的立绘就「没了」。
+
+        更严重的是所有失败分支（无 keys / 渲染器未就绪 / 导入失败）也会把
+        `_built` 置 True 并返回 0 —— 一旦第一次导出赶上渲染器还没就绪
+        （冷启动实测约 1.6s），**此后每次导出都只有剪影卡**，且全程不报错。
+
+        现在改成**增量补齐**语义：
+          · 每次都按当前工程重新收集状态集合，缺哪个补哪个（已缓存的不重渲）
+          · 渲染器不可用**不**置 `_built`，下次还能重试
+          · 返回「缓存里可用的状态数」，调用方据此判断要不要提示用户
+        开销：已渲染过的状态零成本，只对新增状态付出渲染时间。
         """
-        if self._built and not force: return self.stats["states"]
         import time
         t0 = time.time()
         keys = self.collect_states(proj)
         if not keys:
-            self._built = True
+            # 工程里没有立绘 clip：不算失败，但**别置 _built**
+            # （用户可能随后才加立绘，那时要能重新收集）
             self.stats = {"states": 0, "hit": 0, "miss": 0,
                           "seconds": time.time() - t0}
             return 0
+
+        # ---- 只渲染缓存里还没有的状态（增量补齐）----
+        with self._lock:
+            pending = [k for k in keys
+                       if (os.path.normpath(str(k[0])).lower(),
+                           k[1], k[2]) not in self._cache]
+        if not pending and not force:
+            # 全都已缓存：直接返回，不重复渲染（这条才是原实现的
+            # 幂等快路径，但不再因为「本次没有新状态」就永久锁死）
+            self.stats["seconds"] = time.time() - t0
+            return len(self._cache)
+
         try:
             import l2d_renderer as L2R
         except Exception:
-            self._built = True
+            # 渲染器模块都导不进来：不置 _built，下次重试
             return 0
         rd = L2R.shared_renderer()
         if rd is None or not rd.ready():
-            self._built = True
-            return 0
+            # **关键**：渲染器未就绪时不置 _built，下次调用还能再试
+            return len(self._cache)
         self._renderer = rd
+
+        if force:
+            pending = keys            # force = 全部重渲（含已缓存的）
+
         out = {}
-        for model_path, motion, expression in keys:
+        for model_path, motion, expression in pending:
             try:
                 ref = rd.register(model_path)
                 if not ref: continue
@@ -98,9 +132,10 @@ class L2DPrefetch(object):
         with self._lock:
             self._cache.update(out)
             self._built = True
-            self.stats = {"states": len(out), "hit": 0, "miss": 0,
+            total = len(self._cache)
+            self.stats = {"states": total, "hit": 0, "miss": 0,
                           "seconds": time.time() - t0}
-        return len(out)
+        return total
 
     @staticmethod
     def collect_states(proj):

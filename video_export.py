@@ -831,6 +831,77 @@ def clear_subtitle_cache():
 
 _FX_PARSE_CACHE = {}
 
+# ================= v3.8.3 导出取帧失败留痕 =================
+#
+# 剧本创作会话实测报告（2026-12-02）：
+#   「失败可以不阻断导出，但不能不留痕。」
+#
+# 真实事故：立绘 clip 的 source.path 写成了 `.../model.json`（应该是目录），
+# PuppetSource 抛 ValueError，而取帧处是
+#     except Exception: continue
+# 于是**该 clip 整条不画** —— 数据齐全（tracks=4 clips=129 dialogue=160）、
+# clip 计数正常、零报错，导出的 mp4 里一个人都没有。排查花了一个多小时。
+#
+# 这里加一个**线程安全**的失败登记表：取帧失败时记下 clip id / 异常类型 /
+# 素材路径 / 出现次数，导出结束时随 done 消息一起报出来。
+# 不阻断导出（照旧跳过该 clip），但不再「悄无声息」。
+_FRAME_ERR_LOCK = threading.Lock()
+_FRAME_ERRS = {}          # key -> {"n": 次数, ...明细}
+_FRAME_ERR_CAP = 64       # 最多记 64 种不同失败，防极端工程把内存撑爆
+
+
+def frame_error_reset():
+    """每次导出开始前清空（导出线程入口调用）。"""
+    with _FRAME_ERR_LOCK:
+        _FRAME_ERRS.clear()
+
+
+def _frame_error_note(clip, exc, where=""):
+    """记一条取帧失败（同 key 只累加次数，不重复存明细）。"""
+    try:
+        src = clip.get("source") or {}
+        path = str(src.get("path") or "")
+        kind = src.get("kind") or ""
+        key = (str(clip.get("id") or ""), path, type(exc).__name__)
+        with _FRAME_ERR_LOCK:
+            hit = _FRAME_ERRS.get(key)
+            if hit is not None:
+                hit["n"] += 1
+                return
+            if len(_FRAME_ERRS) >= _FRAME_ERR_CAP:
+                return
+            _FRAME_ERRS[key] = {
+                "n": 1,
+                "clip": str(clip.get("id") or ""),
+                "kind": kind,
+                "path": path,
+                "err": "%s: %s" % (type(exc).__name__, str(exc)[:160]),
+                "where": where,
+            }
+    except Exception:
+        pass
+
+
+def frame_errors():
+    """当前累计的取帧失败列表（按次数降序）。"""
+    with _FRAME_ERR_LOCK:
+        rows = [dict(v) for v in _FRAME_ERRS.values()]
+    rows.sort(key=lambda r: -int(r.get("n") or 0))
+    return rows
+
+
+def frame_error_summary(limit=3):
+    """给 done 消息用的一句话摘要；无失败返回 ""。"""
+    rows = frame_errors()
+    if not rows:
+        return ""
+    total = sum(int(r.get("n") or 0) for r in rows)
+    head = rows[0]
+    more = "" if len(rows) <= limit else "（另有 %d 种）" % (len(rows) - limit)
+    return ("%d 次取帧失败，画面可能缺内容%s；首个：clip=%s %s"
+            % (total, more, head.get("clip") or "?",
+               (head.get("err") or "")[:100]))
+
 
 def _parse_effect_cmd(cmd):
     """`setTransform:{json} -target=xx -duration=N` → (target, params)；非法 None。"""
@@ -876,6 +947,197 @@ def _active_fx(proj, t, aid):
         if et > t + eps: continue
         parsed = _parse_effect_cmd(ef.get("cmd"))
         if parsed: out[parsed[0]] = parsed[1]
+    return out
+
+
+# ================= 立绘运镜（setTempAnimation）进视频导出 =================
+#
+# 背景：`camera_path.py` 早就能把多段路径拼成 `setTempAnimation:[关键帧]`
+# 指令，`_apply_camera_path()` 也会把它写进 proj["effects"]。但导出链的
+# `_parse_effect_cmd()` **只认 setTransform**，其余一律返回 None —— 于是
+# 「预览里能动、导出的 mp4 里不动」（实测 t=0 与 t=1 平均像素差 0.000）。
+# 206 个演出特效里 149 个是 animation 类，全都没被导出消费。
+#
+# 本轮先做**立绘层**（用户明确：不做背景，先做立绘）。
+#
+# 语义对照（照 webgal_preview._apply_camera / camera_path 的既有口径）：
+#   · kf[0] 是起始态，duration 不计入总时长；之后 times[i] 逐段累加
+#   · 结束后**保持末帧**，不回弹
+#   · position 是**逻辑舞台像素**（1280×720 基准），随目标帧尺寸等比缩放
+#   · rotation 是角度（度），scale 是倍率，alpha 0..1，blur 是半径
+#   · 同一 target 的新指令**覆盖旧状态**（与引擎一致）
+#
+# 这些值最终**叠加进 layout dict**（x/y/scale/rot），再由现有的
+# `_paste_rgba` 应用 —— 也就是复用已有的变换数学，不另开一条合成路径。
+
+_CAM_PARSE_CACHE = {}
+
+# 立绘层在引擎里的 target 前缀（fig-center / fig-left / fig-right）
+_CAM_FIG_TARGETS = ("fig-center", "fig-left", "fig-right")
+# 逻辑舞台尺寸（position 的量纲基准）
+_CAM_STAGE_W, _CAM_STAGE_H = 1280.0, 720.0
+
+
+def _parse_camera_cmd(cmd):
+    """`setTempAnimation:[kf...] -target=xx [-duration=N]` -> (target, kfs)。
+
+    非法返回 None。结果缓存（同一指令字符串逐帧调用只解析一次）。
+    """
+    key = str(cmd or "")
+    hit = _CAM_PARSE_CACHE.get(key)
+    if hit is not None:
+        return hit if hit != "bad" else None
+    try:
+        head, rest = key.split(":", 1)
+        if head.strip() != "setTempAnimation":
+            _CAM_PARSE_CACHE[key] = "bad"
+            return None
+        rest = rest.strip()
+        # 参数段是 JSON 数组，后面可能跟 " -target=..." 之类的修饰
+        end = rest.find(" -")
+        js = rest[:end] if end >= 0 else rest.rstrip(";").strip()
+        kfs = json.loads(js)
+        if not isinstance(kfs, list) or not kfs:
+            raise ValueError
+        target = "bg-main"
+        m = re.search(r"-target=(\S+)", rest)
+        if m: target = m.group(1).rstrip(";").strip()
+        out = (target, kfs)
+    except Exception:
+        _CAM_PARSE_CACHE[key] = "bad"
+        return None
+    if len(_CAM_PARSE_CACHE) > 256: _CAM_PARSE_CACHE.clear()
+    _CAM_PARSE_CACHE[key] = out
+    return out
+
+
+def _camera_effects(proj, aid):
+    """该幕所有立绘层运镜指令 [(t, kfs)]，按 t 升序（只留 fig-* target）。
+
+    只收立绘层：背景层（bg-main）本轮不做，免得改动既有 bg 合成路径。
+    """
+    out = []
+    try:
+        eff = proj.get("effects") or []
+    except Exception:
+        return out
+    for ef in eff:
+        if not isinstance(ef, dict): continue
+        parsed = _parse_camera_cmd(ef.get("cmd"))
+        if not parsed: continue
+        target, kfs = parsed
+        if target not in _CAM_FIG_TARGETS: continue
+        try:
+            et = float(ef.get("t"))
+        except Exception:
+            continue
+        out.append((et, kfs))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _camera_cache_key(proj, aid):
+    """运镜列表指纹：同一工程逐帧复用，避免每帧重扫 effects。"""
+    try:
+        eff = proj.get("effects") or []
+        return (id(proj), id(aid), len(eff))
+    except Exception:
+        return None
+
+
+_CAM_LIST_CACHE = {}
+
+
+def _camera_list_for(proj, aid):
+    """_camera_effects 的逐帧缓存版。
+
+    键用 (id(proj), aid, len(effects))：导出期间工程只读，这足以命中；
+    长度变了（新增/删除特效）自然 miss 重算。
+    """
+    k = _camera_cache_key(proj, aid)
+    if k is None:
+        return _camera_effects(proj, aid)
+    hit = _CAM_LIST_CACHE.get(k)
+    if hit is not None and hit[0] is proj:
+        return hit[1]
+    v = _camera_effects(proj, aid)
+    if len(_CAM_LIST_CACHE) > 8:
+        _CAM_LIST_CACHE.clear()
+    _CAM_LIST_CACHE[k] = (proj, v)
+    return v
+
+
+def camera_at(proj, t, aid=None):
+    """t 时刻立绘层生效的运镜状态；没有则 None。
+
+    返回 {"scale": {"x","y"}, "position": {"x","y"}, "rotation", "alpha",
+          "blur"}，其中 position 仍是**逻辑舞台像素**（未换算到画布）。
+    语义：取 t 之前**最后一条**立绘运镜（引擎「新指令覆盖旧状态」），
+    在它自己的关键帧时间轴上采样。
+    """
+    lst = _camera_list_for(proj, aid)
+    if not lst:
+        return None
+    picked = None
+    for et, kfs in lst:
+        if et > t + 1e-6:
+            break
+        picked = (et, kfs)
+    if picked is None:
+        return None
+    et, kfs = picked
+    try:
+        import camera_path as CP
+        s = CP.sample_at(kfs, max(0.0, (t - et) * 1000.0))
+    except Exception:
+        return None
+    if not isinstance(s, dict):
+        return None
+    # CP.sample_at 附带 _p/_seg 两个诊断键，剔除掉免得污染下游
+    return {k: v for k, v in s.items() if not str(k).startswith("_")}
+
+
+def _camera_lift(cam, lay, W, H):
+    """把运镜状态**叠加**进 layout dict（返回新 dict，不改原对象）。
+
+    · scale  ：与 layout.scale 相乘（运镜是相对当前构图的推进/拉远）
+    · position：逻辑舞台像素 -> 画布像素（按 W/1280, H/720 等比），
+                再加到 x/y 上（x/y 是 0~1 归一化，先换成像素位移）
+    · rotation：与 layout.rot 相加（运镜在现有倾斜上再转）
+    · alpha  ：写进 layout["opacity"]（_paste_rgba 的 alpha 通道会乘它）
+    · blur   ：不在此处理（模糊不在 layout 语义里；保持原样不动）
+    """
+    if not cam:
+        return lay
+    out = dict(lay)
+    sc = cam.get("scale") or {}
+    sx = _fx_num(sc.get("x"), 1.0)
+    sy = _fx_num(sc.get("y"), 1.0)
+    if sx != 1.0 or sy != 1.0:
+        # layout 只有一个标量 scale：取两轴几何平均，避免 x/y 不等时
+        # 出现「只能选一个」的失真（引擎能分开，导出这条路径是标量）。
+        base = _fx_num(lay.get("scale"), 1.0)
+        if abs(sx - sy) < 1e-6:
+            out["scale"] = base * sx
+        else:
+            out["scale"] = base * math.sqrt(max(1e-6, abs(sx * sy)))
+    po = cam.get("position") or {}
+    px = _fx_num(po.get("x"), 0.0)
+    py = _fx_num(po.get("y"), 0.0)
+    if px or py:
+        # 逻辑像素 -> 画布像素（W/H 随导出分辨率变，必须等比换算）
+        dx = px * (W / _CAM_STAGE_W)
+        dy = py * (H / _CAM_STAGE_H)
+        out["x"] = _fx_num(lay.get("x"), 0.5) + (dx / float(W) if W else 0.0)
+        out["y"] = _fx_num(lay.get("y"), 0.5) + (dy / float(H) if H else 0.0)
+    rot = _fx_num(cam.get("rotation"), 0.0)
+    if rot:
+        out["rot"] = _fx_num(lay.get("rot"), 0.0) + rot
+    al = cam.get("alpha")
+    if al is not None:
+        al = max(0.0, min(1.0, _fx_num(al, 1.0)))
+        if al != 1.0:
+            out["opacity"] = _fx_num(lay.get("opacity"), 1.0) * al
     return out
 
 
@@ -1715,7 +1977,9 @@ def _frame_of_clip(clip, t, src_get, tr=None, proj=None, aid=None):
                 src._lip_tag = _lip_tag_of(clip)
         img = src.frame(max(0.0, t - float(clip["start"])
                             + float(clip.get("src_in") or 0.0)))
-    except Exception:
+    except Exception as _e:
+        # v3.8.3：转场取帧失败也留痕（原来是彻底静默的）
+        _frame_error_note(clip, _e, where="_frame_of_clip")
         return None, None
     if img is None or getattr(img, "size", 0) == 0:
         return None, None
@@ -2494,6 +2758,9 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
     fx_map = _active_fx(proj, t, aid) if fx else None
     if not fx_map:
         # ---- 旧逐轨叠加路径（无滤镜：逐像素零 diff 保证）----
+        # v3.8.3 立绘运镜：这条路径也要叠加，否则「无滤镜工程」的运镜
+        # 在导出里仍然不可见（大多数工程走的就是这条）。
+        _cam0 = camera_at(proj, t, aid)
         for tr in V._tracks_of(proj, aid):      # 列表序 = 底→顶（后加的在上）
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
@@ -2544,22 +2811,33 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # 一路黑屏，排查了很久才发现是这里。
                 img = src.frame(max(0.0, t - clip["start"]
                                     + float(clip.get("src_in") or 0.0)))
-            except Exception:
+            except Exception as _e:
+                # v3.8.3：不再静默 —— 记下 clip / 异常 / 路径，导出结束报出来
+                _frame_error_note(clip, _e, where="compose/plain")
                 continue
             if img is None or img.size == 0: continue
-            paste_layer(canvas, img, V.layout_at(clip))
+            _lay0 = V.layout_at(clip)
+            if _cam0 and str(tr.get("name") or "").startswith("FIG"):
+                _lay0 = _camera_lift(_cam0, _lay0, W, H)
+            paste_layer(canvas, img, _lay0)
     else:
         # ---- v3.5.6 分层合成（滤镜按 target 作用层）----
         ctx = {"t": t,
                "seed": int(t * max(1.0, float(proj.get("fps") or 30))) & 0x7FFFFFFF}
         fig = None                                # v3.5.9：惰性分配（命中直接 over）
         bg_jobs, fig_jobs, main_jobs = [], [], []
+        # v3.8.3 立绘运镜：t 时刻的运镜状态（无运镜时为 None，零开销）。
+        # 只作用立绘层；背景层本轮不做。
+        _cam = camera_at(proj, t, aid)
         for tr in V._tracks_of(proj, aid):
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
             if clip is None: continue
             lay = V.layout_at(clip)
             is_fig = str(tr.get("name") or "").startswith("FIG")
+            if is_fig and _cam:
+                # 运镜叠加进 layout（不改原对象），后续仍走既有 _paste_rgba
+                lay = _camera_lift(_cam, lay, W, H)
             try:
                 src = src_get(clip["source"])
                 # v3.5.11：真 L2D 源按自身 clip 的 motion/expression 渲染
@@ -2584,7 +2862,9 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # 被外层吞掉 -> 该轨静默跳过 -> 合成全黑）
                 img = src.frame(max(0.0, t - clip["start"]
                                     + float(clip.get("src_in") or 0.0)))
-            except Exception:
+            except Exception as _e:
+                # v3.8.3：同样留痕（分层合成路径）
+                _frame_error_note(clip, _e, where="compose/layered")
                 continue
             if img is None or img.size == 0: continue
             if bool(lay.get("cover")): bg_jobs.append((img, lay, clip.get("source")))
@@ -3584,6 +3864,8 @@ try:
 
         def run(self):
             import cv2
+            # v3.8.3：清掉上一次导出的取帧失败记录（每次导出独立统计）
+            frame_error_reset()
             # 封住 cv2 内部线程池：帧级并行时嵌套多线程互相争用（实测 6/8
             # 线程退化），单帧限 1 内部线程 + N 合成线程 = 甜点。
             cv2.setNumThreads(1)
@@ -3783,6 +4065,10 @@ try:
                            ("（%s）" % _tail if _tail else ""))
                 for p in (wavp, finalp):
                     with contextlib.suppress(OSError): os.remove(p)
+                # v3.8.3：取帧失败要随结果报出来（"失败可以不阻断，但不能不留痕"）
+                _fe = frame_error_summary()
+                if _fe:
+                    msg = "%s｜⚠ %s" % (msg, _fe)
                 self.done.emit(True, "%s %s" % (self.path, msg))
             except Exception as e:
                 self.done.emit(False, "导出异常: %r" % e)
