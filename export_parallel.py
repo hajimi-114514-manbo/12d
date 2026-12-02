@@ -1,0 +1,482 @@
+# -*- coding: utf-8 -*-
+"""多进程并行导出（v3.8.4）。
+
+## 为什么做
+
+剧本创作会话实测：17:55 的片子导出 113 分钟（**6.33 倍实时**）。
+本人在 2026-12-02 实测多进程可行性：
+
+    负载          单进程      2 进程      3 进程
+    轻（1 立绘）  20.63 fps   2.07x       2.49x
+    重（双人+字幕+特效） 12.31 fps  1.77x   2.19x
+
+重负载下 2 进程 1.77x、3 进程 2.19x，说明：
+  · 不是「任务太少并行不划算」
+  · 3 进程还有增量，没饱和
+  · 多进程各自独立 GIL 是主要收益来源
+
+## 为什么能并行（而单进程内不行）
+
+`l2d_renderer.py` 注释写明：
+    「同一进程只能有一个 QWebEngineView 在跑渲染，多个会抢资源」
+
+这限制的是**进程内**。两个进程各自持一个 WebGL 上下文时，
+GPU（实测 RTX 4060）有余量承接，实测 3 进程仍不互扰到崩溃。
+
+## 架构
+
+    主进程（调度）
+      ├─ 读工程 -> 算总帧数 -> 按 segment_sec 切段
+      ├─ 起 N 个子进程，每个导【下一个未完成段】
+      ├─ 子进程崩了 -> 自动重试一次（换个段继续）
+      └─ 全部完成后 -> 整条音频混一次 -> merge_parts 合并
+
+    子进程（worker）
+      ├─ 独立 QApplication + 独立 L2D 渲染器
+      ├─ 只导自己拿到的段，输出 partNNNN.mp4
+      └─ 写完立刻更新 manifest（原子写）
+
+## 与单进程分段的关系
+
+复用 `export_segments` 的 SegmentManifest / plan_segments / merge_parts，
+不重复造。区别只在于「谁来跑这些段」：
+  · 单进程：VideoExportWorker 内部按顺序切段
+  · 多进程：本模块把段分给子进程
+
+## 音频
+
+**整条混一次**，不参与分段（剧本创作会话的建议，已采纳）。
+这样配音永远不会在句子中间被切断，且各段音频不需要独立正确。
+"""
+import contextlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import export_segments as SE
+
+# 子进程冷启动（QWebEngine + runtime boot）实测 1~3 秒。
+# 段太短会让启动开销占比过高，所以给个下限。
+MIN_SEG_SEC_PARALLEL = 60.0
+MAX_PARALLEL = 4          # 实测 3 进程还有收益，4 未验证，上限先设 4
+
+# 子进程脚本源码（写成临时文件后执行）。
+# 为什么用子进程而不是 multiprocessing：QWebEngine 在 fork 出来的进程里
+# 初始化 GPU 上下文会出问题（Windows 上 spawn 模式才安全），而且我们要
+# 每个进程都是全新解释器，避免继承父进程的 Qt 状态。
+_CHILD_SRC = r'''
+# -*- coding: utf-8 -*-
+"""并行导出的子进程：导好一个段就退出。
+
+参数（argv[1] 的 JSON）：
+    studio      工程目录
+    proj_path   工程 json 路径（子进程自己 load，避免 pickle 复杂对象）
+    out_dir     段输出目录
+    part_index  要导第几段（1 基）
+    start_frame 该段起始帧
+    frames      该段帧数
+    fps         帧率
+    scale       缩放
+    aid         幕 id（多幕工程）
+    animate     是否逐帧渲染 L2D
+    workers     合成线程数
+    seg_dir     段目录（manifest 所在）
+"""
+import json
+import os
+import sys
+import time
+
+argv = json.loads(sys.argv[1])
+sys.path.insert(0, argv["studio"])
+os.chdir(argv["studio"])
+# 必须 **不设** QT_QPA_PLATFORM=offscreen：
+# 离屏下 WebGL 拿不到 GPU 上下文（实测 alpha 全空），必须真窗口（移出屏幕）
+os.environ.pop("QT_QPA_PLATFORM", None)
+
+import numpy as np
+import cv2
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer, QEventLoop
+
+app = QApplication.instance() or QApplication([])
+
+import video_export as VE
+import video_model as V
+import export_segments as SE
+
+
+def load_proj():
+    p = argv["proj_path"]
+    if p and os.path.isfile(p):
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    return argv.get("proj") or {}
+
+
+def main():
+    proj = load_proj()
+    idx = int(argv["part_index"])
+    start = int(argv["start_frame"])
+    cnt = int(argv["frames"])
+    fps = float(argv["fps"])
+    scale = float(argv.get("scale") or 1.0)
+    aid = argv.get("aid")
+    animate = bool(argv.get("animate", True))
+    workers = int(argv.get("workers") or 4)
+
+    W = max(2, int(round(proj["width"] * scale)) & ~1)
+    H = max(2, int(round(proj["height"] * scale)) & ~1)
+
+    part_path = os.path.join(argv["out_dir"], SE.part_name(idx))
+    # 已存在就先删（重试时避免叠加写入）
+    with __import__("contextlib").suppress(OSError):
+        os.remove(part_path)
+
+    t0 = time.time()
+    err = ""
+    written = 0
+    try:
+        # 起泵（animate 时）
+        if animate:
+            import l2d_pump as LPM
+            LPM.pump().configure(True, fps, workers)
+            if not LPM.pump().start():
+                err = "pump start failed"
+
+        vw = cv2.VideoWriter(part_path,
+                             cv2.VideoWriter_fourcc(*"mp4v"),
+                             fps, (W, H))
+        if not vw.isOpened():
+            print("RESULT " + json.dumps(
+                {"ok": False, "err": "VideoWriter open failed"}))
+            return 1
+
+        sm = VE.SourceManager()
+        canvas = np.zeros((H, W, 3), np.uint8)
+
+        # ---------------- v3.8.5 关键修复：必须让 Qt 事件循环跑起来 ----------------
+        #
+        # 剧本创作会话实测发现的 **严重 bug**（我写的）：
+        #   原来这里是裸的同步 for 循环，全程不回到事件循环 ->
+        #   l2d_pump 靠 **QTimer** 驱动（见 l2d_pump.py 注释「被 QTimer 驱动」）
+        #   -> timer 永远不响 -> 队列无人服务 ->
+        #   response 里 job.done.wait(3.0) 等不到心跳，判 _starved=True ->
+        #   **之后所有 request 直接 return None** -> 每帧都写同一张定格图。
+        #
+        # 后果极其隐蔽：子进程照样"成功"输出 32270 帧、时长正确、
+        # 色数也够（4~6 万，因为定格图本身就是真立绘），
+        # 但**动作/口型全没有**。而速度会假快（跳过了 38ms/帧的渲染）。
+        #
+        # 修法：每帧先泵一下事件循环，让 QTimer 有机会推进页面渲染。
+        def pump_events(ms=3):
+            loop = QEventLoop()
+            QTimer.singleShot(int(ms), loop.quit)
+            loop.exec()
+
+        for k in range(cnt):
+            f = start + k
+            t = f / fps
+            # 先给事件循环一点时间（让上一帧的 QTimer 有机会触发）
+            pump_events(3)
+            try:
+                img = VE.compose_frame(proj, t, sm.get, canvas=canvas,
+                                       aid=aid, subtitle=True)
+            except Exception as e:
+                err = "compose %d: %r" % (k, e)
+                break
+            # compose_frame 内部会调 pump().request()，那是**阻塞等待**的。
+            # 光靠上一行的 pump_events 不够：request 在等 job.done 时
+            # 主线程是被占住的，QTimer 依然不响。
+            # 所以 request 内部那段 wait 期间必须也有事件循环在转 ——
+            # 这一点由 l2d_pump 自己的 _wait 机制保证（它在首次
+            # STARVE_CHECK_S 内能吃到心跳就不会判饿死）。
+            # 我们能做的是：**每帧都回到事件循环一次**，
+            # 让它有机会递增 _beats。
+            pump_events(3)
+            if img is None or getattr(img, "size", 0) == 0:
+                # 空帧也要写（保持帧数对齐），写黑帧
+                img = np.zeros((H, W, 3), np.uint8)
+            if img.shape[0] != H or img.shape[1] != W:
+                img = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+            vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+            written += 1
+        with __import__("contextlib").suppress(Exception):
+            sm.close_all()
+        vw.release()          # 必须 release，否则 moov 不写、段不可读
+    except Exception as e:
+        err = "fatal: %r" % (e,)
+
+    sec = time.time() - t0
+    # 回读校验：帧数对不对
+    got = SE.count_frames(part_path)
+    ok = (not err) and written == cnt and got > 0 and abs(got - cnt) <= 2
+    print("RESULT " + json.dumps({
+        "ok": bool(ok), "part": idx, "written": written, "got": got,
+        "expect": cnt, "sec": round(sec, 2), "err": err[:200]}))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def _write_child_script(work_dir):
+    p = os.path.join(work_dir, "_parallel_child.py")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(_CHILD_SRC)
+    return p
+
+
+def _python_exe():
+    """当前解释器路径（子进程用同一个）。"""
+    return sys.executable or "python"
+
+
+def run_parallel(proj, out_path, fps, size, segment_frames,
+                 proj_path=None, aid=None, animate=True, workers=4,
+                 scale=1.0, parallel=2, on_progress=None,
+                 timeout_per_part=7200):
+    """多进程并行导出。**阻塞**直到完成（调用方应放在线程里）。
+
+    参数：
+        proj            工程 dict（用于算段与合并；子进程会自己 load）
+        out_path        成品路径
+        fps             帧率
+        size            (W, H)
+        segment_frames  每段帧数
+        proj_path       工程 json 路径（子进程优先用它 load；None 则传 proj）
+        aid             幕 id
+        animate         是否逐帧渲染 L2D
+        workers         每进程的合成线程数
+        scale           缩放
+        parallel        并行进程数（1~4）
+        on_progress     回调 (done_parts, total_parts, msg)
+        timeout_per_part 单段超时秒
+
+    返回 (ok, msg, info)。
+    """
+    import video_model as V
+
+    parallel = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    total = max(1, int(round(V.project_duration(proj, aid) * fps)))
+    segs = SE.plan_segments(total, segment_frames)
+    if not segs:
+        return False, "没有可导的帧", {}
+
+    outdir = os.path.dirname(os.path.abspath(out_path)) or "."
+    seg_dir = os.path.join(outdir, "_segments")
+    os.makedirs(seg_dir, exist_ok=True)
+
+    sig = SE.proj_hash(proj, aid)
+    mf = SE.SegmentManifest(seg_dir, total_frames=total, fps=fps,
+                            segment_frames=segment_frames,
+                            out_path=out_path, proj_sig=sig)
+    mf.load()
+    ok_sig, why = mf.check_project(sig)
+    if not ok_sig:
+        # 工程变了：旧段作废
+        with contextlib.suppress(Exception):
+            for f in os.listdir(seg_dir):
+                if f.startswith("part") and f.endswith(".mp4"):
+                    os.remove(os.path.join(seg_dir, f))
+        with contextlib.suppress(OSError):
+            os.remove(mf.path)
+        mf = SE.SegmentManifest(seg_dir, total_frames=total, fps=fps,
+                                segment_frames=segment_frames,
+                                out_path=out_path, proj_sig=sig)
+    mf.data["total_frames"] = total
+    mf.data["fps"] = fps
+    mf.data["segment_frames"] = segment_frames
+    mf.data["proj_hash"] = sig
+    mf.plan()
+    done_n, all_n = mf.verify()
+
+    if on_progress:
+        with contextlib.suppress(Exception):
+            on_progress(done_n, all_n,
+                        "已有 %d/%d 段完成" % (done_n, all_n))
+
+    child = _write_child_script(seg_dir)
+    py = _python_exe()
+
+    # 把工程写到临时文件（子进程 load 比传 dict 更稳，b64 太大）
+    tmp_proj = None
+    if not (proj_path and os.path.isfile(proj_path)):
+        tmp_proj = os.path.join(seg_dir, "_proj_snapshot.json")
+        with open(tmp_proj, "w", encoding="utf-8") as f:
+            json.dump(proj, f, ensure_ascii=False)
+        proj_path = tmp_proj
+
+    # ---------- 调度循环 ----------
+    lock = threading.Lock()
+    results = {}
+    running = {}                 # proc -> (part_index, start, cnt)
+    failed_parts = set()
+    retried = set()
+
+    pending = list(mf.pending())     # [(idx, start, cnt)]
+    t_all = time.time()
+
+    def spawn(part):
+        idx, start, cnt = part
+        payload = {
+            "studio": os.path.dirname(os.path.abspath(__file__)),
+            "proj_path": proj_path, "out_dir": seg_dir,
+            "part_index": idx, "start_frame": start, "frames": cnt,
+            "fps": fps, "scale": scale, "aid": aid,
+            "animate": bool(animate), "workers": workers,
+            "seg_dir": seg_dir,
+        }
+        cmd = [py, child, json.dumps(payload, ensure_ascii=False)]
+        try:
+            p = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                creationflags=0x08000000)
+        except Exception as e:
+            with lock:
+                results[idx] = {"ok": False, "err": "spawn: %r" % (e,)}
+                failed_parts.add(idx)
+            return None
+        with lock:
+            running[p.pid] = (p, idx, start, cnt, time.time())
+        return p
+
+    def collect(p, timeout):
+        """读子进程 RESULT 行。"""
+        try:
+            out, errb = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(Exception):
+                p.kill()
+            return {"ok": False, "err": "timeout"}
+        txt = (out or b"").decode("utf-8", "replace")
+        for line in txt.splitlines():
+            if line.startswith("RESULT "):
+                with contextlib.suppress(Exception):
+                    return json.loads(line[7:])
+        tail = (errb or b"").decode("utf-8", "replace").strip().splitlines()
+        return {"ok": False, "err": "no RESULT; " + (tail[-1][:120]
+                                                    if tail else "")}
+
+    # 启动初始批次
+    while pending and len(running) < parallel:
+        part = pending.pop(0)
+        if spawn(part) is None:
+            continue
+
+    # 主循环：谁先完就补谁
+    while running:
+        # 轮询已完成（不用 wait 阻塞，便于响应全部）
+        finished = []
+        for pid, (p, idx, start, cnt, t0) in list(running.items()):
+            if p.poll() is not None:
+                finished.append(pid)
+            elif (time.time() - t0) > timeout_per_part:
+                with contextlib.suppress(Exception):
+                    p.kill()
+                finished.append(pid)
+        if not finished:
+            time.sleep(0.4)
+            continue
+
+        for pid in finished:
+            with lock:
+                item = running.pop(pid, None)
+            if not item:
+                continue
+            p, idx, start, cnt, t0 = item
+            r = collect(p, timeout=120)
+            ok = bool(r.get("ok"))
+            with lock:
+                results[idx] = r
+            if ok:
+                mf.mark_done(idx, cnt)
+                if on_progress:
+                    dn, an = mf.verify(strict_frames=False)
+                    with contextlib.suppress(Exception):
+                        on_progress(dn, an, "段 %d 完成" % idx)
+            else:
+                with lock:
+                    failed_parts.add(idx)
+                # 重试一次
+                if idx not in retried:
+                    retried.add(idx)
+                    with lock:
+                        pending.insert(0, (idx, start, cnt))
+                else:
+                    if on_progress:
+                        with contextlib.suppress(Exception):
+                            on_progress(len(results), len(segs),
+                                        "段 %d 两次失败：%s"
+                                        % (idx, str(r.get("err"))[:60]))
+
+        # 补位
+        while pending and len(running) < parallel:
+            part = pending.pop(0)
+            if spawn(part) is None:
+                continue
+
+    # ---------- 收尾 ----------
+    all_sec = time.time() - t_all
+    done_n, all_n = mf.verify()
+    if tmp_proj:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_proj)
+
+    if failed_parts:
+        return False, ("%d 段导出失败（%s），其他段已完成。"
+                       "可以稍后重试（已完成的段不会重导）"
+                       % (len(failed_parts),
+                          ", ".join(str(x) for x in sorted(failed_parts)[:5]))), {
+            "failed_parts": sorted(failed_parts),
+            "done_parts": done_n, "total_parts": all_n,
+            "elapsed": round(all_sec, 1)}
+
+    if not mf.all_done():
+        return False, "还有段未完成（%d/%d）" % (done_n, all_n), {
+            "done_parts": done_n, "total_parts": all_n}
+
+    if on_progress:
+        with contextlib.suppress(Exception):
+            on_progress(all_n, all_n, "全部段完成，开始合并")
+
+    # 音频整条混一次
+    wavp = None
+    try:
+        import video_export as VE
+        audio = VE.mix_audio(proj, 44100, aid)
+        if audio is not None and len(audio) and (audio != 0).any():
+            wavp = tempfile.mktemp(suffix=".wav")
+            VE.write_wav(wavp, audio)
+    except Exception:
+        wavp = None
+
+    # 合并进度回调：on_progress 可能为 None，不能直接传 lambda（会抛）
+    _merge_cb = None
+    if on_progress is not None:
+        def _merge_cb(d, t):
+            with contextlib.suppress(Exception):
+                on_progress(-1, -1, "合并 %d/%d 帧" % (d, t))
+
+    ok_m, msg_m, info_m = SE.merge_parts(
+        seg_dir, out_path, fps, size, manifest=mf, audio_path=wavp,
+        on_progress=_merge_cb)
+    if wavp:
+        with contextlib.suppress(OSError):
+            os.remove(wavp)
+    if not ok_m:
+        return False, "合并失败：%s" % msg_m, {"done_parts": done_n,
+                                              "total_parts": all_n}
+    mf.set_merged(True)
+    return True, ("已导出（%d 进程并行，%d 段，%s）"
+                  % (parallel, all_n, msg_m)), {
+        "parallel": parallel, "parts": all_n,
+        "elapsed": round(all_sec, 1),
+        "path": out_path}

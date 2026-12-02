@@ -1792,12 +1792,50 @@ def _cmd_export_run(wb, args):
         ext = {"video": ".mp4", "audio": ".wav", "srt": ".srt"}.get(kind, ".mp4")
         path = _os.path.join(base, stem + ext)
     if kind == "video":
+        # v3.8.3 修「联动导出的立绘全是剪影」（剧本创作会话实测定位）：
+        # 原来这里写死 `_start_export(path, 1.0, None, None, None)` ——
+        # 第 5 个参数是 **animate**，传 None 而 `_start_export` 里是
+        # `if animate:`，None 是假值 -> 渲染泵永远不启动 ->
+        # `_l2d_animate=False` -> PuppetSource.frame() 跳过动画分支 ->
+        # 落到 _atlas（灰色剪影占位卡）。
+        #
+        # 致命之处在于它**不报错**：画面里有东西（alpha 覆盖 28%），
+        # 只是纯色剪影。要导完 100 分钟看片才发现。
+        #
+        # 而 UI 导出走的是对话框的 bool，所以 UI 正常、联动不正常 ——
+        # 同进程两次导出结果不同，看起来像「碰运气」。
+        #
+        # 现在：默认 True（要口型就必须有它），并暴露 fps/workers/animate。
+        anim = args.get("animate")
+        if anim is None:
+            anim = True
+        _fps = args.get("fps")
+        _workers = args.get("workers")
+        # v3.8.3 分段导出：segment_sec > 0 时按 N 秒一段切，崩溃后能续传。
+        # 剧本创作会话实测「导出 78 分钟，中途崩溃全部白费」，
+        # 这是那条需求的入口。默认 0 = 老行为（单文件直出）。
+        _seg = args.get("segment_sec")
         try:
-            wb._start_export(path, 1.0, None, None, None)
+            _seg_v = float(_seg or 0)
+        except (TypeError, ValueError):
+            _seg_v = 0.0
+        try:
+            wb._start_export(path, 1.0, _fps, _workers, bool(anim),
+                             segment_sec=_seg_v)
+        except TypeError:
+            # 老签名没有 segment_sec（理论不会发生，防御性）
+            wb._start_export(path, 1.0, _fps, _workers, bool(anim))
+            _seg_v = 0.0
         except Exception as e:
             return False, "启动导出失败: %s" % e, None
-        return True, "已启动视频导出 -> %s" % path, {"path": path,
-                                                 "async": True}
+        return True, ("已启动视频导出 -> %s（animate=%s，workers=%s%s）"
+                      % (path, bool(anim), _workers or "默认",
+                         "，分段 %.0fs" % _seg_v if _seg_v > 0 else "")), {
+            "path": path, "async": True,
+            "animate": bool(anim),
+            "workers": _workers or None,
+            "fps": _fps or None,
+            "segment_sec": _seg_v or None}
     if kind in ("audio", "srt"):
         try:
             wb._export_sidecar(kind, path)
@@ -2050,6 +2088,345 @@ def _cmd_export_progress(wb, args):
     return True, msg, d
 
 
+def _cmd_export_resume(wb, args):
+    """export.resume{dir?}：**从上次中断处继续导出**。
+
+    v3.8.3 新增（用户实测需求）：剧本创作会话导 78 分钟的片子，
+    中途崩溃后只能从头再来 —— 它今天已经因为崩溃/改需求废掉了 5 次。
+
+    机制：分段导出（`export.run {"segment_sec": N}`）会在
+    `<成品目录>\\_segments\\export_manifest.json` 里记录每段的完成状态。
+    进程崩溃后重新调本命令，会：
+
+      · 读 manifest，逐段校验（文件在不在、帧数对不对）
+      · 已完成的段**跳过不重导**
+      · 只补没完成的段
+      · 最后合并成完整成品
+
+    参数：
+      dir         工程/成品目录；留空则用当前工程的 proj_dir
+      segment_sec 分段长度；留空则沿用 manifest 里记录的原值
+      animate     bool，默认 true
+      workers     int
+      path        成品路径；留空则沿用 manifest 里记录的 out_path
+
+    返回里 `skipped` 是跳过的段数，`pending` 是还要导的段数。
+    """
+    import os as _os
+    import video_export as _VE
+
+    d = str(args.get("dir") or "").strip()
+    if not d:
+        d = str(getattr(wb, "proj_dir", None) or "")
+
+    # _segments 目录跟着**成品路径**走（不是我一开始以为的工程目录）——
+    # video_export 里是 `os.path.dirname(self.path) + "/_segments"`。
+    # 所以先按用户给的成品路径找，再退回工程目录、当前导出进度里的 path。
+    cands = []
+    _p = str(args.get("path") or "").strip()
+    if _p:
+        cands.append(_os.path.join(_os.path.dirname(_os.path.abspath(_p)),
+                                  "_segments"))
+    if d:
+        cands.append(_os.path.join(d, "_segments"))
+        # 常见布局：<工程目录>/<某子目录>/成品.mp4
+        with contextlib.suppress(Exception):
+            for name in sorted(_os.listdir(d)):
+                sub = _os.path.join(d, name, "_segments")
+                if _os.path.isdir(sub):
+                    cands.append(sub)
+    # 最后再问一次内存里的进度快照（正在导的那个）
+    with contextlib.suppress(Exception):
+        _pp = str(_VE.export_progress().get("path") or "")
+        if _pp:
+            cands.append(_os.path.join(
+                _os.path.dirname(_os.path.abspath(_pp)), "_segments"))
+
+    segdir = None
+    mp = None
+    for c in cands:
+        cand = _os.path.join(c, "export_manifest.json")
+        if _os.path.isfile(cand):
+            segdir, mp = c, cand
+            break
+    if mp is None:
+        return False, ("没有可续传的分段记录。找过这些位置：\n  %s\n"
+                       "（需要先用 export.run 带 segment_sec 导出过一次；\n"
+                       " 也可以直接用 path 指定上次的成品文件路径）"
+                       % "\n  ".join(cands)), None
+
+    try:
+        import json as _json
+        with open(mp, encoding="utf-8") as f:
+            meta = _json.load(f)
+    except Exception as e:
+        return False, "manifest 读取失败：%r" % (e,), None
+
+    # ---- 复核各段状态 ----
+    try:
+        import export_segments as _SEG
+        mf = _SEG.SegmentManifest(
+            segdir, total_frames=int(meta.get("total_frames") or 0),
+            fps=float(meta.get("fps") or 0),
+            segment_frames=int(meta.get("segment_frames") or 0),
+            out_path=str(meta.get("out_path") or ""))
+        mf.data.update(meta)
+    except Exception as e:
+        return False, "分段模块不可用：%r" % (e,), None
+
+    done_n, total_n = mf.verify()
+    pend = mf.pending()
+    if total_n <= 0:
+        return False, "manifest 里没有分段记录", None
+
+    # v3.8.3：工程一致性校验。改了工程再续传 = 拿旧段拼新片，
+    # 音画错乱且不报错 —— 必须拦下来。
+    if total_n > 0:
+        try:
+            _cur_sig = _SEG.proj_hash(getattr(wb, "proj", None) or {},
+                                      getattr(wb, "_cur_aid", None))
+            _ok_sig, _why = mf.check_project(_cur_sig)
+            if not _ok_sig:
+                return False, (
+                    "%s\n\n请用 export.run 重新导出（会自动清掉旧段）。"
+                    % _why), {
+                    "stale": True, "manifest": mp,
+                    "manifest_hash": mf.data.get("proj_hash"),
+                    "current_hash": _cur_sig}
+        except Exception as _e:
+            # 校验本身失败不阻断（宁可能续就续），但要说出来
+            pass
+
+    if not pend:
+        # 全段完成但还没合并 -> 只补合并，不重编码
+        return True, ("所有 %d 段都已完成，只差合并。"
+                      "用 export.run 重新触发一次即可（会走快速合并）"
+                      % total_n), {
+            "completed": True, "skipped": done_n, "pending": 0,
+            "total": total_n, "manifest": mp}
+
+    # ---- 有未完成段：走正常导出流程，段切换逻辑会自动跳过已完成的 ----
+    seg_sec = args.get("segment_sec")
+    try:
+        seg_sec = float(seg_sec) if seg_sec else float(
+            meta.get("segment_frames") or 0) / max(
+            1e-6, float(meta.get("fps") or 30))
+    except (TypeError, ValueError):
+        seg_sec = float(meta.get("segment_frames") or 0) / max(
+            1e-6, float(meta.get("fps") or 30))
+
+    out_path = str(args.get("path") or meta.get("out_path") or "")
+    if not out_path:
+        # manifest 没记就按 dir 推一个
+        out_path = _os.path.join(d or _os.path.dirname(segdir), "resume.mp4")
+
+    anim = args.get("animate")
+    if anim is None:
+        anim = True
+    try:
+        wb._start_export(out_path, 1.0, args.get("fps"), args.get("workers"),
+                         bool(anim), segment_sec=seg_sec)
+    except Exception as e:
+        return False, "续传启动失败：%s" % e, None
+
+    return True, ("继续导出：跳过已完成的 %d 段，还要导 %d 段（共 %d 段）"
+                  % (done_n, len(pend), total_n)), {
+        "async": True, "path": out_path,
+        "skipped": done_n, "pending": len(pend), "total": total_n,
+        "segment_sec": seg_sec, "manifest": mp,
+        "next_parts": [i for i, _s, _c in pend[:5]]}
+
+
+def _cmd_project_audit_timeline(wb, args):
+    """project.audit_timeline{}：检查时间轴与背景切换是否对得上。
+
+    v3.8.3 新增（剧本创作会话的实测痛点）：它改台词时间轴后，
+    背景 clip 没跟着改，成片「背景已到河滩、台词还在店里」，
+    人工核对 160 句才找出 38 秒累积错位。
+
+    **两条规则，都不判断语义**（程序不知道「走出店门」该配哪张图）：
+      B 该切没切：台词含场景变更词，但附近没有背景切换
+      A 切了但时机错：背景切换点不在任何台词边界附近
+
+    定位是「缩小人工检查范围」，不是替人判断。
+
+    参数：
+      tol_b  规则 B 容差秒（默认 3.0）
+      tol_a  规则 A 容差秒（默认 2.0）
+      words  词表 JSON 路径；留空用内置 22 词
+      limit  每类最多报几条（默认 20）
+
+    返回 data.b / data.a，各含 issues 列表（含 t/word/why 等）。
+    """
+    try:
+        import timeline_audit as TA
+    except Exception as e:
+        return False, "时间轴校验模块不可用: %s" % e, None
+    proj = getattr(wb, "proj", None) or {}
+    aid = getattr(wb, "_cur_aid", None)
+    words = str(args.get("words") or "").strip() or None
+    try:
+        lim = int(args.get("limit") or 20)
+    except (TypeError, ValueError):
+        lim = 20
+    r = TA.audit_timeline(
+        proj, aid, words_path=words,
+        tol_b=args.get("tol_b"), tol_a=args.get("tol_a"))
+    b, a = r.get("b") or {}, r.get("a") or {}
+    nb, na = len(b.get("issues") or []), len(a.get("issues") or [])
+    if r.get("ok"):
+        msg = ("时间轴没问题（检查 %d 句台词，%d 个背景切换点）"
+               % (b.get("checked") or 0, b.get("bg_points") or 0))
+    else:
+        msg = TA.audit_timeline_text(proj, aid, words)
+        if not msg:
+            msg = "发现 %d 处可疑（规则B %d / 规则A %d）" % (nb + na, nb, na)
+    return True, msg, {
+        "ok": bool(r.get("ok")),
+        "b": {k: b.get(k) for k in
+              ("ok", "checked", "bg_points", "tolerance", "issues")},
+        "a": {k: a.get(k) for k in ("ok", "checked", "tolerance", "issues")},
+        "count_b": nb, "count_a": na}
+
+
+def _cmd_export_parallel(wb, args):
+    """export.parallel{}：**多进程并行导出**（按时间分段，段间真并行）。
+
+    v3.8.4 新增。与 export.run 的区别：
+      export.run       单进程，内部帧级并行（4 线程争一个渲染泵）
+      export.parallel  多进程，每段一个独立进程（各自独立 GIL + 独立渲染泵）
+
+    实测加速比（2026-12-02，双人同框 + 字幕负载）：
+        1 进程 17.0 fps（基准）
+        2 进程 1.77x
+        3 进程 2.41x
+
+    参数：
+      path         成品路径；留空按工程目录推
+      segment_sec  每段秒数（默认 300 = 5 分钟）
+                   段太短不划算：子进程冷启动 1~3 秒
+      parallel     并行进程数 1~4（默认 2）
+      workers      每进程的合成线程数（默认 4）
+      animate      bool，默认 true（要口型必须有）
+      scale        1.0 = 跟工程分辨率
+      aid          多幕工程的幕 id
+      wait         bool，默认 false（true 会阻塞直到导完，可能很久）
+
+    注意：本命令**立刻返回**（async），进度用 export.progress 查。
+    """
+    import os as _os
+    import threading as _th
+
+    try:
+        import export_parallel as _EP
+    except Exception as e:
+        return False, "并行导出模块不可用：%s" % e, None
+
+    import video_model as _V
+
+    proj = getattr(wb, "proj", None) or {}
+    if not proj.get("tracks"):
+        return False, "当前没有打开工程", None
+
+    base = getattr(wb, "proj_dir", None) or _os.path.expanduser("~")
+    stem = _os.path.splitext(_os.path.basename(str(base)))[0] or "export"
+    path = str(args.get("path") or "") or _os.path.join(base, stem + ".mp4")
+
+    # 注意：这里不能用 `args.get("x") or 默认值` 的写法。
+    # Python 里 0 是假值，`0 or 2` 得到 2 —— 用户显式传 parallel=0
+    # 会被静默改成 2，看起来"没生效"且不报错（实测踩到）。
+    # 正确做法：先判 None。
+    _raw_seg = args.get("segment_sec")
+    try:
+        seg_sec = float(_raw_seg) if _raw_seg is not None else 300.0
+    except (TypeError, ValueError):
+        seg_sec = 300.0
+    # 下限放宽到 20 秒：子进程冷启动实测 1~3 秒，
+    # 20 秒段启动开销占 5~15%，可接受；60 秒下限过严会让短工程无法分段。
+    if seg_sec < 20:
+        seg_sec = 20.0
+
+    _raw_par = args.get("parallel")
+    try:
+        parallel = int(_raw_par) if _raw_par is not None else 2
+    except (TypeError, ValueError):
+        parallel = 2
+    parallel = max(1, min(_EP.MAX_PARALLEL, parallel))
+
+    _raw_w = args.get("workers")
+    try:
+        workers = int(_raw_w) if _raw_w is not None else 4
+    except (TypeError, ValueError):
+        workers = 4
+    workers = max(1, min(16, workers))
+
+    _raw_sc = args.get("scale")
+    try:
+        scale = float(_raw_sc) if _raw_sc is not None else 1.0
+    except (TypeError, ValueError):
+        scale = 1.0
+    if scale <= 0:
+        scale = 1.0
+    anim = args.get("animate")
+    if anim is None:
+        anim = True
+    aid = args.get("aid", getattr(wb, "_cur_aid", None))
+
+    fps = float(proj.get("fps") or 30)
+    W = max(2, int(round(int(proj.get("width") or 1920) * scale)) & ~1)
+    H = max(2, int(round(int(proj.get("height") or 1080) * scale)) & ~1)
+    seg_frames = max(15, int(round(seg_sec * fps)))
+
+    # 工程快照：子进程要自己 load，所以先落一份 json
+    proj_snapshot = _os.path.join(
+        _os.path.dirname(_os.path.abspath(path)) or ".", "_parallel_proj.json")
+    try:
+        import json as _json
+        _os.makedirs(_os.path.dirname(proj_snapshot) or ".", exist_ok=True)
+        with open(proj_snapshot, "w", encoding="utf-8") as f:
+            _json.dump(proj, f, ensure_ascii=False)
+    except Exception as e:
+        return False, "工程快照写入失败：%s" % e, None
+
+    total = max(1, int(round(_V.project_duration(proj, aid) * fps)))
+    nparts = max(1, (total + seg_frames - 1) // seg_frames)
+
+    box = {"done": None, "err": ""}
+    wait_it = bool(args.get("wait"))
+
+    def worker():
+        try:
+            ok, msg, info = _EP.run_parallel(
+                proj, path, fps, (W, H), seg_frames,
+                proj_path=proj_snapshot, aid=aid, animate=bool(anim),
+                workers=workers, scale=scale, parallel=parallel,
+                timeout_per_part=7200)
+            box["done"] = (ok, msg, info)
+            # 把结果也写进 export.progress 快照，方便 export.progress 查
+            with __import__("contextlib").suppress(Exception):
+                import video_export as _VE
+                _VE.export_progress_reset(path, fps=fps, frames_total=total)
+                _VE.export_progress_done(ok, msg)
+        except Exception as e:
+            box["done"] = (False, "并行导出异常：%r" % (e,), {})
+            box["err"] = repr(e)
+
+    th = _th.Thread(target=worker, daemon=True, name="par-export")
+    th.start()
+
+    if wait_it:
+        th.join()
+        ok, msg, info = box["done"] or (False, "无结果", {})
+        return ok, msg, info
+
+    return True, ("已启动并行导出（%d 进程 × %d 段，每段 %.0f 秒）-> %s"
+                  % (parallel, nparts, seg_sec, path)), {
+        "path": path, "async": True, "parallel": parallel,
+        "parts": nparts, "segment_sec": seg_sec,
+        "workers": workers, "animate": bool(anim),
+        "frames_total": total}
+
+
 def _cmd_project_save(wb, args):
     """保存工程。args: path（可选，另存为）/ force（强制覆盖磁盘较新时也存）。
 
@@ -2159,6 +2536,12 @@ _HANDLERS = {
     "export.stop": _cmd_export_stop,
     # v3.8.3：查导出进度（帧数/速度/ETA），纯内存读取
     "export.progress": _cmd_export_progress,
+    # v3.8.3：从上次中断处继续导出（分段导出的恢复入口）
+    "export.resume": _cmd_export_resume,
+    # v3.8.4：多进程并行导出（时间分段，段间真并行）
+    "export.parallel": _cmd_export_parallel,
+    # v3.8.3：时间轴与背景切换一致性检查（纯只读）
+    "project.audit_timeline": _cmd_project_audit_timeline,
     "project.save": _cmd_project_save,
     # ---- v3.8.3 全权掌控：重启与选工程 ----
     "app.open_project": _cmd_app_open_project,

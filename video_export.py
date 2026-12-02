@@ -992,6 +992,117 @@ def frame_error_summary(limit=3):
                (head.get("err") or "")[:100]))
 
 
+# ================= v3.8.3 占位卡检测 =================
+#
+# 剧本创作会话实测发现的问题：导出后人物是**灰色剪影**，
+# 但一点错都不报 —— 因为占位卡不是异常，它是一张正常返回的图。
+# 他们靠人工放大看缩略图才发现「只有 19 种颜色，真实立绘不可能这么少」。
+#
+# 这个判据很好用，落成代码：
+#   立绘源返回的图，若唯一颜色数低于阈值 -> 记一条告警「疑似剪影占位卡」
+#
+# 为什么用颜色数而不是别的：
+#   · 占位卡是两色灰（填充 212,215,220 + 描边 148,153,162）加抗锯齿渐变
+#     实测 19~87 色；真实 L2D 立绘实测 3 万+ 色，差两个数量级，阈值极易分。
+#   · 比"检测是否等于占位卡数组"更稳：占位卡按模型尺寸生成，尺寸不同的
+#     两张卡内容也不同，没法直接比对。
+#   · 计算成本：np.unique 在 RGBA 上较慢，这里抽样 + 只数 RGB 三元组，
+#     单帧 < 1ms，且只在切 clip 时查一次（不是逐帧）。
+_PLACEHOLDER_WARN = {}
+_PH_LOCK = threading.Lock()
+PH_COLOR_THRESHOLD = 50          # 低于此值判为疑似占位卡
+# alpha 覆盖率下限（v3.8.3，剧本创作会话提醒后加）。
+# 为什么必须有：几乎空白但非全透明的帧，颜色数也极少（实测 1% 覆盖
+# 的单色帧只有 1 种颜色），不加这个前提会把「人物刚进场/刚退场、
+# 只剩一点点边缘」的帧误判成占位卡。
+# 真实剪影卡的覆盖实测 28.7%，立绘类似，取 5% 既能挡住稀疏帧，
+# 又不会漏掉真正的人形剪影。
+PH_MIN_ALPHA_COVER = 0.05
+
+
+def _looks_like_placeholder(img):
+    """判断一张 RGBA 图是否疑似剪影占位卡（颜色数过少）。
+
+    两道判据缺一不可：
+      ① alpha 非零覆盖率 >= PH_MIN_ALPHA_COVER（5%）
+         —— 挡住「几乎空白但非全透明」的稀疏帧（实测 1~2% 覆盖的
+            单色帧只有 1 种颜色，会被误判）
+      ② 唯一 RGB 颜色数 < PH_COLOR_THRESHOLD（50）
+         —— 真实剪影卡实测 18~19 色，真实立绘 3 万+ 色
+
+    v3.8.3 性能优化（实测：14.153ms -> 2.184ms，快 6.5 倍）：
+      · 整图粗抽样（::3,::3）：颜色数统计不需要原分辨率。
+        实测剪影卡抽样后仍 2 色、立绘仍 49847 色，判定不变。
+      · 打包成 24 位单整数再 unique：np.unique(axis=0) 要排序二维行，
+        很慢；打成一维整数后是一次普通排序，快一个数量级。
+    为什么值得优化：它原先对单帧渲染（75ms）占 20%，虽然只在切 clip
+    时调用，但场景切换多的工程会明显拖慢导出。
+    """
+    try:
+        import numpy as _np
+        if img is None or getattr(img, "size", 0) == 0:
+            return False
+        if getattr(img, "ndim", 0) != 3 or img.shape[2] < 4:
+            return False
+        # ① 整图粗抽样（1/9 工作量，颜色数统计不受影响）
+        sub = img[::3, ::3]
+        a = sub[..., 3]
+        mask = a > 8
+        n = int(mask.sum())
+        if n < 8:                       # 抽样后阈值同比降低（原 64 / 9 ≈ 7）
+            return False
+        # ② 覆盖率门槛：稀疏帧不算（避免误报）
+        total = int(a.size) or 1
+        if n / float(total) < PH_MIN_ALPHA_COVER:
+            return False
+        rgb = sub[..., :3][mask].astype(_np.uint32)
+        if len(rgb) > 20000:
+            step = len(rgb) // 20000 + 1
+            rgb = rgb[::step]
+        # ③ 打包成 24 位单整数 -> 一维 unique（比 axis=0 快得多）
+        packed = (rgb[:, 0] << 16) | (rgb[:, 1] << 8) | rgb[:, 2]
+        return len(_np.unique(packed)) < PH_COLOR_THRESHOLD
+    except Exception:
+        return False
+
+
+def placeholder_note(clip, src_path=""):
+    """记录一条「疑似占位卡」告警（同 clip 只记一次）。"""
+    try:
+        cid = str((clip or {}).get("id") or "")
+        with _PH_LOCK:
+            if cid in _PLACEHOLDER_WARN:
+                return
+            if len(_PLACEHOLDER_WARN) >= 32:
+                return
+            key = os.path.basename(str(src_path or "")) or "?"
+            _PLACEHOLDER_WARN[cid] = key
+    except Exception:
+        pass
+
+
+def placeholder_warnings():
+    """当前累计的疑似占位卡 clip 列表 [(clip_id, 素材名)]。"""
+    with _PH_LOCK:
+        return sorted(_PLACEHOLDER_WARN.items())
+
+
+def placeholder_reset():
+    with _PH_LOCK:
+        _PLACEHOLDER_WARN.clear()
+
+
+def placeholder_summary(limit=3):
+    """给 done 消息用的摘要；没有疑似占位卡返回 ""。"""
+    rows = placeholder_warnings()
+    if not rows:
+        return ""
+    names = "、".join(r[1] for r in rows[:limit])
+    more = "" if len(rows) <= limit else " 等 %d 个" % len(rows)
+    return ("%d 个立绘疑似剪影占位卡（%s%s）—— 多见于渲染泵未启动或素材缺失"
+            % (len(rows), names, more))
+
+
 def _parse_effect_cmd(cmd):
     """`setTransform:{json} -target=xx -duration=N` → (target, params)；非法 None。"""
     key = str(cmd or "")
@@ -1732,14 +1843,71 @@ def _paste_cache_clear():
 # 现在按「显式 > 随程序 > 系统 > 已知位置」解析，任何一处命中即可，
 # 外部脚本一律调 ffmpeg_path() 拿路径，不要再自己拼。
 _HERE = os.path.dirname(os.path.abspath(__file__))
+
+# 打包进来的完整版 ffmpeg（v3.8.3）。
+# 来源：从本机剪映安装目录提取的最小依赖集（9 个文件 / 34 MB）。
+# 为什么要它：原来借用的 Vocal2Midi 里那个是 --disable-everything 精简构建，
+#   muxer 只有 f32le/ipod/mov/wav，**没有 concat demuxer、没有视频编解码器**。
+#   而分段导出的关键就是 concat；预览/转码也需要视频编解码。
+# 实测 A/B 对照：同样的 mux 流程，产物大小比 0.996、帧数一致，可安全替代；
+#   额外获得 concat + h264_nvenc/h264_mf/mpeg4 三个编码器 + h264 解码。
+# 缺 libvecrptor.dll 会 0xC0000135 起不来（实测），所以那 9 个文件要一起带。
+FFMPEG_FULL_DIR = os.path.join(_HERE, "tools", "ffmpeg")
+FFMPEG_FULL = os.path.join(FFMPEG_FULL_DIR, "ffmpeg.exe")
+
 FFMPEG_CANDIDATES = [
-    os.path.join(_HERE, "ffmpeg.exe"),          # 随程序分发（首选）
+    FFMPEG_FULL,                                # 随程序分发的完整版（首选）
+    os.path.join(_HERE, "ffmpeg.exe"),
     os.path.join(_HERE, "tools", "ffmpeg.exe"),
     os.path.join(_HERE, ".runtime", "ffmpeg.exe"),
     r"C:\ffmpeg\bin\ffmpeg.exe",
     r"D:\ffmpeg\bin\ffmpeg.exe",
     r"D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe",   # 遗留借用（保留兜底）
 ]
+
+
+def ffmpeg_has(capability):
+    """探测某个 ffmpeg 是否具备某能力（供调用方决定走哪条路）。
+
+    capability:
+      "concat"   -> 有 concat demuxer（分段拼接必需）
+      "encode"   -> 有任意视频编码器（重编码/转码必需）
+    结果按 (路径) 缓存，避免反复起进程。
+    """
+    import shutil as _sh
+    ff = ffmpeg_path()
+    if not ff:
+        return False
+    key = (ff, capability)
+    hit = _FF_CAP_CACHE.get(key)
+    if hit is not None:
+        return hit
+    flag = "-demuxers" if capability == "concat" else "-encoders"
+    needle = "concat" if capability == "concat" else None
+    ok = False
+    try:
+        import subprocess as _sp
+        p = _sp.run([ff, "-hide_banner", flag], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=30,
+                    creationflags=0x08000000)
+        txt = (p.stdout or "") + (p.stderr or "")
+        if capability == "concat":
+            ok = "concat" in txt
+        else:
+            # 有任意「V.....」行且不是表头，就算有视频编码器
+            for line in txt.splitlines():
+                s = line.strip()
+                if s.startswith("V") and "=" not in s[:3] \
+                        and len(s.split()) >= 2:
+                    ok = True
+                    break
+    except Exception:
+        ok = False
+    _FF_CAP_CACHE[key] = ok
+    return ok
+
+
+_FF_CAP_CACHE = {}
 
 
 def _which(name):
@@ -2906,7 +3074,11 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 continue
             if img is None or img.size == 0: continue
             _lay0 = V.layout_at(clip)
-            if _cam0 and str(tr.get("name") or "").startswith("FIG"):
+            _is_fig0 = str(tr.get("name") or "").startswith("FIG")
+            if _is_fig0 and _looks_like_placeholder(img):
+                # v3.8.3：无滤镜路径也要查占位卡（大多数工程走这条）
+                placeholder_note(clip, (clip.get("source") or {}).get("path"))
+            if _cam0 and _is_fig0:
                 _lay0 = _camera_lift(_cam0, _lay0, W, H)
             paste_layer(canvas, img, _lay0)
     else:
@@ -2961,6 +3133,13 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # v3.7.12：立绘**不做任何过渡**（用户明确要求），帧直出。
                 # 原来曾计划在写循环里做 clip 边界交叉淡入，已整体移除 ——
                 # 整帧混合会把切点前的旧表情混进新帧（表情残留的根源）。
+                # v3.8.3：顺手查一眼是不是剪影占位卡。
+                # 占位卡**不是异常**（它正常返回一张图），所以取帧失败
+                # 留痕抓不到；只能靠「颜色数少得离谱」识别。同 clip 只查
+                # 一次（placeholder_note 内部去重），成本可忽略。
+                if _looks_like_placeholder(img):
+                    placeholder_note(clip, (clip.get("source") or {}).get(
+                        "path"))
                 fig_jobs.append((img, lay,
                                  bool(getattr(src, "is_static", False))))
             else: main_jobs.append((img, lay))
@@ -3895,10 +4074,20 @@ try:
 
         def __init__(self, proj, out_path, preview_scale=1.0, fps=None,
                      quality=None, workers=None, l2d_animate=None, parent=None,
-                     codec=None, aid=None):
+                     codec=None, aid=None, segment_sec=None):
             super().__init__(parent)
             self.proj = proj
             self.path = out_path
+            # v3.8.3 分段导出：>0 时按 N 秒一段切片写到
+            # <out_dir>/_segments/，再合并。None/0 = 老行为（单文件直出）。
+            # 为什么加这个：剧本创作会话实测——17:55 的片子导 100 分钟，
+            # 导到 90% 出错只能从头再来（它上午已经因此废了 3 次）。
+            # 分段后失败只重跑坏段，降的是失败成本。
+            self.segment_sec = 0.0
+            with contextlib.suppress((TypeError, ValueError)):
+                s = float(segment_sec or 0.0)
+                if 10.0 <= s <= 3600.0:      # 少于 10 秒没意义
+                    self.segment_sec = s
             # v3.7.7 多幕：导出**当前幕**（与预览一致）。vid=None/单幕工程
             # 与旧版逐位一致；多幕工程原来恒按第一幕导出（时长、画面、
             # 混音全部取第一幕，且在第二幕点导出还是第一幕的画面）。
@@ -3945,7 +4134,22 @@ try:
             无 ffmpeg/正常/异常…），每个都要顺手更新进度快照。
             分散着写必然漏，一漏就是「跑完了但 export.progress 永远
             active」的僵尸态。集中到这一个函数，新出口只要走它就不会漏。
+
+            v3.8.3 补充：**告警拼接也放这里**。
+            原先我在「正常带音轨」那条路径末尾拼 frame_error / placeholder
+            摘要，结果无音频工程走的是上面的提前 return（`audio is None`
+            -> `_emit_done(True, self.path)` 直接返回），那段拼接压根
+            执行不到 —— 实测占位卡告警一条都没出来。放这里就不会漏。
             """
+            if ok:
+                with contextlib.suppress(Exception):
+                    _fe = frame_error_summary()
+                    if _fe:
+                        msg = "%s｜⚠ %s" % (msg, _fe)
+                with contextlib.suppress(Exception):
+                    _ph = placeholder_summary()
+                    if _ph:
+                        msg = "%s｜⚠ %s" % (msg, _ph)
             with contextlib.suppress(Exception):
                 export_progress_done(ok, msg)
             self.done.emit(ok, msg)
@@ -3967,6 +4171,7 @@ try:
             import cv2
             # v3.8.3：清掉上一次导出的取帧失败记录（每次导出独立统计）
             frame_error_reset()
+            placeholder_reset()
             # 封住 cv2 内部线程池：帧级并行时嵌套多线程互相争用（实测 6/8
             # 线程退化），单帧限 1 内部线程 + N 合成线程 = 甜点。
             cv2.setNumThreads(1)
@@ -4006,6 +4211,7 @@ try:
                 window = deque()
                 nxt = 0
                 written = 0
+                _prog_last_t = time.time()      # 上次进度刷新的时刻（见下方节流）
                 # v3.7.12：**立绘不做任何过渡动画**（用户明确要求）。
                 # 原来的「方案 A 立绘边界交叉淡入」（fig_blend_plan +
                 # blend_frame 整帧混合）已整体移除 —— 整帧混合会把切点前
@@ -4054,11 +4260,132 @@ try:
                     while pending:
                         _wait_one()
 
+                # ---- v3.8.3 分段导出的段切换器 ----
+                # 设计：**不重写主循环**，只在段边界处换一个 VideoWriter。
+                # 主循环原本 100+ 行（窗口/背压/编码线程/cancel），
+                # 为了分段去重写它风险太大；而「换 writer」是纯局部操作：
+                #   1) 先把残留编码任务写完（否则旧段会缺尾帧）
+                #   2) release 旧 writer
+                #   3) 新 writer 指向 partNNNN.mp4
+                #   4) 在 manifest 里标记上一段完成（崩溃也只丢当前段）
+                _seg_manifest = None
+                _seg_dir = None
+                _seg_idx = 0
+                _seg_written = 0          # 当前段已写帧数
+                _seg_target = 0           # 每段目标帧数
+
+                def _open_segment(idx):
+                    """开第 idx 段（1 基）。返回新的 VideoWriter 或 None。"""
+                    path = os.path.join(_seg_dir, "part%04d.mp4" % idx)
+                    w = cv2.VideoWriter(
+                        path, cv2.VideoWriter_fourcc(
+                            *_pick_video_codec(self.codec)), fps, (W, H))
+                    if not w.isOpened():
+                        w = cv2.VideoWriter(
+                            path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+                    return w if w.isOpened() else None
+
+                if self.segment_sec > 0:
+                    try:
+                        import export_segments as _SEG
+                        _seg_dir = os.path.join(
+                            os.path.dirname(os.path.abspath(self.path))
+                            or ".", "_segments")
+                        os.makedirs(_seg_dir, exist_ok=True)
+                        _seg_target = max(15, int(round(self.segment_sec * fps)))
+                        # 段数上限：防止用户设「1 秒一段」写出几十个文件
+                        if n // max(1, _seg_target) > _SEG.MAX_SEGMENTS:
+                            _seg_target = max(15, n // _SEG.MAX_SEGMENTS + 1)
+                        _seg_sig = _SEG.proj_hash(self.proj, self.aid)
+                        _seg_manifest = _SEG.SegmentManifest(
+                            _seg_dir, total_frames=n, fps=fps,
+                            segment_frames=_seg_target, out_path=self.path,
+                            proj_sig=_seg_sig)
+                        # 断点续传：读旧 manifest，校验各段，跳过已完成的
+                        _seg_manifest.load()
+                        # v3.8.3：**先校验工程指纹，再决定能不能复用旧段**。
+                        # 这一步必须在下面覆盖字段之前做 —— 否则旧指纹被
+                        # 新的盖掉，就永远比不出来了（等于没防）。
+                        _sig_ok, _sig_why = _seg_manifest.check_project(
+                            _seg_sig)
+                        if not _sig_ok:
+                            # 工程变了：旧段作废，全部重导。
+                            # 宁可从零开始，也不要拿旧画面拼新片 ——
+                            # 那种错音画不同步，而且看片之前发现不了。
+                            print("[分段] %s" % _sig_why)
+                            with contextlib.suppress(Exception):
+                                for _f in os.listdir(_seg_dir):
+                                    if _f.startswith("part") and \
+                                            _f.endswith(".mp4"):
+                                        os.remove(os.path.join(_seg_dir, _f))
+                            with contextlib.suppress(OSError):
+                                os.remove(_seg_manifest.path)
+                            _seg_manifest = _SEG.SegmentManifest(
+                                _seg_dir, total_frames=n, fps=fps,
+                                segment_frames=_seg_target,
+                                out_path=self.path, proj_sig=_seg_sig)
+                        _seg_manifest.data["total_frames"] = n
+                        _seg_manifest.data["fps"] = fps
+                        _seg_manifest.data["segment_frames"] = _seg_target
+                        _seg_manifest.data["proj_hash"] = _seg_sig
+                        _seg_manifest.plan()
+                        _done_n, _all_n = _seg_manifest.verify()
+                        if _done_n:
+                            print("[分段] 已有 %d/%d 段完成，跳过这些段"
+                                  % (_done_n, _all_n))
+                    except Exception as _e:
+                        # 分段初始化失败 -> 退回单文件直出，不阻断导出
+                        print("[分段] 初始化失败（%r），本次单文件直出" % (_e,))
+                        _seg_manifest = None
+
+                if _seg_manifest is not None:
+                    # 从「第一个未完成段」开始
+                    _pend = _seg_manifest.pending()
+                    if not _pend:
+                        # 全部段都已完成（上次导完但中断在合并前）
+                        # -> 直接把 written 推到末尾，跳过整个合成循环
+                        _seg_idx = 0
+                        _seg_target = 0
+                        _skip_to_frame = n
+                        with contextlib.suppress(OSError):
+                            if os.path.isfile(self.path):
+                                os.remove(self.path)
+                    else:
+                        _seg_idx = _pend[0][0]
+                        _seg_written = 0
+                        # 该段在整条时间轴上的起始帧号
+                        _part = (_seg_manifest.data.get("parts")
+                                 or {}).get(str(_seg_idx)) or {}
+                        _skip_to_frame = int(_part.get("start") or 0)
+                        with contextlib.suppress(OSError):
+                            if os.path.isfile(self.path):
+                                os.remove(self.path)
+                        vw = _open_segment(_seg_idx)
+                        if vw is None:
+                            self._emit_done(False, "无法创建分段编码器")
+                            return
+                else:
+                    _skip_to_frame = 0
+
+                # v3.8.3 断点续传：把已完成的帧「合成但不写」
+                # 为什么不直接 written = _skip_to_frame 就开工：
+                #   · written 同时是「已写帧数」，直接跳会让最终帧数统计错
+                #   · 而且后面的进度/背压都以 written 为准
+                # 所以这里单独用 _skip_left 计数，前 N 帧照常合成（泵的状态
+                # 需要连续推进，跳过会让动作/口型对不上），只是不写编码器。
+                _skip_left = int(_skip_to_frame or 0)
+                if _skip_left:
+                    print("[分段] 续传：跳过前 %d 帧（已完成的段），"
+                          "从第 %d 段继续" % (_skip_left, _seg_idx))
+
                 while written < n:
                     if self._cancel:
                         pool.shutdown(wait=False, cancel_futures=True)
                         enc_pool.shutdown(wait=False, cancel_futures=True)
                         vw.release()
+                        if _seg_manifest is not None:
+                            with contextlib.suppress(Exception):
+                                _seg_manifest.save()
                         self._emit_done(False, "已取消")
                         return
                     while nxt < n and len(window) < nw * 2:
@@ -4071,6 +4398,15 @@ try:
                                            interpolation=cv2.INTER_AREA)
                     # v3.7.12：立绘帧直出，不做任何混合（见上方注释）
                     prev_out = frame
+                    # v3.8.3 断点续传：已完成的段不重写，只推进合成
+                    # （合成照常做，是为了让泵/L2D 相位连续，否则动作会
+                    #   从错误的状态开始，接缝处姿态跳变）
+                    if _skip_left > 0:
+                        _skip_left -= 1
+                        written += 1
+                        if written % max(1, min(n // 20, 200)) == 0:
+                            export_progress_update(written)
+                        continue
                     # 编码线程写盘；写循环不阻塞在上面
                     pending.append(enc_pool.submit(
                         vw.write, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)))
@@ -4078,6 +4414,26 @@ try:
                     while len(pending) >= _PEND_MAX:
                         _wait_one()
                     written += 1
+                    # v3.8.3 分段：当前段写满 -> 收尾本段、开下一段
+                    if _seg_manifest is not None and _seg_target > 0:
+                        _seg_written += 1
+                        if _seg_written >= _seg_target and written < n:
+                            # 必须先把本段的编码任务写完，否则段尾缺帧
+                            _flush_encoder()
+                            vw.release()
+                            with contextlib.suppress(Exception):
+                                _seg_manifest.mark_done(_seg_idx, _seg_written)
+                            _seg_idx += 1
+                            _seg_written = 0
+                            vw = _open_segment(_seg_idx)
+                            if vw is None:
+                                pool.shutdown(wait=False, cancel_futures=True)
+                                enc_pool.shutdown(wait=False,
+                                                  cancel_futures=True)
+                                self._emit_done(
+                                    False, "第 %d 段无法创建编码器"
+                                    % _seg_idx)
+                                return
                     # v3.8.3：进度更新阈值。
                     # 原来只有 `written % max(1, n//50) == 0`：
                     #   · n<50 时 n//50=0 -> max(1,0)=1 -> 每帧都发（浪费）
@@ -4086,7 +4442,19 @@ try:
                     # 改成「按帧数节流 + 保证至少每 10% 更新一次」，
                     # 短工程也能采到中间值（剧本创作会话要看 ETA）。
                     _step = max(1, min(n // 20, 200))     # 至多 200 帧一次
-                    if written % _step == 0 or written == n:
+                    # v3.8.3：**节流不能只按帧数**。
+                    # 纯按帧数在某些情况下会造成「假死」观感：
+                    #   32270 帧 -> step=200 帧，慢速时 4.8 fps 要 **42 秒**
+                    #   才更新一次。而剧本创作会话每 10 分钟轮询一次，
+                    #   若恰好落在两次更新之间，会连续读到同一个
+                    #   frames_done，误判成「卡死了」。
+                    #   （实测踩到：我 5 秒采样 6 次全是 13600，
+                    #    但文件其实一直在长、CPU 也在满负荷。）
+                    # 所以加时间维度：距上次更新超过 3 秒就强制刷新一次。
+                    _now = time.time()
+                    if (written % _step == 0 or written == n
+                            or (_now - _prog_last_t) >= 3.0):
+                        _prog_last_t = _now
                         self.progress.emit(int(written / n * 80))
                         export_progress_update(written)
                 _flush_encoder()
@@ -4094,6 +4462,46 @@ try:
                 enc_pool.shutdown(wait=True)
                 written_real = written
                 vw.release()
+
+                # ---- v3.8.3 分段：收尾最后一段 + 合并 ----
+                # 注意条件不能是 `_seg_idx > 0`：全部段都已完成（上次导完
+                # 但中断在合并前）时 _seg_idx 被判为 0，那样会跳过合并，
+                # 用户拿到的是「段都在、成品没生成」的半截状态（实测踩到）。
+                if _seg_manifest is not None:
+                    if _seg_idx > 0:
+                        with contextlib.suppress(Exception):
+                            _seg_manifest.mark_done(_seg_idx, _seg_written)
+                    # 编码到这里已完成；合并 + 加音轨交给 merge_parts
+                    # （音频**整条混一次**，不参与分段 —— 这样配音永远不会
+                    #   在句子中间被切断，且断点续传时音频不用重算）
+                    export_progress_set_stage("merging")
+                    try:
+                        _audio = mix_audio(self.proj, 44100, self.aid)
+                        _wavp = None
+                        if _audio is not None and np.any(_audio):
+                            _wavp = tempfile.mktemp(suffix=".wav")
+                            write_wav(_wavp, _audio)
+                        import export_segments as _SEG2
+                        _okm, _msgm, _infom = _SEG2.merge_parts(
+                            _seg_dir, self.path, fps, (W, H),
+                            manifest=_seg_manifest, audio_path=_wavp,
+                            on_progress=lambda d, t: export_progress_update(
+                                min(d, n)))
+                        if _wavp:
+                            with contextlib.suppress(OSError):
+                                os.remove(_wavp)
+                        if not _okm:
+                            self._emit_done(False, "分段合并失败：%s" % _msgm)
+                            return
+                        _seg_manifest.set_merged(True)
+                        self._emit_done(
+                            True, "%s %s（分 %d 段合并）"
+                            % (self.path, _msgm,
+                               len(_seg_manifest.data.get("parts") or {})))
+                        return
+                    except Exception as _e:
+                        self._emit_done(False, "分段合并异常：%r" % (_e,))
+                        return
                 # v3.8.1：编码失败必须**明确报出来**，不能静默出半截片。
                 # 原来这里什么都不查，用户拿到 397 秒的成片还以为导出成功了。
                 if enc_err:
@@ -4179,10 +4587,8 @@ try:
                            ("（%s）" % _tail if _tail else ""))
                 for p in (wavp, finalp):
                     with contextlib.suppress(OSError): os.remove(p)
-                # v3.8.3：取帧失败要随结果报出来（"失败可以不阻断，但不能不留痕"）
-                _fe = frame_error_summary()
-                if _fe:
-                    msg = "%s｜⚠ %s" % (msg, _fe)
+                # 告警拼接统一在 _emit_done 里做（见其 docstring）——
+                # 这里不能再拼一次，否则正常路径会重复两条
                 self._emit_done(True, "%s %s" % (self.path, msg))
             except Exception as e:
                 self._emit_done(False, "导出异常: %r" % e)

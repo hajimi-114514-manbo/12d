@@ -2368,18 +2368,42 @@ class VideoWorkbench(QWidget):
             return False
 
     def _audit_presets_toast(self):
-        """保存后提示「动作/表情键无效」（v3.8.3）。纯提示，不改数据。"""
+        """保存后体检：动作/表情键是否有效 + 时间轴与背景是否对得上。
+
+        v3.8.3。纯提示，不改数据、不阻断保存。
+
+        为什么合在一起做：这两类问题的性质相同 —— **数据合法但内容会错**。
+        保存不会失败、导出不会报错，只有看片才发现（立绘不动 / 背景错位）。
+        所以都在保存后主动提示一次。
+
+        时间轴校验的定位（剧本创作会话原话）：
+        「帮我缩小检查范围，不是完全替代判断。
+          能把需要人工看的从 160 句缩到 5 句就够用了。」
+        所以这里只报数量与前几处，不做任何自动修正。
+        """
         try:
             import video_model as _V
             txt = _V.audit_presets_text(
                 self.proj, getattr(self, "_cur_aid", None))
-            if not txt:
-                return
-            TOAST.toast_warn(
-                self, "有动作/表情键无效",
-                txt + "\n（不会影响保存，但这些键渲染时会被忽略；"
-                      "用 catalog.get 查可用键名）",
-                duration=7000)
+            if txt:
+                TOAST.toast_warn(
+                    self, "有动作/表情键无效",
+                    txt + "\n（不会影响保存，但这些键渲染时会被忽略；"
+                          "用 catalog.get 查可用键名）",
+                    duration=7000)
+        except Exception:
+            pass
+        # 时间轴 vs 背景
+        try:
+            import timeline_audit as _TA
+            t2 = _TA.audit_timeline_text(
+                self.proj, getattr(self, "_cur_aid", None))
+            if t2:
+                TOAST.toast_warn(
+                    self, "时间轴与背景可能不同步",
+                    t2 + "\n（只是提示，不影响保存；"
+                          "用 project.audit_timeline 看完整清单）",
+                    duration=8000)
         except Exception:
             pass
 
@@ -6091,7 +6115,7 @@ class VideoWorkbench(QWidget):
             TOAST.toast_warn(self, "未导出", msg, duration=5000)
 
     def _start_export(self, path, scale, fps=None, workers=None, animate=None,
-                      codec=None):
+                      codec=None, segment_sec=0.0):
         self.stop_play()
         self.act_export.setEnabled(False)
         # v3.5.11：L2D 立绘预渲染（**必须在主线程做**——渲染依赖
@@ -6181,6 +6205,17 @@ class VideoWorkbench(QWidget):
                                  "渲染泵异常（%s），本次导出改用定格立绘"
                                  "（口型不可用）" % str(e)[:80],
                                  duration=5000)
+        else:
+            # v3.8.3：**不依赖泵的全局残留状态**。
+            # 原来 animate 为假时这里什么都不做，`enabled` 保持上一次的值 ——
+            # 于是「这次导出有没有立绘」取决于之前谁把它设成了什么。
+            # 剧本创作会话实测踩到：同进程两次导出，08:19 有立绘、
+            # 10:29 全是剪影，肉眼看像"碰运气"。
+            # 现在显式关掉，每次导出结果都是确定的。
+            self._export_animate = False
+            with contextlib.suppress(Exception):
+                import l2d_pump as LPM
+                LPM.pump().configure(False)
         # v3.5.8：导出进度计时（滑动平均估速 -> 剩余时间）
         self._export_t0 = time.monotonic()
         self._export_last_t = self._export_t0
@@ -6191,7 +6226,8 @@ class VideoWorkbench(QWidget):
                                                    l2d_animate=self._export_animate,
                                                    codec=codec,
                                                    aid=getattr(self, "_cur_aid", None),
-                                                   parent=self)
+                                                   parent=self,
+                                                   segment_sec=segment_sec)
         self._export_worker.progress.connect(self._export_progress)
         self._export_worker.done.connect(self._export_done)
         self._export_worker.start()

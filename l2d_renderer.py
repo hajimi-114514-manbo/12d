@@ -980,7 +980,19 @@ class L2DRenderer(object):
         return self._decode_dataurl(url)
 
     def _decode_dataurl(self, url):
-        """data:image/png;base64,... -> RGBA uint8（失败 None）。"""
+        """data:image/png;base64,... -> RGBA uint8（失败 None）。
+
+        v3.8.3 解码器选型（实测 720x624 bbox PNG，40 次平均）：
+            PIL (Image.open)      6.258 ms   <- 原来用的
+            imagecodecs (spng)    2.798 ms   <- 现在优先
+            cv2.imdecode          5.053 ms
+        spng 比 PIL 快 **55%**（省 3.46 ms/帧），逐像素与 PIL 完全一致。
+        相对整帧 18.7 ms 的开销，这一项省 3.46 ms 约等于总时长的 18%，
+        是几乎零风险的改动（纯解码器替换，不涉及异步/调度）。
+
+        为什么 PIL 作为兜底：imagecodecs 是新增依赖，打包到别人机器上
+        可能没装。缺了就自动退回 PIL，行为与旧版一致，不影响可用性。
+        """
         import base64
         if not isinstance(url, str) or not url.startswith("data:image/png"):
             self._last_err = "toDataURL unavailable"
@@ -990,6 +1002,30 @@ class L2DRenderer(object):
         except Exception as e:
             self._last_err = "b64: %r" % (e,)
             return None
+
+        # ① 首选 imagecodecs 的 spng（快 55%，逐像素等价）
+        try:
+            import imagecodecs
+            arr = imagecodecs.png_decode(raw)
+            if arr is not None and getattr(arr, "size", 0):
+                arr = np.asarray(arr)
+                if arr.ndim == 3 and arr.shape[2] == 3:
+                    arr = np.dstack(
+                        [arr, np.full(arr.shape[:2], 255, np.uint8)])
+                elif arr.ndim == 2:
+                    # 灰度 PNG：补成 RGBA（立绘不会走到这里，防御性处理）
+                    g = np.ascontiguousarray(arr)
+                    arr = np.dstack([g, g, g,
+                                     np.full(g.shape, 255, np.uint8)])
+                return np.ascontiguousarray(arr)
+        except ImportError:
+            pass                         # 没装 -> 走 PIL
+        except Exception as e:
+            # 装了但解这张图失败（坏流/不支持的特性）-> 也退 PIL，
+            # 不能因为快路径异常就整帧丢
+            self._last_err = "spng: %r" % (e,)
+
+        # ② 兜底 PIL（原路径，逐位一致）
         try:
             from PIL import Image
             import io as _io

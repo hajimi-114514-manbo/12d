@@ -390,11 +390,55 @@ class L2DAnimPump(object):
         # 定格（不再排队）。
         deadline = time.monotonic() + timeout
         beat0 = self._beats
-        while not job.done.wait(STARVE_CHECK_S):
-            if self._beats != beat0:
-                beat0 = self._beats          # 泵活着，继续等（正常慢渲染）
+        # ---------------- v3.8.5 修复「子进程导出永远 starvation」----------------
+        #
+        # 剧本创作会话实测发现的严重 bug：
+        #   并行导出的子进程里，主线程在同步 for 循环里跑 compose_frame，
+        #   request() 到这里用 job.done.wait(3.0) 阻塞 —— 而 job.done 是
+        #   threading.Event，**阻塞的是整个主线程**，QTimer 根本没机会触发。
+        #   于是第一次就等满 3 秒 -> _beats 没前进 -> 判 starved ->
+        #   后续所有 request 直接 return None（见上方守卫）。
+        #
+        #   后果极隐蔽：子进程照样输出完整帧数/时长，色数也正常
+        #   （定格图本身就是真立绘），但**动作/口型全没有**，
+        #   而且速度假快（跳过了每帧 38ms 的渲染）。
+        #
+        # 修法：等待期间交替让 Qt 事件循环转一下，QTimer 才有机会触发、
+        #   _tick 才能递增 _beats。判定语义保持不变：
+        #   每 STARVE_CHECK_S 秒看一次心跳，没前进才判饿死。
+        def _spin_qt(chunk=0.02):
+            """让 Qt 事件循环转 chunk 秒。返回 False 表示没有可用的 Qt。"""
+            try:
+                from PySide6.QtWidgets import QApplication
+                from PySide6.QtCore import QEventLoop, QTimer as _QT
+                if QApplication.instance() is None:
+                    return False
+            except Exception:
+                return False
+            loop = QEventLoop()
+            _QT.singleShot(max(1, int(chunk * 1000)), loop.quit)
+            loop.exec()
+            return True
+
+        _qt = _spin_qt(0.01)          # 探一次：有没有可用的 Qt 事件循环
+        _next_check = time.monotonic() + STARVE_CHECK_S
+        while not job.done.is_set():
+            if _qt:
+                _spin_qt(0.02)
+            else:
+                job.done.wait(0.05)
+            if job.done.is_set():
+                break
+            now = time.monotonic()
+            if now < _next_check:
                 continue
-            if time.monotonic() > deadline:
+            _next_check = now + STARVE_CHECK_S
+            if self._beats != beat0:
+                # 泵活着，只是这一帧渲染慢 —— 继续等，重置总超时
+                beat0 = self._beats
+                deadline = now + timeout
+                continue
+            if now > deadline:
                 break
             self._bump("starved")
             self._starved = True
