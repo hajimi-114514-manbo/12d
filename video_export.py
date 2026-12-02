@@ -850,6 +850,95 @@ _FRAME_ERRS = {}          # key -> {"n": 次数, ...明细}
 _FRAME_ERR_CAP = 64       # 最多记 64 种不同失败，防极端工程把内存撑爆
 
 
+# ---------------- v3.8.3 导出进度快照（供 DSH 联动查询）----------------
+#
+# 背景（剧本创作会话实测需求）：
+#   export.run 只返回 {path, async:true}，之后完全不知道进度，
+#   只能靠「文件大小反推」—— 而 mux 在末尾才写索引，反推很不准。
+#   它每 5 分钟轮询一次猜进度，有 eta 就能准确判断还要多久。
+#
+# 设计：
+#   · 导出线程在写循环里更新**进程级内存快照**（无 IO、无锁竞争压力）
+#   · export.progress 读这份快照（HTTP 线程直读，不碰 Qt、不排主线程队列）
+#   · 导出结束保留最后一份（completed=True），「刚跑完」那一下也查得到
+_PROG_LOCK = threading.Lock()
+_PROG = {
+    "active": False,        # 正在导出？
+    "completed": False,     # 最近一次已完成？（区分「没跑过」与「跑完了」）
+    "ok": None,             # 完成的成败（None=还没结束）
+    "msg": "",
+    "path": "",
+    "frames_done": 0,
+    "frames_total": 0,
+    "fps": 0.0,
+    "elapsed": 0.0,
+    "speed_fps": 0.0,
+    "eta_sec": -1.0,        # -1 = 不可估算
+    "stage": "",            # composing / muxing / done
+    "started_at": 0.0,
+    "finished_at": 0.0,
+}
+
+
+def export_progress_reset(path="", fps=0.0, frames_total=0):
+    """导出开始时调用。"""
+    with _PROG_LOCK:
+        _PROG.update({
+            "active": True, "completed": False, "ok": None, "msg": "",
+            "path": str(path or ""), "frames_done": 0,
+            "frames_total": int(frames_total or 0),
+            "fps": float(fps or 0.0),
+            "elapsed": 0.0, "speed_fps": 0.0, "eta_sec": -1.0,
+            "stage": "composing", "started_at": time.time(),
+            "finished_at": 0.0,
+        })
+
+
+def export_progress_update(frames_done, stage=None):
+    """逐帧（按节流）更新。只动内存。"""
+    with _PROG_LOCK:
+        if not _PROG.get("active"):
+            return
+        _PROG["frames_done"] = int(frames_done)
+        if stage:
+            _PROG["stage"] = str(stage)
+        t0 = float(_PROG.get("started_at") or 0.0)
+        if t0 > 0:
+            el = max(1e-6, time.time() - t0)
+            _PROG["elapsed"] = round(el, 2)
+            sp = float(frames_done) / el
+            _PROG["speed_fps"] = round(sp, 2)
+            total = int(_PROG.get("frames_total") or 0)
+            if total > 0 and sp > 1e-9:
+                _PROG["eta_sec"] = round(max(0.0, (total - frames_done) / sp), 1)
+
+
+def export_progress_set_stage(stage):
+    with _PROG_LOCK:
+        _PROG["stage"] = str(stage or "")
+
+
+def export_progress_done(ok, msg=""):
+    """结束时调用（成败都调），保留快照供事后查询。"""
+    with _PROG_LOCK:
+        _PROG["active"] = False
+        _PROG["completed"] = True
+        _PROG["ok"] = bool(ok)
+        _PROG["msg"] = str(msg or "")
+        _PROG["stage"] = "done"
+        _PROG["finished_at"] = time.time()
+        _PROG["eta_sec"] = 0.0
+        t0 = float(_PROG.get("started_at") or 0.0)
+        if t0 > 0:
+            _PROG["elapsed"] = round(time.time() - t0, 2)
+
+
+def export_progress():
+    """读当前进度快照（拷贝，可安全序列化）。"""
+    with _PROG_LOCK:
+        return dict(_PROG)
+
+
 def frame_error_reset():
     """每次导出开始前清空（导出线程入口调用）。"""
     with _FRAME_ERR_LOCK:
@@ -3849,6 +3938,18 @@ try:
                 import l2d_pump as LPM
                 LPM.pump().abort()
 
+        def _emit_done(self, ok, msg):
+            """统一的完成出口（v3.8.3）：先收进度快照，再发 done 信号。
+
+            为什么包一层：run() 里有 8 个出口（编码器失败/取消/丢帧/
+            无 ffmpeg/正常/异常…），每个都要顺手更新进度快照。
+            分散着写必然漏，一漏就是「跑完了但 export.progress 永远
+            active」的僵尸态。集中到这一个函数，新出口只要走它就不会漏。
+            """
+            with contextlib.suppress(Exception):
+                export_progress_done(ok, msg)
+            self.done.emit(ok, msg)
+
         def _compose_parallel(self, t):
             """帧级并行合成（v3.5.8）：每线程独立 SourceManager。
 
@@ -3880,6 +3981,8 @@ try:
                 fps = self.fps_override or float(self.proj["fps"])
                 n = max(1, int(round(
                     V.project_duration(self.proj, self.aid) * fps)))
+                # v3.8.3：开跑就把进度快照初始化好（export.progress 据此算 ETA）
+                export_progress_reset(self.path, fps=fps, frames_total=n)
                 vw = cv2.VideoWriter(self.path,
                                      cv2.VideoWriter_fourcc(
                                          *_pick_video_codec(self.codec)),
@@ -3890,7 +3993,7 @@ try:
                                          cv2.VideoWriter_fourcc(*"mp4v"),
                                          fps, (W, H))
                 if not vw.isOpened():
-                    self.done.emit(False, "无法创建视频编码器（cv2 mp4v）")
+                    self._emit_done(False, "无法创建视频编码器（cv2 mp4v）")
                     return
                 # ---- v3.5.8 帧级流水：NW 线程乱序合成、按序写编码器 ----
                 # 滑动窗口（NW*2）防止 n 帧 futures 全量积压内存。
@@ -3956,7 +4059,7 @@ try:
                         pool.shutdown(wait=False, cancel_futures=True)
                         enc_pool.shutdown(wait=False, cancel_futures=True)
                         vw.release()
-                        self.done.emit(False, "已取消")
+                        self._emit_done(False, "已取消")
                         return
                     while nxt < n and len(window) < nw * 2:
                         window.append(pool.submit(self._compose_parallel,
@@ -3975,8 +4078,17 @@ try:
                     while len(pending) >= _PEND_MAX:
                         _wait_one()
                     written += 1
-                    if written % max(1, n // 50) == 0:
+                    # v3.8.3：进度更新阈值。
+                    # 原来只有 `written % max(1, n//50) == 0`：
+                    #   · n<50 时 n//50=0 -> max(1,0)=1 -> 每帧都发（浪费）
+                    #   · n=60 时 -> 每 1 帧发，但只在**帧数整除**处更新，
+                    #     短工程可能只有末尾一次，导致 speed/eta 一直是 0
+                    # 改成「按帧数节流 + 保证至少每 10% 更新一次」，
+                    # 短工程也能采到中间值（剧本创作会话要看 ETA）。
+                    _step = max(1, min(n // 20, 200))     # 至多 200 帧一次
+                    if written % _step == 0 or written == n:
                         self.progress.emit(int(written / n * 80))
+                        export_progress_update(written)
                 _flush_encoder()
                 pool.shutdown(wait=False)
                 enc_pool.shutdown(wait=True)
@@ -3985,7 +4097,7 @@ try:
                 # v3.8.1：编码失败必须**明确报出来**，不能静默出半截片。
                 # 原来这里什么都不查，用户拿到 397 秒的成片还以为导出成功了。
                 if enc_err:
-                    self.done.emit(
+                    self._emit_done(
                         False,
                         "视频编码中断（已写 %d/%d 帧）：%s\n"
                         "常见原因：内存/句柄耗尽或编码器状态损坏。"
@@ -4000,24 +4112,26 @@ try:
                 except Exception:
                     _got = -1
                 if _got > 0 and abs(_got - n) > max(2, n * 0.01):
-                    self.done.emit(
+                    self._emit_done(
                         False,
                         "视频帧数不符：应写 %d 帧，实际落盘 %d 帧"
                         "（编码器丢帧，建议降低分辨率/线程数重试）"
                         % (n, _got))
                     return
                 self.progress.emit(80)
+                # v3.8.3：画面写完，进入合流阶段（进度查询据 stage 区分）
+                export_progress_set_stage("muxing")
                 # 混音合流。**必须无条件混音**：早先这里写成
                 # `mix_audio(...) if self.scale >= 1.0 else None`，导致所有
                 # 非「跟工程」档位（720p/540p/480p）导出**静默无声**——
                 # 混音与画面缩放毫无关系，缩放只影响编码分辨率。
                 audio = mix_audio(self.proj, 44100, self.aid)
                 if audio is None or not np.any(audio):
-                    self.done.emit(True, self.path)
+                    self._emit_done(True, self.path)
                     return
                 ff = ffmpeg_path()
                 if not ff:
-                    self.done.emit(True, self.path + "（未找到 ffmpeg，导出为无声）")
+                    self._emit_done(True, self.path + "（未找到 ffmpeg，导出为无声）")
                     return
                 wavp = tempfile.mktemp(suffix=".wav")
                 write_wav(wavp, audio)
@@ -4069,10 +4183,17 @@ try:
                 _fe = frame_error_summary()
                 if _fe:
                     msg = "%s｜⚠ %s" % (msg, _fe)
-                self.done.emit(True, "%s %s" % (self.path, msg))
+                self._emit_done(True, "%s %s" % (self.path, msg))
             except Exception as e:
-                self.done.emit(False, "导出异常: %r" % e)
+                self._emit_done(False, "导出异常: %r" % e)
             finally:
+                # v3.8.3：进度快照收尾兜底。
+                # 主路径在 _emit_done() 里已经收尾了；这里只处理
+                # 「异常/提前 return 导致没走到」的情况（否则
+                # export.progress 会永远显示 active 的僵尸态）。
+                with contextlib.suppress(Exception):
+                    if export_progress().get("active"):
+                        export_progress_done(False, "导出中断（未正常结束）")
                 cv2.setNumThreads(0)     # 恢复 cv2 全局默认（预览还要用）
                 with _TLS_LOCK:
                     for sm in _TLS_SMS:

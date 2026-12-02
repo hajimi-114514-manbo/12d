@@ -2001,6 +2001,55 @@ def _cmd_app_restart(wb, args):
         "hint": "本进程即将退出；命令通道会短暂断开，稍后重连即可"}
 
 
+def _cmd_export_progress(wb, args):
+    """export.progress{}：查当前/最近一次视频导出的进度。
+
+    v3.8.3 新增（剧本创作会话实测需求）：
+    以前 export.run 只回 {path, async:true}，之后完全不知道进度，
+    只能靠「文件大小反推」—— 而 mux 在末尾才写索引，反推很不准。
+
+    返回 data：
+      active         是否正在导出
+      completed      最近一次是否已结束（区分「没跑过」与「跑完了」）
+      ok             完成的成败（None=还没结束）
+      msg            完成消息（成功含音轨说明，失败含原因）
+      path           输出路径
+      frames_done    已写帧数
+      frames_total   总帧数
+      pct            百分比（0~100，按帧算）
+      speed_fps      实测编码速度（帧/秒）
+      eta_sec        预计剩余秒（-1=不可估算）
+      elapsed        已耗时秒
+      stage          composing（合成编码中）/ muxing（合流音轨）/ done
+    纯内存读取：不碰 Qt、不进主线程队列，HTTP 线程直返。
+    """
+    try:
+        import video_export as _VE
+    except Exception as e:
+        return False, "视频导出模块不可用: %s" % e, None
+    d = _VE.export_progress()
+    total = int(d.get("frames_total") or 0)
+    done = int(d.get("frames_done") or 0)
+    d["pct"] = round(done * 100.0 / total, 2) if total > 0 else 0.0
+    # 人话摘要，便于 AI 直接引用
+    if d.get("active"):
+        if d.get("stage") == "muxing":
+            msg = "合流音轨中（画面 %d/%d 帧已完成）" % (done, total)
+        else:
+            eta = d.get("eta_sec")
+            eta_s = ("" if not isinstance(eta, (int, float)) or eta < 0
+                     else "，预计还需 %d 分 %02d 秒" % (int(eta) // 60,
+                                                    int(eta) % 60))
+            msg = "导出中 %d/%d 帧（%.1f%%），%.1f 帧/秒%s" % (
+                done, total, d["pct"], d.get("speed_fps") or 0.0, eta_s)
+    elif d.get("completed"):
+        msg = ("导出已结束：" + ("成功" if d.get("ok") else "失败")
+               + ("（%s）" % d["msg"] if d.get("msg") else ""))
+    else:
+        msg = "没有正在进行的导出，也没有已完成记录"
+    return True, msg, d
+
+
 def _cmd_project_save(wb, args):
     """保存工程。args: path（可选，另存为）/ force（强制覆盖磁盘较新时也存）。
 
@@ -2108,6 +2157,8 @@ _HANDLERS = {
     "export.run": _cmd_export_run,
     # v3.8.2：强制停止正在跑的视频导出（此前联动只能启动、无法叫停）
     "export.stop": _cmd_export_stop,
+    # v3.8.3：查导出进度（帧数/速度/ETA），纯内存读取
+    "export.progress": _cmd_export_progress,
     "project.save": _cmd_project_save,
     # ---- v3.8.3 全权掌控：重启与选工程 ----
     "app.open_project": _cmd_app_open_project,

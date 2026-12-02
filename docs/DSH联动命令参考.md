@@ -977,6 +977,57 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
   不要自己硬编码；输出 mp4 请用 `video_export.ffmpeg_mux_args(path)` 拼参数
   （精简版 ffmpeg 的 mov muxer 必须显式 `-f mov`）。
 
+### `export.progress`
+查**当前/最近一次**视频导出的进度（帧数、速度、ETA）。纯内存读取，秒回。
+
+无参数。
+
+```json
+{"cmd": "export.progress", "args": {}}
+```
+
+返回 `data`：
+
+| 字段 | 说明 |
+|---|---|
+| active | 是否正在导出 |
+| completed | 最近一次是否已结束（区分「没跑过」与「跑完了」） |
+| ok | 完成的成败（`null` = 还没结束） |
+| msg | 完成消息（成功含音轨说明，失败含原因） |
+| path | 输出路径 |
+| frames_done / frames_total | 已写帧数 / 总帧数 |
+| pct | 百分比（按帧算） |
+| speed_fps | 实测编码速度（帧/秒） |
+| **eta_sec** | **预计剩余秒**（-1 = 不可估算） |
+| elapsed | 已耗时秒 |
+| stage | `composing`（合成编码中）/ `muxing`（合流音轨）/ `done` |
+
+`msg` 已经是可以直接读的人话，例如：
+
+```
+导出中 12345/32270 帧（38.3%），10.7 帧/秒，预计还需 31 分 2 秒
+合流音轨中（画面 32270/32270 帧已完成）
+导出已结束：成功（D:/out/成片.mp4 已导出（含音轨））
+```
+
+> **为什么加这个**（2026-12-02，剧本创作会话实测需求）：以前 `export.run`
+> 只回 `{path, async:true}`，之后完全不知道进度，只能靠「文件大小反推」——
+> 而 mp4 的 mux 在**末尾**才写索引，反推很不准。有了 `eta_sec` 就能准确
+> 回答「还要多久」。
+>
+> 典型轮询循环：
+> ```python
+> while True:
+>     d = post("export.progress")["data"]
+>     if not d["active"]:
+>         break            # 结束了，看 d["ok"] 与 d["msg"]
+>     print(d["pct"], d["eta_sec"])
+>     time.sleep(10)
+> ```
+>
+> 注意：进度快照是**进程级**的，只保留最近一次。导出结束后仍可查询
+> （`completed:true`），但下一次导出开始时会被覆盖。
+
 ### `webgal.export`
 导出完整 WebGAL 工程（可玩包）。
 
