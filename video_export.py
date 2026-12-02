@@ -4309,15 +4309,40 @@ try:
                         _sig_ok, _sig_why = _seg_manifest.check_project(
                             _seg_sig)
                         if not _sig_ok:
-                            # 工程变了：旧段作废，全部重导。
-                            # 宁可从零开始，也不要拿旧画面拼新片 ——
-                            # 那种错音画不同步，而且看片之前发现不了。
+                            # 工程变了：旧段不能用于合并（会音画错乱），
+                            # 但**不要直接删**——v3.8.5 改为移到备份目录。
+                            #
+                            # 为什么不删（2026-12-02 深夜教训）：
+                            #   直接 os.remove 会让「已导 2 小时的段」
+                            #   在一瞬间消失。万一指纹判断本身有 bug
+                            #   （proj_hash 之前就有：同一工程重新 load
+                            #   也算出不同指纹），用户就白干且无法挽回。
+                            #   移到 .stale 备份目录后，至少还能手工捞回来，
+                            #   也方便事后比对到底哪里不一样。
                             print("[分段] %s" % _sig_why)
+                            _bak = os.path.join(
+                                _seg_dir,
+                                "_stale_%s" % time.strftime("%Y%m%d_%H%M%S"))
+                            _moved = 0
                             with contextlib.suppress(Exception):
+                                os.makedirs(_bak, exist_ok=True)
                                 for _f in os.listdir(_seg_dir):
                                     if _f.startswith("part") and \
                                             _f.endswith(".mp4"):
-                                        os.remove(os.path.join(_seg_dir, _f))
+                                        try:
+                                            os.replace(
+                                                os.path.join(_seg_dir, _f),
+                                                os.path.join(_bak, _f))
+                                            _moved += 1
+                                        except OSError:
+                                            pass
+                                if _moved:
+                                    print("[分段] 旧段已移到 %s（%d 个），"
+                                          "确认不需要可手工删" % (_bak, _moved))
+                                else:
+                                    # 一个都没移成 -> 删掉空备份目录
+                                    with contextlib.suppress(OSError):
+                                        os.rmdir(_bak)
                             with contextlib.suppress(OSError):
                                 os.remove(_seg_manifest.path)
                             _seg_manifest = _SEG.SegmentManifest(

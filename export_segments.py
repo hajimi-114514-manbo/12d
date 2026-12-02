@@ -64,20 +64,67 @@ def proj_hash(proj, aid=None):
       已完成的段是**旧工程的画面**，新补的段是**新工程的画面**，
       拼起来就是音画错乱、场景跳变，而且**不会报任何错**。
 
-    哈希什么：只取影响画面的字段（时长/帧率/轨道+clip 的起止与素材路径/
-    特效指令），不取 UI 状态类字段（选中项、缩放、视口）。
-    排序后再哈希，避免字典顺序造成同一工程算出不同值。
+    ## v3.8.5 修复：同一工程重新 load 后指纹会变（2026-12-02 深夜实测）
+
+    实测现场：
+        manifest 记录   02c3cf54e466   （导出时用内存版 proj 算的）
+        重启后算       0dfb674f4962   （从 json 文件 load 后算的）
+
+    根因：原来第 78 行取的是 `proj.get("duration")`。
+    但工程 json 里**没有 duration 字段**（存的是 tracks/clips，
+    时长是导出时用 project_duration() 现算的），所以：
+        · 内存版：可能被程序填过 -> 有值
+        · 文件版：重新 load -> None -> 按 0.0 算
+    两者算出不同指纹。
+
+    后果比不分段更糟：
+        崩溃 -> 重启 -> export.resume -> 指纹不符
+        -> check_project 返回 False -> **清空所有段 + 删 manifest**
+        -> 从头重来。而不分段崩了只留残片（不占地方也不会主动删）。
+
+    修法（三条一起做）：
+      ① **duration 不再信任 proj 里的字段**，一律用
+         video_model.project_duration() 现算 —— 它是从 clips 推导的，
+         内存版和文件版结果必然一致。
+      ② fps/width/height 用规范化数值（float/int），避免
+         "30" 与 30.0 这类序列化差异。
+      ③ 全程只用「从 clips 能推导出来的东西」，
+         不读任何可能被程序填充的派生字段。
+
+    哈希什么：轨道+clip 的起止与素材路径、动作、表情、布局，
+    台词，特效指令。**不取** UI 状态类字段（选中项/缩放/视口），
+    **不取** duration 这类派生字段。
 
     返回 12 位十六进制（够用且好读）。
     """
     import hashlib
-    import json as _json
     try:
         items = []
-        d = float(proj.get("duration") or 0.0)
-        items.append("dur=%.3f" % d)
-        items.append("fps=%s" % proj.get("fps"))
-        items.append("wh=%sx%s" % (proj.get("width"), proj.get("height")))
+        # ① 时长现算（不读 proj["duration"]，那个可能是 None 或被填过）。
+        #    这是本次修复的核心 —— 内存版与文件版都能得出同一个值。
+        try:
+            import video_model as _V
+            _dur = float(_V.project_duration(proj, aid) or 0.0)
+        except Exception:
+            _dur = 0.0
+            for _tr in (proj.get("tracks") or []):
+                for _c in (_tr.get("clips") or []):
+                    _dur = max(_dur,
+                               float(_c.get("start") or 0.0)
+                               + float(_c.get("dur") or 0.0))
+        items.append("dur=%.3f" % _dur)
+        # ② 数值规范化：避免 "30" vs 30.0、1920 vs "1920" 的序列化差异
+        try:
+            _fps = float(proj.get("fps") or 0.0)
+        except (TypeError, ValueError):
+            _fps = 0.0
+        items.append("fps=%.4f" % _fps)
+        try:
+            _w = int(proj.get("width") or 0)
+            _h = int(proj.get("height") or 0)
+        except (TypeError, ValueError):
+            _w = _h = 0
+        items.append("wh=%dx%d" % (_w, _h))
         # 轨道与 clip：只取影响画面的
         for tr in (proj.get("tracks") or []):
             if tr.get("hidden"):
@@ -87,7 +134,7 @@ def proj_hash(proj, aid=None):
             if aid is not None and tr.get("aid") not in (None, aid):
                 continue
             for c in (tr.get("clips") or []):
-                src = c.get("source") or {}
+                cs = c.get("source") or {}
                 items.append("|".join([
                     trn,
                     "%.3f" % float(c.get("start") or 0.0),
@@ -95,8 +142,8 @@ def proj_hash(proj, aid=None):
                     "%.3f" % float(c.get("src_in") or 0.0),
                     "%.3f" % float(c.get("speed") or 1.0),
                     str(c.get("kind") or ""),
-                    str(src.get("kind") or ""),
-                    str(src.get("path") or ""),
+                    str(cs.get("kind") or ""),
+                    str(cs.get("path") or ""),
                     str(c.get("motion") or ""),
                     str(c.get("expression") or ""),
                     str(c.get("x") or ""),
