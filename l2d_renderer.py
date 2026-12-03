@@ -208,24 +208,15 @@ class L2DRenderer(object):
             return False
 
     def _wait(self, cond, timeout):
-        """在 Qt 事件循环里等条件成立（渲染/页面加载都是异步的）。"""
-        Qt, QTimer, QEventLoop, *_ = _qt_imports()
-        loop = QEventLoop()
-        state = {"done": False}
+        """等条件成立（渲染/页面加载都是异步的）。
 
-        def tick():
-            if cond():
-                state["done"] = True
-                loop.quit()
-
-        timer = QTimer()
-        timer.timeout.connect(tick)
-        timer.start(30)
-        QTimer.singleShot(30, tick)
-        QTimer.singleShot(int(max(50, timeout * 1000)), loop.quit)
-        loop.exec()
-        timer.stop()
-        return state["done"]
+        v3.8.7：改用分片等待，不再开嵌套 QEventLoop。
+        原来 loop.exec() 会把主线程「接管」一段时间，多层嵌套时
+        （泵 tick -> render_animated -> grab -> _js/_wait）
+        外层预算要等内层全返回才检查，实测能假死 6 秒以上。
+        现在每 5ms 让出一次，GUI 全程可用。
+        """
+        return self._pump_until(cond, timeout)
 
     def _bootn(self, timeout=25.0):
         """等宿主页 module script 求值完成（命令入口 __muppetOnCmd 出现）。
@@ -243,6 +234,42 @@ class L2DRenderer(object):
         if not ok: self._last_err = "boot timeout (%.1fs)" % self._boot_wait
         return ok
 
+
+    # v3.8.7：可中断等待（消 GUI 假死）。
+    #
+    # 为什么不用 QEventLoop().exec()：
+    #   嵌套事件循环会在等待期间**接管**主线程，但它只服务于
+    #   「当前层关心的事件」。GUI 的鼠标/重绘虽然也能收到，
+    #   可是多层嵌套（L0->L1->L2->L3->L5）时，每层退出条件不同，
+    #   外层 12ms 的 tick 预算要等内层全部返回才检查 —— 实测卡 6 秒。
+    #
+    # 改用 processEvents 分片等待：
+    #   · 每片 5ms，逐片检查条件
+    #   · 主线程在每个 5ms 边界都有机会处理别的队列
+    #   · 到点立刻返回，不再依赖嵌套循环的退出时机
+    @staticmethod
+    def _pump_until(cond, timeout, slice_ms=5):
+        """分片等待 cond() 变真。返回是否在超时前成立。
+
+        比 QEventLoop().exec() 更"温和"：不接管事件分发，只主动让出。
+        代价是忙等（每 5ms 一次），但 5ms 的空转远比 GUI 假死划算。
+        """
+        try:
+            from PySide6.QtWidgets import QApplication
+        except Exception:
+            return bool(cond())
+        app = QApplication.instance()
+        t0 = time.time()
+        deadline = t0 + max(0.0, float(timeout))
+        while True:
+            if cond():
+                return True
+            if time.time() >= deadline:
+                return False
+            if app is not None:
+                app.processEvents()
+            time.sleep(min(slice_ms, 5) / 1000.0)
+
     def _js(self, code, timeout=6.0):
         """同步执行 JS 并拿回结果（阻塞式，导出逐帧要用）。"""
         if self._preview is None: return None
@@ -254,20 +281,21 @@ class L2DRenderer(object):
             self._last_err = "_js: no page"
             return None
         box = {"v": None, "done": False}
-        loop = QEventLoop()
 
         def cb(res):
             box["v"] = res
             box["done"] = True
-            loop.quit()
 
         try:
             page.runJavaScript(code, cb)
         except Exception as e:
             self._last_err = "_js: %r" % (e,)
             return None
-        QTimer.singleShot(int(timeout * 1000), loop.quit)
-        loop.exec()
+        # v3.8.7：分片等待，不再开嵌套 QEventLoop。
+        # 主线程每 5ms 让出一次，GUI 不会因为等 JS 回调而假死。
+        self._pump_until(lambda: box["done"], timeout)
+        if not box["done"]:
+            self._last_err = "_js: timeout %.1fs" % float(timeout)
         return box["v"]
 
     def _api_ready(self):
