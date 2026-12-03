@@ -5835,12 +5835,122 @@ def _build_video_menus(win, wb, set_proj):
     win._setup_asset_menu(win)
     win.asset_btn.setFixedHeight(28)
 
+    # ---- 模型：打开模型编辑窗口（v3.8.4）----
+    # 用户要求「视频工作台里也能回模型编辑」。原来只能从欢迎页进，
+    # 在视频工作台里要回去得关掉重开。
+    #
+    # 为什么单独一个顶菜单而不是塞进「文件」：模型编辑是**另一个窗口**，
+    # 不属于当前工程的文件操作；放「文件」里容易被理解为「另存/导入」，
+    # 而且文件菜单已经很长（新建/打开/保存/另存/素材/模板/运行时/导出…）。
+    mb = ToggleDropDownButton("模型", win)
+    mm = RoundMenu(parent=win)
+    mm.addAction(Action(FluentIcon.PHOTO, "打开模型编辑…",
+                        triggered=lambda: _open_model_editor(win)))
+    mm.addAction(Action(FluentIcon.ADD, "导入模型…",
+                        triggered=lambda: _open_model_editor(win, import_now=True)))
+    mm.addSeparator()
+    _act_clear_thumb = Action(FluentIcon.DELETE, "清理失效缩略图…",
+                              triggered=lambda: _clean_model_thumbs(win))
+    _act_clear_thumb.setToolTip("把指向已删除模型的缩略图缓存清掉，并重扫素材库")
+    mm.addAction(_act_clear_thumb)
+    mb.setMenu(mm)
+    mb.setFixedHeight(28)
+
     # 挂到标题栏左上角横排（与 MainWindow 同款机制）
     tbar = win.titleBar.hBoxLayout
     tbar.insertWidget(0, fb, 0, Qt.AlignLeft | Qt.AlignVCenter)
     tbar.insertWidget(1, eb, 0, Qt.AlignLeft | Qt.AlignVCenter)
-    tbar.insertWidget(2, win.asset_btn, 0, Qt.AlignLeft | Qt.AlignVCenter)
+    tbar.insertWidget(2, mb, 0, Qt.AlignLeft | Qt.AlignVCenter)
+    tbar.insertWidget(3, win.asset_btn, 0, Qt.AlignLeft | Qt.AlignVCenter)
     return fb, eb, win.asset_btn
+
+
+def _open_model_editor(parent=None, import_now=False):
+    """打开「模型编辑」窗口（v3.8.4，视频工作台的「模型」菜单用）。
+
+    为什么允许从视频工作台打开：原来模型编辑只能从欢迎页进，在视频工作台
+    里想回去管理素材得关掉重开。这里做成**独立窗口**而不是嵌进工作台 ——
+    模型编辑会加载大量缩略图、可能触发 L2D 渲染（吃 GPU），塞进工作台的
+    布局里会和预览抢资源，也容易把工作台状态搞乱。
+
+    单例：已经开着就激活它，不要开第二个（每个窗口都会建一份缩略图缓存）。
+    """
+    global _MODEL_EDITOR_WIN
+    try:
+        w = _MODEL_EDITOR_WIN
+        # 用 isVisible 判活：窗口被 close 后 C++ 侧可能已销毁，
+        # 直接调方法会 RuntimeError，所以 try 包一层。
+        if w is not None and w.isVisible():
+            w.raise_()
+            w.activateWindow()
+            if import_now:
+                w._on_import()
+            return w
+    except Exception:
+        _MODEL_EDITOR_WIN = None
+
+    try:
+        from model_editor import ModelEditorWindow
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            TOAST.toast_err(parent, "无法打开模型编辑", repr(e)[:160], duration=5000)
+        return None
+    try:
+        win = ModelEditorWindow()
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            TOAST.toast_err(parent, "模型编辑创建失败", repr(e)[:160], duration=5000)
+        return None
+    # 窗口自己关掉时清引用（close() 不销毁 C++ 对象，destroyed 不会触发，
+    # 所以由 ModelEditorWindow.closeEvent 回调 on_closed）。
+    win.on_closed = _reset_model_editor_ref
+    _MODEL_EDITOR_WIN = win
+    _show_maximized(win)
+    if import_now:
+        with contextlib.suppress(Exception):
+            win._on_import()
+    return win
+
+
+_MODEL_EDITOR_WIN = None
+
+
+def _reset_model_editor_ref():
+    global _MODEL_EDITOR_WIN
+    _MODEL_EDITOR_WIN = None
+
+
+def _clean_model_thumbs(parent=None):
+    """清理失效缩略图缓存并重扫素材库（「模型」菜单第三项）。
+
+    只做两件安全的事：
+      ① CL.refresh(force=True) —— 重扫磁盘，让已删除的模型从列表消失
+      ② 清掉进程内的缩略图缓存（如果有），避免显示旧图
+    **不删素材库里的任何文件** —— 缩略图是用户资产，误删不可逆。
+    """
+    import character_library as CL
+    try:
+        before = len(CL.items(force=True) or [])
+        CL.refresh(force=True)
+        after = len(CL.items(force=True) or [])
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            TOAST.toast_err(parent, "重扫失败", repr(e)[:160], duration=5000)
+        return False
+    with contextlib.suppress(Exception):
+        import model_thumb as MT
+        if hasattr(MT, "_THUMB_CACHE"):
+            MT._THUMB_CACHE.clear()
+    msg = "素材库已重扫：%d 个模型" % after
+    if before != after:
+        msg += "（原 %d，变化 %+d）" % (before, after - before)
+    with contextlib.suppress(Exception):
+        TOAST.toast_ok(parent, "清理完成", msg, duration=3500)
+    # 模型编辑开着就让它刷新列表
+    with contextlib.suppress(Exception):
+        if _MODEL_EDITOR_WIN is not None and _MODEL_EDITOR_WIN.isVisible():
+            _MODEL_EDITOR_WIN.reload_all()
+    return True
 
 
 def _show_maximized(win):

@@ -587,4 +587,12 @@ class ModelEditorWindow(QWidget):
             self._thumb_worker.stop()
             self._thumb_worker.requestInterruption()
             self._thumb_worker.wait(3000)
+        # 通知外部「这个窗口关了」，让 l2d_rig_qt 的单例引用及时失效。
+        # 为什么不用 Qt 的 destroyed 信号：close() 只是隐藏，不销毁 C++ 对象，
+        # destroyed 不会触发 —— 那样 l2d_rig_qt._MODEL_EDITOR_WIN 会一直挂着
+        # 一个已关闭的窗口，下次点「模型」菜单调 isVisible() 才失败，绕一圈。
+        cb = getattr(self, "on_closed", None)
+        if callable(cb):
+            with contextlib.suppress(Exception):
+                cb()
         super().closeEvent(ev)
