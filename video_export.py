@@ -957,6 +957,62 @@ def export_progress():
         return snap
 
 
+def _write_done_sentinel(worker, ok, msg):
+    """写导出完成哨兵：<output>.done（成功）或 <output>.failed（失败）。
+
+    为什么需要（剧本创作会话提了三次）：
+        它判断「导出完成没有」只能靠文件大小、CPU、ffprobe，
+        而这几个信号在收尾期（写 moov / ffmpeg 混音）同时失效。
+        实测因此误判过三次，其中一次白排查了半小时。
+
+    设计要点：
+      · **不碰 bridge** —— 调用方读文件即可，不会抢占主线程
+      · 写完先删同名反类文件（避免上一轮的 .done 残留误导）
+      · 内容含帧数/大小/耗时/泵健康度，一次读全
+      · 任何异常都吞掉：哨兵是辅助信号，绝不能因为它让导出失败
+    """
+    import json as _json
+    out = str(getattr(worker, "path", "") or "")
+    if not out:
+        return
+    done_p = out + ".done"
+    fail_p = out + ".failed"
+    # 先清掉反类，避免「上一轮 .done + 这一轮 .failed」同时存在
+    for _p in (done_p, fail_p):
+        with contextlib.suppress(OSError):
+            os.remove(_p)
+
+    snap = {}
+    with contextlib.suppress(Exception):
+        snap = dict(_PROG)
+    pump = {}
+    with contextlib.suppress(Exception):
+        pump = dict(_PROG_PUMP)
+
+    body = {
+        "ok": bool(ok),
+        "msg": str(msg or ""),
+        "path": out,
+        "frames_done": int(snap.get("frames_done") or 0),
+        "frames_total": int(snap.get("frames_total") or 0),
+        "elapsed_sec": float(snap.get("elapsed") or 0.0),
+        "speed_fps": float(snap.get("speed_fps") or 0.0),
+        "finished_at": time.time(),
+        "finished_text": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "pump": pump,
+    }
+    with contextlib.suppress(OSError):
+        body["bytes"] = os.path.getsize(out)
+
+    target = done_p if ok else fail_p
+    tmp = target + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        _json.dump(body, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)
+
+
 def frame_error_reset():
     """每次导出开始前清空（导出线程入口调用）。"""
     with _FRAME_ERR_LOCK:
@@ -4172,6 +4228,16 @@ try:
                         msg = "%s｜⚠ %s" % (msg, _ph)
             with contextlib.suppress(Exception):
                 export_progress_done(ok, msg)
+            # v3.8.6：**完成哨兵文件**（剧本创作会话提的需求）。
+            #
+            # 它原来只能靠「文件不涨了 + CPU 还在烧」猜导出结束没有，
+            # 而那几个信号在收尾期同时失效（实测误判过三次）。
+            # 写一个与输出同名的 .done / .failed 文件后，调用方
+            # **完全不碰 bridge** 就能知道结果 —— 不用担心抢占主线程。
+            #
+            # 内容含帧数/大小/耗时/泵健康度，一次读到全部关键信息。
+            with contextlib.suppress(Exception):
+                _write_done_sentinel(self, ok, msg)
             self.done.emit(ok, msg)
 
         def _compose_parallel(self, t):
