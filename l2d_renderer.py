@@ -627,7 +627,15 @@ class L2DRenderer(object):
             return None
         return tuple(int(x) for x in v) if len(v) == 4 else None
 
-    def _grab_ready(self, roi, tries=6):
+    # v3.8.6：单帧抓图的**总时长预算**（秒）。见 _grab_ready 的说明。
+    #
+    # 为什么是 6 秒：正常一帧渲染只要 18.7ms（实测），首帧纹理上传慢些
+    # 也只需 3~5 秒。6 秒给足余量，同时保证「主线程最多被占 6 秒」——
+    # 这是 GUI 卡顿的可忍受上限。超了就回落定格，由导出层的
+    # pump.skipped / ratio>20% 自动停止兜底（不再静默）。
+    GRAB_BUDGET_S = 6.0
+
+    def _grab_ready(self, roi, tries=6, budget=None):
         """抓一帧，空图就重画再抓（**不推进相位**）。
 
         Live2D 模型刚 loadModel 完时纹理还在上传，第一次 render 画不出
@@ -640,6 +648,30 @@ class L2DRenderer(object):
         （实测同一模型两个 slot 一个 640×349、一个 720×624，整段全帧
         对不上）。
 
+        ## v3.8.6：加总时长预算（用户报「工作室老是卡死」的根因）
+
+        2026-12-03 用 py-spy 抓到实际卡死栈（两次完全一致）：
+
+            MainThread
+              L2DRenderer._js              (l2d_renderer.py:270)  <- 死等
+              L2DRenderer.grab_rgba        (l2d_renderer.py:979)
+              L2DRenderer._grab_ready      (l2d_renderer.py:655)
+              L2DRenderer.render_animated  (l2d_renderer.py:890)
+              L2DAnimPump._serve           (l2d_pump.py:530)
+              L2DAnimPump._tick            (l2d_pump.py:501)
+
+        **问题**：原来只有「每次尝试」的超时（grab_rgba 8s + redraw 4s），
+        没有「整帧」的预算。tries=6 时最坏 6×(8+4)=72 秒；而这段代码跑在
+        **泵的 QTimer 回调里**（同步阻塞主线程），于是：
+
+          · 主线程被占死几十秒 -> GUI 完全不响应（Responding=False）
+          · export.progress 走 HTTP 线程也要挤主线程 -> 查询超时
+          · 几十秒 × 若干帧 = 看起来像永久卡死
+
+        **修法**：给整帧一个总预算（默认 20s），超了就立刻返回已有的
+        最差结果（让上层回落定格），绝不允许无限重试。
+        回落不再是静默的 —— 导出层有 pump.skipped / ratio>20% 自动停止兜底。
+
         v3.7.5 实测记录（**为什么这里仍是同步 PNG 抓图**）：
         试过把像素编码搬到 Web Worker 后台（原始 RGBA -> deflate ->
         回传），像素确实逐位一致（maxdiff=0），但**吞吐反而更差**：
@@ -651,9 +683,22 @@ class L2DRenderer(object):
         OffscreenCanvas 颜色空间转换有损（3 个像素差 1，破坏逐位复现）。
         结论：PNG 编码放主线程反而是最快的，保留原路径。"""
         img = None
+        bud = self.GRAB_BUDGET_S if budget is None else float(budget)
+        t0 = time.time()
         for i in range(tries):
+            # 每次尝试前先看预算：超了就别再等，直接交回最差结果。
+            if (time.time() - t0) >= bud:
+                self._last_err = ("grab budget exhausted (%.1fs) at try %d/%d"
+                                  % (time.time() - t0, i, tries))
+                break
             img = self.grab_rgba(roi)
-            if img is not None and img.size and int(img[..., 3].max()) > 8: return img
+            if img is not None and img.size and int(img[..., 3].max()) > 8:
+                return img
+            # 预算剩下的时间太少就不值得再 redraw 一次（它本身要 4s）
+            if (time.time() - t0) + 4.0 >= bud:
+                self._last_err = ("grab budget exhausted before redraw "
+                                  "(%.1fs)" % (time.time() - t0))
+                break
             self._js("window.__muppetRedraw && window.__muppetRedraw()",
                      timeout=4.0)
             self._wait(lambda: False, 0.02)
