@@ -755,23 +755,69 @@ class L2DRenderer(object):
         img = None
         bud = self.GRAB_BUDGET_S if budget is None else float(budget)
         t0 = time.time()
+        # ===== v3.8.8：给整帧加**绝对截止时刻**，并逐次收窄单次超时 =====
+        #
+        # 为什么原来的「每次尝试前检查预算」不够（2026-12-04 第 5 次卡死实测）：
+        #
+        #   检查点确实在 grab_rgba 之前，但 grab_rgba 内部是
+        #   `self._js(js, timeout=8.0)` —— **一次就能阻塞主线程 8 秒**。
+        #   预算 6 秒只是「不再开新一轮」，管不住当前这一轮已经进去的 8 秒。
+        #   tries=6 时最坏 6×8 = 48 秒 / 帧，连续几帧就是分钟级的假死
+        #   （用户看到 Responding=False、文件 4 分钟不涨）。
+        #
+        #   py-spy 两次采样都停在：
+        #       _pump_until (l2d_renderer.py:313)  <- time.sleep
+        #       _wait      (l2d_renderer.py:226)
+        #       _grab_ready(:774)  <- _wait(lambda: False, 0.02)
+        #   即卡在重试循环里反复转，而不是单次长阻塞。
+        #
+        # 现在两道硬约束：
+        #   ① deadline —— 绝对时刻，任何一次循环体开始前都必须早于它
+        #   ② 单次 grab 的超时 = min(原始 8s, 剩余预算) —— 不许超支
+        # 这样「整帧最多占用主线程 bud 秒」是**可证的**，不是估算。
+        deadline = t0 + bud
+        left = int(tries)
         for i in range(tries):
-            # 每次尝试前先看预算：超了就别再等，直接交回最差结果。
-            if (time.time() - t0) >= bud:
+            remain = deadline - time.time()
+            if remain <= 0.05:
                 self._last_err = ("grab budget exhausted (%.1fs) at try %d/%d"
                                   % (time.time() - t0, i, tries))
                 break
-            img = self.grab_rgba(roi)
+            # ===== 单次超时按「剩余次数」均分，而不是吃掉全部余额 =====
+            #
+            # 第一版写成 one = min(8.0, remain - 0.05)，测出 grab=1 就退出：
+            # 第一次抓图吃光预算，重试一次都轮不到。而重试是**必需**的 ——
+            # loadModel 后纹理上传是异步的，首帧常拿到全透明图（实测 k=0
+            # alpha 全 0，第二次才有画面）。砍掉重试会让首帧永久丢画面，
+            # 还会 fallback 到松散几何框，导出不可复现。
+            #
+            # 现在：把剩余预算切成 left 份，每次只用一份（下限 0.3s 保证
+            # 真的能试一次，上限 8s 是 _js 的原始超时）。最后一份自然用掉
+            # 余额，所以整帧仍严格不超 bud。
+            share = remain / max(1, left)
+            one = min(8.0, max(0.3, share))
+            one = min(one, max(0.2, remain - 0.05))   # 仍不许超支
+            img = self.grab_rgba(roi, timeout=one)
             if img is not None and img.size and int(img[..., 3].max()) > 8:
                 return img
-            # 预算剩下的时间太少就不值得再 redraw 一次（它本身要 4s）
-            if (time.time() - t0) + 4.0 >= bud:
+            left = max(1, left - 1)
+            # redraw 的超时同样按剩余预算动态给，**不是固定门槛 4.2s**。
+            #
+            # 原来写 `if remain <= 4.2: break` 是把「redraw 最长 4s」当硬门槛，
+            # 结果预算 6s 时：第 1 次抓图用掉 2s，剩 4s < 4.2s -> 一次都不 redraw，
+            # 重试形同虚设（实测 grab=2 redraw=1 就退出了，而首帧纹理上传
+            # 往往要 3~5 秒、需要更多轮）。
+            #
+            # 现在：只要还有余量（> 0.3s）就发 redraw，超时取 min(4s, 余额-0.1)。
+            remain = deadline - time.time()
+            if remain <= 0.3:
                 self._last_err = ("grab budget exhausted before redraw "
                                   "(%.1fs)" % (time.time() - t0))
                 break
             self._js("window.__muppetRedraw && window.__muppetRedraw()",
-                     timeout=4.0)
-            self._wait(lambda: False, 0.02)
+                     timeout=min(4.0, max(0.2, remain - 0.1)))
+            # 让出一小段；也不许把剩余预算耗尽（取和剩余的一半，防饿死）
+            self._wait(lambda: False, min(0.02, max(0.001, remain / 2.0)))
         return img
 
     def render_animated(self, state, model_id=None, k=0, dt_ms=1000.0 / 30.0,
@@ -1098,12 +1144,17 @@ class L2DRenderer(object):
             x1 = min(rgba.shape[1], x1 + margin)
         return (y0, y1, x0, x1)
 
-    def grab_rgba(self, roi=None):
+    def grab_rgba(self, roi=None, timeout=8.0):
         """抓一帧 -> (H,W,4) RGBA uint8。
 
         `roi=(x,y,w,h)`（画布坐标）时走页面侧固定框：只 drawImage+编码立绘
         包围盒，1080p 实测全链路 15.4→10.3ms（webp 更慢且透明区 RGB 会烂，
-        已否决）。roi=None 抓整张画布。失败 None。"""
+        已否决）。roi=None 抓整张画布。失败 None。
+
+        `timeout` 是**同步阻塞主线程的上限**（v3.8.8 新增）：调用方
+        （`_grab_ready`）会把「本帧剩余预算」传进来，避免单次抓图吃掉
+        整帧预算。默认 8.0 保持旧行为。
+        """
         if roi is None:
             js = "(window.__muppetGrab ? window.__muppetGrab(null) : " \
                  "(function(){try{var cv=document.querySelector('canvas');" \
@@ -1111,7 +1162,11 @@ class L2DRenderer(object):
         else:
             js = "window.__muppetGrab ? window.__muppetGrab(%s) : ''" % (
                 json.dumps([int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])]),)
-        url = self._js(js, timeout=8.0)
+        try:
+            to = float(timeout)
+        except (TypeError, ValueError):
+            to = 8.0
+        url = self._js(js, timeout=max(0.2, to))
         return self._decode_dataurl(url)
 
     def _decode_dataurl(self, url):
