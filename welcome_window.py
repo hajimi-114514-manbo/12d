@@ -174,18 +174,23 @@ class _TypeCard(QFrame):
 
 
 class _TypeDialog(MessageBoxBase):
-    """选择项目类型。目前只有「图片编辑」；后续 v3 加视频工程。"""
+    """选择项目类型：模型编辑 / 视频编辑。
+
+    v3.8.3：第一张卡片由「图片编辑」（image_edit）改成「模型编辑」
+    （model_edit）。旧卡片进去是劈图/绑骨骼工作台，与现在的 Live2D
+    素材库是两套东西；模型管理原先只藏在视频工作台素材页里，入口太深。
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.title_lbl = StrongBodyLabel("选择项目类型", self)
         self.viewLayout.addWidget(self.title_lbl)
         self._cards = []
-        self.chosen = "image_edit"
-        c1 = _TypeCard("image_edit", "图片编辑",
-                       "把一张插画分解成图层、绑骨架，做伪 L2D 动画",
+        self.chosen = "model_edit"
+        c1 = _TypeCard("model_edit", "模型编辑",
+                       "Live2D 模型素材库：导入模型、管理角色分类、补渲染缩略图",
                        enabled=True, parent=self)
-        c2 = _TypeCard("video_edit", "视频编辑（测试功能）",
+        c2 = _TypeCard("video_edit", "视频编辑",
                        "多轨时间轴剪辑：图片/视频/音频/木偶动画合成导出",
                        enabled=True, parent=self)
         for c in (c1, c2):
@@ -222,7 +227,7 @@ class _RecentTable(TableWidget):
 
 class WelcomeWindow(QWidget):
     """启动欢迎页。信号：
-        new_requested(type_id)   新建某类型项目（当前只会是 image_edit）
+        new_requested(type_id)   新建某类型项目（model_edit / video_edit）
         open_requested(dir)      打开工程目录（历史行 或 「打开项目」选好的目录）
     「打开项目」在**本页**弹目录选择框，选完才发信号——绝不先把用户换进工作台
     （v2.12.0 流程 bug：browse 先建主窗再弹框，工作台直接露出来了）。

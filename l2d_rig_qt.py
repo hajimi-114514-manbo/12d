@@ -5964,11 +5964,41 @@ def _welcome_gate():
         wel.close()
         return True
 
+    def _enter_model_editor():
+        """v3.8.3：进入「模型编辑」（原「图片编辑」卡片）。
+
+        为什么改成模型编辑：旧的 image_edit 进去是劈图/绑骨骼工作台
+        （把一张插画拆图层做伪 L2D），与现在的 Live2D 素材库是两套东西；
+        而模型管理原先只藏在视频工作台素材页的「导入模型」按钮里（还要
+        先切到 media 页才可见），入口太深。
+
+        顺序同 _enter：**先建窗后关欢迎页**，否则 quitOnLastWindowClosed
+        会在两窗间隙里把应用退掉。
+        """
+        try:
+            from model_editor import ModelEditorWindow
+        except Exception as e:
+            TOAST.toast_err(wel, "无法打开模型编辑", repr(e)[:160], duration=5000)
+            return False
+        try:
+            win = ModelEditorWindow()
+        except Exception as e:
+            TOAST.toast_err(wel, "模型编辑创建失败", repr(e)[:160], duration=5000)
+            return False
+        holder["main"] = win
+        _show_maximized(win)
+        wel.close()
+        return True
+
     def _on_new(type_id):
         if type_id == "video_edit":
             _enter_video(None)
+        elif type_id == "model_edit":
+            _enter_model_editor()
         else:
-            _enter(lambda win: win.wb.act_new(ask_size=False))
+            # 兼容旧 type_id（image_edit 等）：一律进模型编辑，
+            # 因为劈图工作台已不在欢迎页提供入口。
+            _enter_model_editor()
 
     def _on_open(d):
         if VW.VideoWorkbench.is_video_project(d):
