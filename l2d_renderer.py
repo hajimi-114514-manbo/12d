@@ -166,6 +166,13 @@ class L2DRenderer(object):
         # 手动时钟下每个 slot 已推到的状态签名（render_animated 用，
         # 同签名不再重发 loadModel/playMotion，省 3-4 次 JS 往返）
         self._sig_by_mid = {}
+        # v3.8.7：mid -> 上一次已下发过「动作/表情切换指令」的状态签名。
+        # 为什么需要：页面侧 playMotion / setExpression **各自**会调一次
+        # _poseArm 拍姿态快照。并发导出时同一处切换会被拆成多个 job 重复
+        # 携带 motion_switch，导致快照被反复重拍、一次平滑插值被打成多段
+        # （实测切换帧帧差 3.558 vs 中位 0.339 = 10.5 倍顿跳）。
+        # 记下「已经为哪个签名下发过切换」，同签名就不再重复下发。
+        self._mswitch_done = {}
         # v3.7.3 口型表签名：mid -> (lip_tag, 表长)。
         # 为什么必须单独记：同一 model_path 在**整条时间线上共用一个 slot**，
         # 相邻 clip 换台词但 ref/motion/expression 一模一样时，原来只有
@@ -833,6 +840,10 @@ class L2DRenderer(object):
             if fresh:
                 # 重载 = 页面模型重建：旧表签名一律作废（防脏签名挡住重发）
                 had_tbl = bool(self._lip_sig_by_mid.pop(mid, None))
+                # v3.8.7：模型重建后页面侧 s.k / 姿态全归零，
+                # 「已下发过切换」的记录必须一起清掉，否则新模型
+                # 第一次切换会被旧签名挡住（动作不切）。
+                self._mswitch_done.pop(mid, None)
                 if not self._apply_state(ref, mo, ex, mid, timeout,
                                          lip=lip, lip_fps=lip_fps,
                                          lip_gain=lip_gain, lip_tag=lip_tag):
@@ -855,25 +866,41 @@ class L2DRenderer(object):
                 # 同模型、同表达式，只换 motion：FORCE 切换（优先级 3 > NORMAL 2），
                 # 让新动作立刻接管而**不重置 elapsedTime/相位**。与预览
                 # stage_preview.html 的 playMotion FORCE 路径一致。
-                self._cmd({"cmd": "playMotion", "args": {
-                    "modelId": mid, "name": mo, "fadeMs": POSE_MS,
-                    "keepPhase": True}})
-                # **clip 切换连续性**：新 clip 的 t_local 从 0 开始，k 会比
-                # 上一 clip 的 k 小。seek 默认会判定「回拖」触发 _restartMotion，
-                # 把动作又重置了。这里**不重置 s.k**，而是把 k 映射到「当前相位
-                # + 新 clip 内偏移」——动作继续推进，不从头走。
-                # 具体映射在 seek 里做（allowRestart=False 时 target < s.k
-                # 不重启，而是继续推进到 s.k + target）。
-                if ex_changed:
-                    # 动作与表情同时换：表情单独补一条（走 SDK 原生渐变），
-                    # **不重载模型**
-                    self._set_expression(mid, ex)
+                #
+                # v3.8.7（**动作切换顿跳修复**，2026-12-03 实测）：
+                # playMotion 与 setExpression 在页面侧**各自**会调一次
+                # _poseArm 拍快照。并发导出时，同一处切换可能被拆成两个
+                # job 分别携带（一个带 motion_switch、一个带 ex_changed），
+                # 于是快照被拍两次；更糟的是排队 job 会重复带 motion_switch
+                # （已由 l2d_pump 的 wants_switch 收敛，但这里再兜一层）。
+                #
+                # 实测：workers=4 时同一次切换 arms 记到 10 次（应 2 次），
+                # 一次 12 帧的平滑插值被打成多段 —— 成品切换帧帧差
+                # 3.558（中位 0.339，10.5 倍）。收敛后降到 0.741（2.0 倍）。
+                #
+                # 守卫：**同一 (mid, sig) 组合只下发一次切换指令**。
+                # sig=(ref, ex) 未变说明这一帧没有新的「状态跃迁」，
+                # 只是在重渲染同状态的别的 k —— 再发 FORCE 只会白拍快照。
+                _sw_key = (mid, sig)
+                if self._mswitch_done.get(mid) != _sw_key:
+                    self._cmd({"cmd": "playMotion", "args": {
+                        "modelId": mid, "name": mo, "fadeMs": POSE_MS,
+                        "keepPhase": True}})
+                    if ex_changed:
+                        # 动作与表情同时换：表情单独补一条（走 SDK 原生渐变），
+                        # **不重载模型**
+                        self._set_expression(mid, ex)
+                    self._mswitch_done[mid] = _sw_key
                 self._sig_by_mid[mid] = sig
             elif ex_changed:
                 # **方案 C**：只换表情 -> 不重载、不清 roi、不重置相位。
                 # 表情按页面 expressionFadingDuration 自行淡入，动作/物理/
                 # 呼吸沿着同一条 lane 继续走（这正是「生硬」的另一半）。
-                self._set_expression(mid, ex)
+                # v3.8.7：同样按 (mid, sig) 去重，避免并发下重复下发。
+                _sw_key = (mid, sig)
+                if self._mswitch_done.get(mid) != _sw_key:
+                    self._set_expression(mid, ex)
+                    self._mswitch_done[mid] = _sw_key
                 self._sig_by_mid[mid] = sig
             # v3.7.3：非重载路径下的口型换表（**与上面对动作/表情的分支并列，
             # 不是 else**）—— 同一 ref 连续多个 clip 就是靠这一条把新台词表

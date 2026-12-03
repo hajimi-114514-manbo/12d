@@ -539,6 +539,18 @@ window.__muppetPoseBlend = function () {
            active: poseBlend.size, stat: poseBlendStat };
 };
 
+// v3.8.7：计数器归零入口。
+// 为什么需要：poseBlendArms/poseBlendFails 是**页面生命周期累计值**（只增
+// 不减），同一次 QWebEngine 页面里连续跑多次导出/诊断时，第二次测出来的
+// arms 含上一轮的量 —— 会把「本次只拍了 2 次」误读成「拍了 10 次」，
+// 进而误判并发修复无效（我自己就踩了）。诊断脚本每轮先调这个。
+window.__muppetPoseBlendReset = function () {
+  poseBlendArms = 0; poseBlendFails = 0;
+  poseBlendStat = { state: "idle" };
+  if (window.__poseLog) window.__poseLog.length = 0;
+  return true;
+};
+
 // **姿态记录（方案 B v3.7.3）**：每帧把「本帧真正会画出去的参数值」按 ref
 // 记进 poseLastByRef。挂载顺序必须晚于 _bindLip —— 同一 internalModel 上
 // 监听器按注册顺序执行，_poseApply 在前、记录在后，记到的才是插值后的终值。

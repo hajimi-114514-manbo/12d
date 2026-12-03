@@ -66,16 +66,49 @@ def _qt_app():
 
 
 class _Job(object):
-    """一次取图请求（导出线程 -> 主线程）。"""
-    __slots__ = ("lane", "k", "dt", "done", "img", "err")
+    """一次取图请求（导出线程 -> 主线程）。
 
-    def __init__(self, lane, k):
+    v3.8.7 修复（**并发渲染错帧**，2026-12-03 实测）：
+      原来只存 (lane, k)，`_serve` 用 lane 上的**当前** motion/expression/lip
+      去渲染。但导出侧一次提交 workers×2 个未来帧（4 线程 -> 8 帧），这些
+      请求会**排队**；排队期间 lane 的字段已被后续 clip 改写 ——
+      于是「旧 clip 的 k」被「新 clip 的动作」渲染，产出一帧错动作画面。
+
+      实测证据（197.0~203.5s，覆盖 200.14s 的 c24_s0 -> c24_s1_h0 切换）：
+        · 页面 __poseArm 被调用 workers=1 时 4 次、workers=4 时 **12 次**
+          （同一次动作切换被重复下发，每次都会重拍姿态快照）
+        · 结果：一次 12 帧的平滑插值被拆成多段互相打断的插值，
+          峰值参数差从 19.78 涨到 30.00（+52%）
+        · 成品表现：切换那帧的帧差 3.558（中位 0.339，10.5 倍），
+          workers=1 只有 0.741（2.0 倍）—— 即「动作切换顿跳」
+
+      修法：请求入队时把状态**快照**进 job，`_serve` 只认快照，
+      不再读 lane 的可变字段。这样无论排队多久、谁来改 lane，渲染结果都
+      严格对应请求发起时刻的意图。
+    """
+    __slots__ = ("lane", "k", "dt", "done", "img", "err",
+                 "motion", "expression", "lip", "lip_gain", "lip_tag",
+                 "wants_switch")
+
+    def __init__(self, lane, k, motion=None, expression=None, lip=None,
+                 lip_gain=1.0, lip_tag=""):
         self.lane = lane
         self.k = k
         self.dt = 1000.0 / 30.0
         self.done = threading.Event()
         self.img = None
         self.err = ""
+        # 请求时刻的状态快照（见类注释：不能用 lane 的可变字段）
+        self.motion = motion
+        self.expression = expression
+        self.lip = lip
+        self.lip_gain = float(lip_gain or 1.0)
+        self.lip_tag = str(lip_tag or "")
+        # 该 job 是否负责「发起 FORCE 动作切换」。
+        # 由 request() 按「本 k 是否落在该动作的起始步」一次性判定 ——
+        # 绝不能让多个排队 job 各自去读共享的 lane.motion_changed 布尔量，
+        # 否则同一次切换会被下发 N 次（N = 并发窗口大小）。
+        self.wants_switch = False
 
 
 class Lane(object):
@@ -319,6 +352,19 @@ class L2DAnimPump(object):
         k = self.k_for(t_local)
         dt_ms = 1000.0 / max(1.0, float(self.fps))
         key = self.state_key(model_path, motion, expression)
+        # **本次请求是否需要发起 FORCE 动作切换**（v3.8.7 并发修复的判定点）。
+        #
+        # 原来的做法：request 里把共享的 ln.motion_changed 置 True，_serve 读它
+        # 并发完后清掉。并发导出时 workers×2 个请求同时在飞，**每个排队请求
+        # 都会看到 True**，于是同一次动作切换被下发 N 次，每次都让页面重拍
+        # 姿态快照（_poseArm），把一段 12 帧的平滑插值打成多段互相打断的
+        # 插值 —— 成品上就是切换处单帧顿跳（实测 workers=1 跳变 0.741，
+        # workers=4 跳到 3.558，5 倍差）。
+        #
+        # 新的判定：只有「k 落在本动作的起始步」的那个请求负责切换。
+        # 起始步 = 本 clip 的第一帧（t_local≈0）或 lane 刚建立/刚换动作后的
+        # 第一个请求。由于 request 是在**同一把锁内**推进 ln.head 语义的，
+        # 锁内判定即可保证只有一个请求拿到切换权。
         with self._lock:
             ln = self._lanes.get(key)
             if ln is None:
@@ -340,6 +386,11 @@ class L2DAnimPump(object):
                     ln.motion_changed = True
                 if str(expression or "") != ln.expression:
                     ln.expression = str(expression or "")
+            # 切换权只在**锁内、且只给一个请求**（见上方长注释）。
+            # ln.motion_changed 在这里就地取走并清掉，后面的排队请求拿不到。
+            wants_switch = bool(ln.motion_changed)
+            if wants_switch:
+                ln.motion_changed = False
             # 口型表随请求带进来（同一 lane 不同台词的 lip 不同，要更新）
             tag = str(lip_tag or "")
             new_tbl = False
@@ -379,13 +430,29 @@ class L2DAnimPump(object):
                 ln.ring.clear()
                 ln.order = []
             # ring 命中：同 k 同网格就是同一张（下游只读，可安全共享）
-            if ln.grid == dt_ms and not new_tbl:
+            #
+            # v3.8.7：**必须把动作签名也纳入 key 判定**。原来只看
+            # (grid, new_tbl)，漏了「动作变了但网格和口型表都没变」的情形：
+            # 同一模型 c24_s0(smile02) -> c24_s1_h0(nf_right01)，dt 不变、
+            # lip 表也可能同长 —— 于是新 clip 的第一帧直接命中旧 ring 里
+            # 同 k 的图，**动作切换被静默吞掉**（画面停在旧动作上）。
+            # 现在：动作或表情变了就不许命中缓存。
+            if ln.grid == dt_ms and not new_tbl \
+                    and str(motion or "") == ln.motion \
+                    and str(expression or "") == ln.expression:
                 img = ln.ring.get(k)
                 if img is not None:
                     self._bump("ring_hit")
                     return img
-        job = _Job(ln, k)
+        # v3.8.7：把**请求时刻**的状态一并快照进 job（不能只传 ln + k）。
+        # 队列里可能积压 8 个未来帧，排队期间 lane 会被后续 clip 改写；
+        # 只按 lane 取状态就会用「新动作」渲染「旧 clip 的帧」——见 _Job 注释。
+        job = _Job(ln, k,
+                   motion=ln.motion, expression=ln.expression,
+                   lip=ln.lip, lip_gain=ln.lip_gain, lip_tag=ln.lip_tag)
         job.dt = dt_ms
+        # 切换权随 job 走：只有这一个请求会让页面发起 FORCE playMotion。
+        job.wants_switch = wants_switch
         self._bump("requests")
         self._q.put(job)
         # **饥饿检测**（真死锁场景）：导出 worker 若在 GUI 主线程里被同步
@@ -511,11 +578,26 @@ class L2DAnimPump(object):
             self._busy = False
 
     def _serve(self, job):
-        """主线程真正干活：确保 slot 已按该状态加载 -> seek -> 抓图。"""
+        """主线程真正干活：确保 slot 已按该状态加载 -> seek -> 抓图。
+
+        v3.8.7：**状态一律取自 job 快照**，不再读 ln.motion / ln.expression /
+        ln.lip —— 那三个字段是「当前时间线位置」的可变状态，而 job 是
+        「已经排进队列的某一帧」。两者在并发导出下会错位（见 _Job 注释）。
+        """
         ln = job.lane
         k = int(job.k)
         dt = float(job.dt)
         rd = self._renderer
+        # 快照优先；缺失（老调用方）才回退到 lane 当前值
+        motion = job.motion if job.motion is not None else ln.motion
+        expression = job.expression if job.expression is not None else ln.expression
+        lip = job.lip
+        lip_gain = job.lip_gain
+        lip_tag = job.lip_tag
+        # **motion_switch 取 job 快照里的切换权**，不再读共享的
+        # ln.motion_changed（4 线程并发时每个排队请求都会看到 True ->
+        # 同一次切换被下发 N 次 -> 每次都重拍姿态快照 -> 切换处顿跳）。
+        want_switch = bool(getattr(job, "wants_switch", False))
         ref = ln.ref
         if ref is None:
             ref = rd.register(ln.path)          # 原始大小写路径，不是键里的小写
@@ -527,19 +609,20 @@ class L2DAnimPump(object):
         if ln.grid != dt:
             ln.grid = dt
             ln.head = 0                         # 网格变了：页面从头走
-        img, new_roi = rd.render_animated({"ref": ref, "motion": ln.motion,
-                                           "expression": ln.expression,
-                                           "lip": ln.lip,
-                                           "lip_gain": ln.lip_gain,
+        img, new_roi = rd.render_animated({"ref": ref, "motion": motion,
+                                           "expression": expression,
+                                           "lip": lip,
+                                           "lip_gain": lip_gain,
                                            # v3.7.3：把「这张表属于哪个 clip」
                                            # 一起带下去，渲染层按 tag 变化
                                            # 强制重发 setLip（同 ref 连续
                                            # 多 clip 全靠这个字段换表）
-                                           "lip_tag": ln.lip_tag,
-                                           "motion_switch": ln.motion_changed},
+                                           "lip_tag": lip_tag,
+                                           "motion_switch": want_switch},
                                           model_id=ln.mid, k=k, dt_ms=dt,
                                           roi=ln.roi)
-        ln.motion_changed = False      # 消费掉，下一帧不再重复发 FORCE
+        # 切换权在 request() 锁内已取走，这里不需要再改共享标志
+        # （原来这里有 `ln.motion_changed = False`，是「谁最后跑谁清」的竞态源）。
         if new_roi:
             ln.roi = tuple(int(v) for v in new_roi)
         ln.renders += 1
