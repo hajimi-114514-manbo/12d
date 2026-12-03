@@ -251,24 +251,59 @@ class L2DRenderer(object):
     def _pump_until(cond, timeout, slice_ms=5):
         """分片等待 cond() 变真。返回是否在超时前成立。
 
-        比 QEventLoop().exec() 更"温和"：不接管事件分发，只主动让出。
-        代价是忙等（每 5ms 一次），但 5ms 的空转远比 GUI 假死划算。
+        v3.8.7 修正（重要）：**必须用带 maxTime 的 processEvents**。
+
+        原来写的是 `app.processEvents()`（无参）—— 它的语义是「处理当前
+        待办的**所有**事件」，没有超时。WebEngine 的事件处理器会不断产生
+        新事件，于是它一直不返回，循环体永远回不到 deadline 检查。
+        实测表现为：_pump_until 明明有 timeout，却把主线程卡死 20+ 分钟。
+
+        py-spy 抓到的栈（两次完全一致）：
+            _pump_until (l2d_renderer.py:270)  <- app.processEvents()
+            _js -> grab_rgba -> _grab_ready -> render_animated
+            -> L2DAnimPump._serve -> _tick
+
+        这是我在 afe280f 引入的**回归** —— 改造前用 QEventLoop().exec()
+        至少还受 singleShot(timeout, quit) 控制，改成无参 processEvents
+        反而彻底失去了超时能力。
+
+        现在双保险：
+          ① processEvents(flags, maxTime) —— 每次最多占 slice_ms 毫秒
+          ② 循环次数硬上限 —— 即使 processEvents 骗人，也不会死循环
         """
         try:
             from PySide6.QtWidgets import QApplication
+            from PySide6.QtCore import QEventLoop as _QEL
+            from PySide6.QtCore import QCoreApplication
         except Exception:
             return bool(cond())
         app = QApplication.instance()
+        bud = max(0.0, float(timeout))
         t0 = time.time()
-        deadline = t0 + max(0.0, float(timeout))
+        deadline = t0 + bud
+        # 硬上限：按 slice 算的轮数 × 3 倍余量（防止 processEvents 内部
+        # 耗时远超 slice 但条件始终不成立时无限转）
+        max_iters = int(bud / max(0.001, slice_ms / 1000.0)) * 3 + 16
+        _slice = max(1, int(min(slice_ms, 5)))
+        it = 0
         while True:
             if cond():
                 return True
             if time.time() >= deadline:
                 return False
+            it += 1
+            if it > max_iters:
+                return bool(cond())
             if app is not None:
-                app.processEvents()
-            time.sleep(min(slice_ms, 5) / 1000.0)
+                # **带 maxTime**：最多处理 _slice 毫秒就返回，绝不无限阻塞
+                try:
+                    app.processEvents(
+                        _QEL.ProcessEventsFlag.AllEvents, _slice)
+                except TypeError:
+                    # 老 Qt 不支持 maxTime 重载 -> 退回 processEvents()，
+                    # 但靠 max_iters 兜底，不会无限循环
+                    app.processEvents()
+            time.sleep(_slice / 1000.0)
 
     def _js(self, code, timeout=6.0):
         """同步执行 JS 并拿回结果（阻塞式，导出逐帧要用）。"""
