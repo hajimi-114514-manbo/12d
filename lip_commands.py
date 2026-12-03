@@ -339,6 +339,37 @@ def _lip_bind(wb, args):
     if not lp:
         return False, "voice_id 形态不合法（要 vc:<数字>）: %r" % (vid,), None
 
+    # v3.8.6：**校验时间重叠**（剧本创作会话实测反馈）。
+    #
+    # 原来这里只查「文件存不存在」，不看时间关系。实测踩到的例子：
+    #     clip c9      132.3 ~ 138.4
+    #     voice vc:32  138.39 ~ 142.18   （配音起点在 clip 之后）
+    #     -> 绑上了、lip.cover 也说 bound，但重叠 0%，画面上嘴根本不动
+    #
+    # 更麻烦的是 lip.auto 会**跳过已绑定的 clip**，所以这个 0% 绑定
+    # 会一直占着位置，导致「看起来绑了、实际没动」，而且不会报错。
+    #
+    # 阈值 30% 由剧本创作会话给定：低于配音时长的三成，
+    # 就认为绑定无意义。给 force=true 留逃生口（确实要硬绑时用）。
+    try:
+        cs = float(clip.get("start") or 0.0)
+        cd = float(clip.get("dur") or 0.0)
+        vt = float(vc.get("t") or 0.0)
+        vd = float(vc.get("dur") or 0.0)
+        ov = max(0.0, min(cs + cd, vt + vd) - max(cs, vt))
+        ratio = (ov / vd) if vd > 1e-9 else 0.0
+        _force = bool(args.get("force"))
+        if ratio < 0.3 and not _force:
+            return False, (
+                "绑定无效：语音只有 %.0f%% 落在立绘时间内"
+                "（立绘 %.2f~%.2f，语音 %.2f~%.2f），画面上嘴不会动。"
+                "要强行绑请加 force=true"
+                % (ratio * 100.0, cs, cs + cd, vt, vt + vd)), {
+                "clip": _figure_brief(clip), "voice": _voice_brief(vc),
+                "overlap_ratio": round(ratio, 3), "rejected": "low_overlap"}
+    except (TypeError, ValueError):
+        pass        # 时间字段不干净时不拦，交给导出层处理
+
     clip["lip"] = lp
     data = {"clip": _figure_brief(clip), "voice": _voice_brief(vc),
             "gain": lp.get("gain", 1.0)}

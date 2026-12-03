@@ -139,6 +139,24 @@ def _cmd_project_load(wb, args):
             with contextlib.suppress(Exception): wb.seek(0.0)
             with contextlib.suppress(Exception): wb.stop_play()
         with contextlib.suppress(Exception): wb._sources.close_all()
+        # v3.8.6：**语音包络缓存也必须失效**（剧本创作会话实测反馈）。
+        #
+        # 原来这里只清素材缓存（_sources.close_all），语音包络缓存
+        # （lip_sync._CACHE）从不清理：
+        #   · lip_sync.CACHE 的键含 mtime+size，音频重写后本应未命中
+        #   · 但切工程时留着上一个工程的几十条包络，纯属浪费内存
+        #   · 更麻烦的是「改完语音但缓存未失效」这类怀疑无法自证 ——
+        #     清一次的成本是毫秒级，比留着隐患划算
+        #
+        # 同时清 clip_timeline 的波形缓存（时间轴画图用的另一套）。
+        with contextlib.suppress(Exception):
+            import lip_sync as _LS
+            _LS.clear_cache()
+        with contextlib.suppress(Exception):
+            import clip_timeline as _CT
+            _c = getattr(_CT, "_VOICE_WAVE_CACHE", None)
+            if isinstance(_c, dict):
+                _c.clear()
         wb.proj = proj
         wb.proj_dir = d
         wb._loading = True
@@ -1828,14 +1846,50 @@ def _cmd_export_run(wb, args):
             _seg_v = 0.0
         except Exception as e:
             return False, "启动导出失败: %s" % e, None
-        return True, ("已启动视频导出 -> %s（animate=%s，workers=%s%s）"
+        # v3.8.6：回包带上「导的是哪份工程」的指纹，让调用方能自证
+        # （剧本创作会话两次「导出的是旧内容」都是靠人肉核对发现的）。
+        #
+        #   project_fingerprint：与 export_segments.proj_hash 同口径，
+        #     直接跟 manifest/state 里的值比就知道是不是同一份
+        #   clips / dialogue：最快的人眼核对数字
+        #   overwriting / old_size：目标文件原本是否存在、多大
+        #     —— 原来这里是静默 os.remove + 重建，调用方无从判断
+        _fp = None
+        _nclips = _ndlg = None
+        try:
+            import export_segments as _SEG2
+            _proj_now = getattr(wb, "proj", None) or {}
+            _fp = _SEG2.proj_hash(_proj_now, None)
+            _nclips = sum(len(t.get("clips") or [])
+                          for t in (_proj_now.get("tracks") or []))
+            _ndlg = len(_proj_now.get("dialogue") or [])
+        except Exception:
+            pass
+        _existed = False
+        _old_size = 0
+        try:
+            if _os.path.isfile(path):
+                _existed = True
+                _old_size = _os.path.getsize(path)
+        except OSError:
+            pass
+        _warn = ""
+        if _existed:
+            _warn = "（**覆盖**了已存在文件，原 %d 字节）" % _old_size
+        return True, ("已启动视频导出 -> %s（animate=%s，workers=%s%s）%s"
                       % (path, bool(anim), _workers or "默认",
-                         "，分段 %.0fs" % _seg_v if _seg_v > 0 else "")), {
+                         "，分段 %.0fs" % _seg_v if _seg_v > 0 else "",
+                         _warn)), {
             "path": path, "async": True,
             "animate": bool(anim),
             "workers": _workers or None,
             "fps": _fps or None,
-            "segment_sec": _seg_v or None}
+            "segment_sec": _seg_v or None,
+            "project_fingerprint": _fp,
+            "clips": _nclips,
+            "dialogue": _ndlg,
+            "overwriting": _existed,
+            "old_size": _old_size}
     if kind in ("audio", "srt"):
         try:
             wb._export_sidecar(kind, path)

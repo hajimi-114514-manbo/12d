@@ -4588,6 +4588,19 @@ try:
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE, creationflags=0x08000000, timeout=600)
                 self.progress.emit(98)
+                # v3.8.6：**finalizing 阶段**（剧本创作会话实测反馈）。
+                #
+                # 原来从「画面写完」到「真正可用」之间只有 muxing 一个 stage，
+                # 而这中间要做两件慢事：
+                #   ① ffmpeg 混音，timeout 上限 600 秒
+                #   ② 把 .mux_xxx.mp4 替换成目标文件（跨盘时是整文件复制）
+                # 期间 frames_done == frames_total 但 stage 停在 muxing，
+                # 调用方看到「帧数满了、文件不涨、CPU 还在烧」，
+                # 合理判成死锁 —— 剧本创作会话就这么误判过，白排查了半天。
+                #
+                # 加了 finalizing 之后：帧数满 + stage=finalizing
+                # 就能明确区分「正在收尾」和「卡死了」。
+                export_progress_set_stage("finalizing")
                 if r.returncode == 0 and os.path.isfile(finalp):
                     # **不能直接 os.replace 跨盘**：finalp 在系统临时目录
                     # （通常 C:），用户输出可能在 D:/E:，os.replace 会抛
