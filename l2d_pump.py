@@ -626,8 +626,15 @@ class L2DAnimPump(object):
         if new_roi:
             ln.roi = tuple(int(v) for v in new_roi)
         ln.renders += 1
-        if img is None or not getattr(img, "size", 0):
-            ln.last_err = (rd.stats().get("err", "") or "渲染返回空")[:200]
+        # v3.8.9：用渲染器同一个判据（不透明像素**占比**），不再只看非空。
+        # 只看非空会让「几乎全透明」的残废帧算成 served，成品缺立绘而
+        # pump 统计全 0（剧本创作实测：885/1290 帧缺立绘、.done 却全 0）。
+        try:
+            usable = rd._frame_usable(img)
+        except Exception:
+            usable = bool(img is not None and getattr(img, "size", 0))
+        if not usable:
+            ln.last_err = (rd.stats().get("err", "") or "渲染返回空/近全透明")[:200]
             self._bump("failed")
             return
         self._bump("served")

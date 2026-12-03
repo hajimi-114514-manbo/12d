@@ -4616,7 +4616,15 @@ try:
                             _st = dict(getattr(_pm, "stats", {}) or {})
                             _skip = int(_st.get("skipped", 0))
                             _starved_n = int(_st.get("starved", 0))
-                            _bad = max(_skip, _starved_n)
+                            # v3.8.9：**failed 必须计入**。
+                            # 原来只看 skipped/starved，而这两个只在「request
+                            # 开头直接返回 None」时才涨。渲染出来但几乎全透明
+                            # 的残废帧走的是 `_bump("failed")` 那条路 ——
+                            # 剧本创作实测 885/1290 帧（68.6%）缺立绘，
+                            # 而哨兵里 skipped/starved 全 0，health check
+                            # 一次都没报警，导出「成功」交了个废片。
+                            _failed_n = int(_st.get("failed", 0))
+                            _bad = max(_skip, _starved_n) + _failed_n
                             _ratio = (_bad / float(written)) if written else 0.0
                             # 把泵状态写进进度快照，调用方实时可见
                             _PROG_PUMP.update({

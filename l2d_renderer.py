@@ -705,6 +705,58 @@ class L2DRenderer(object):
     # pump.skipped / ratio>20% 自动停止兜底（不再静默）。
     GRAB_BUDGET_S = 6.0
 
+    # 判定「这张图算不算真的渲染出来了」。
+    #
+    # v3.8.9（2026-12-04，剧本创作报「多惠静默缺失 28.8 秒」）：
+    #
+    # 原来是 `int(img[..., 3].max()) > 8` —— **整帧里只要有 1 个不透明像素
+    # 就算成功**。这留下一个极隐蔽的失效通道：
+    #
+    #   主线程被占死/纹理没上传完时，页面可能吐出一张「几乎全透明，
+    #   只剩边缘几个像素」的 PNG。旧判据让它通过，于是：
+    #     · _grab_ready 返回这张图 -> pump._serve 判定 img 非空 -> served+1
+    #     · 成品里那一帧的立绘区是空的（背景透出来）
+    #     · **pump.skipped / failed 全是 0，哨兵报告一切正常**
+    #   实测现场：s_6m33_7m16.mp4 有 885/1290 帧（68.6%）缺立绘，
+    #   而 .done 里 pump 全 0 —— 就是这个判据放过去的。
+    #
+    # 新判据：看**不透明像素的占比**，而不是「最大值」。
+    #   · 正常立绘 bbox 裁剪图：alpha>8 的占比 ~40~60%（实测 anon 342x629
+    #     约 46%，tae 339x647 约 44%）
+    #   · 全透明图：0
+    #   · 只有边缘几个像素：< 0.1%
+    # 取 0.5% 作阈值 —— 比真实立绘低两个数量级，不会误伤窄条立绘；
+    # 又能挡住「只剩几个像素」的残废帧。
+    #
+    # 为什么不用绝对像素数：bbox 尺寸随模型变化（274 宽的 tae 到 345 宽的
+    # anon），绝对数不好定；占比天然归一。
+    MIN_OPAQUE_RATIO = 0.005      # 0.5%
+
+    def _frame_usable(self, img):
+        """这张抓图算不算「真的画出来了」。返回 bool。"""
+        if img is None or not getattr(img, "size", 0):
+            return False
+        try:
+            if img.ndim != 3 or img.shape[2] < 4:
+                return False
+            a = img[..., 3]
+            px = int(a.shape[0]) * int(a.shape[1])
+            if px <= 0:
+                return False
+            opaque = int((a > 8).sum())
+            ratio = opaque / float(px)
+            if ratio >= self.MIN_OPAQUE_RATIO:
+                return True
+            # 不合格：记清楚原因，让上层/日志能看见（不再静默）
+            self._last_err = ("frame unusable: opaque %.3f%% < %.1f%% "
+                              "(%d/%d px)"
+                              % (ratio * 100.0, self.MIN_OPAQUE_RATIO * 100.0,
+                                 opaque, px))
+            return False
+        except Exception as e:
+            self._last_err = "frame check failed: %r" % (e,)
+            return False
+
     def _grab_ready(self, roi, tries=6, budget=None):
         """抓一帧，空图就重画再抓（**不推进相位**）。
 
@@ -798,7 +850,7 @@ class L2DRenderer(object):
             one = min(8.0, max(0.3, share))
             one = min(one, max(0.2, remain - 0.05))   # 仍不许超支
             img = self.grab_rgba(roi, timeout=one)
-            if img is not None and img.size and int(img[..., 3].max()) > 8:
+            if self._frame_usable(img):
                 return img
             left = max(1, left - 1)
             # redraw 的超时同样按剩余预算动态给，**不是固定门槛 4.2s**。
