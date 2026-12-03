@@ -1838,12 +1838,29 @@ def _cmd_export_run(wb, args):
         except (TypeError, ValueError):
             _seg_v = 0.0
         try:
-            wb._start_export(path, 1.0, _fps, _workers, bool(anim),
+            # v3.8.6：暴露 scale（剧本创作会话实测反馈「export.run 不接受 scale」）。
+            # 原来这里写死 1.0，而 _start_export 的签名本来就有这个参数，
+            # 只是联动层没传 —— 于是想导低分辨率降内存的人无从下手。
+            # 注意：**scale 只影响输出尺寸，不影响 L2D 渲染分辨率**
+            # （l2d_pump 用模型原始分辨率渲染，合成后再缩放到画布），
+            # 所以它不能用来降 L2D 的内存峰值，只能减小文件体积。
+            _scale_raw = args.get("scale")
+            if _scale_raw is None:
+                _scale_v = 1.0
+            else:
+                try:
+                    _scale_v = float(_scale_raw)
+                except (TypeError, ValueError):
+                    return False, "scale 必须是数字（0.1~1.0）", None
+                if not (0.1 <= _scale_v <= 1.0):
+                    return False, "scale 只支持 0.1~1.0（1.0 = 跟工程分辨率）", None
+            wb._start_export(path, _scale_v, _fps, _workers, bool(anim),
                              segment_sec=_seg_v)
         except TypeError:
             # 老签名没有 segment_sec（理论不会发生，防御性）
             wb._start_export(path, 1.0, _fps, _workers, bool(anim))
             _seg_v = 0.0
+            _scale_v = 1.0
         except Exception as e:
             return False, "启动导出失败: %s" % e, None
         # v3.8.6：回包带上「导的是哪份工程」的指纹，让调用方能自证
@@ -1876,14 +1893,16 @@ def _cmd_export_run(wb, args):
         _warn = ""
         if _existed:
             _warn = "（**覆盖**了已存在文件，原 %d 字节）" % _old_size
-        return True, ("已启动视频导出 -> %s（animate=%s，workers=%s%s）%s"
+        return True, ("已启动视频导出 -> %s（animate=%s，workers=%s%s%s）%s"
                       % (path, bool(anim), _workers or "默认",
                          "，分段 %.0fs" % _seg_v if _seg_v > 0 else "",
+                         "，缩放 %.2f" % _scale_v if _scale_v != 1.0 else "",
                          _warn)), {
             "path": path, "async": True,
             "animate": bool(anim),
             "workers": _workers or None,
             "fps": _fps or None,
+            "scale": _scale_v,
             "segment_sec": _seg_v or None,
             "project_fingerprint": _fp,
             "clips": _nclips,
