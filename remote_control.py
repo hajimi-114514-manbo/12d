@@ -1844,6 +1844,23 @@ def _cmd_export_run(wb, args):
             # 注意：**scale 只影响输出尺寸，不影响 L2D 渲染分辨率**
             # （l2d_pump 用模型原始分辨率渲染，合成后再缩放到画布），
             # 所以它不能用来降 L2D 的内存峰值，只能减小文件体积。
+            # v3.8.7：时间段导出（UI 同步支持）
+            #   from_sec / to_sec  区间秒数；缺省 = 全片
+            #   两者都给且 to>from 才生效，否则忽略（不让调用方猜错）
+            _tr = None
+            try:
+                _f = args.get("from_sec")
+                _t = args.get("to_sec")
+                if _f is not None and _t is not None:
+                    _fv, _tv = float(_f), float(_t)
+                    if _fv >= 0 and _tv > _fv:
+                        _tr = (_fv, _tv)
+            except (TypeError, ValueError):
+                return (False, "from_sec/to_sec 必须是数字（秒），"
+                               "且 to_sec > from_sec", None)
+            # v3.8.7：是否带音轨。默认 True（老行为不变）
+            _wa = args.get("with_audio")
+            _wa = True if _wa is None else bool(_wa)
             _scale_raw = args.get("scale")
             if _scale_raw is None:
                 _scale_v = 1.0
@@ -1855,7 +1872,8 @@ def _cmd_export_run(wb, args):
                 if not (0.1 <= _scale_v <= 1.0):
                     return False, "scale 只支持 0.1~1.0（1.0 = 跟工程分辨率）", None
             wb._start_export(path, _scale_v, _fps, _workers, bool(anim),
-                             segment_sec=_seg_v)
+                             segment_sec=_seg_v, time_range=_tr,
+                             with_audio=_wa)
         except TypeError:
             # 老签名没有 segment_sec（理论不会发生，防御性）
             wb._start_export(path, 1.0, _fps, _workers, bool(anim))
@@ -1904,6 +1922,8 @@ def _cmd_export_run(wb, args):
             "fps": _fps or None,
             "scale": _scale_v,
             "segment_sec": _seg_v or None,
+            "time_range": list(_tr) if _tr else None,
+            "with_audio": _wa,
             "project_fingerprint": _fp,
             "clips": _nclips,
             "dialogue": _ndlg,

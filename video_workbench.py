@@ -31,7 +31,7 @@ from PySide6.QtGui import (QImage, QPixmap, QIcon, QKeySequence, QShortcut,
                            QPainter, QFont)
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel,
                                QFileDialog, QStackedLayout, QFrame, QSplitter,
-                               QMessageBox, QApplication)
+                               QMessageBox, QApplication, QCheckBox)
 from qfluentwidgets import (Pivot, CardWidget, PrimaryPushButton, PushButton,
                             ToolButton, ComboBox, SpinBox, DoubleSpinBox,
                             StrongBodyLabel, BodyLabel, CaptionLabel,
@@ -6083,7 +6083,10 @@ class VideoWorkbench(QWidget):
                 TOAST.toast_warn(self, "帧率无效", "帧率需为 1-120 的整数，请修正后再导出", duration=4000)
                 return
             path, scale, fps, workers, animate, codec = dlg.result_values()
-            self._start_export(path, scale, fps, workers, animate, codec)
+            # v3.8.7：带上时间段与音轨选项
+            self._start_export(path, scale, fps, workers, animate, codec,
+                               time_range=dlg.export_range(),
+                               with_audio=dlg.export_with_audio())
 
     def _export_sidecar(self, kind, path):
         """导出附属产物：仅音轨 / SRT 字幕（v3.6.2）。
@@ -6115,7 +6118,8 @@ class VideoWorkbench(QWidget):
             TOAST.toast_warn(self, "未导出", msg, duration=5000)
 
     def _start_export(self, path, scale, fps=None, workers=None, animate=None,
-                      codec=None, segment_sec=0.0):
+                      codec=None, segment_sec=0.0, time_range=None,
+                      with_audio=True):
         self.stop_play()
         self.act_export.setEnabled(False)
         # v3.5.11：L2D 立绘预渲染（**必须在主线程做**——渲染依赖
@@ -6227,7 +6231,9 @@ class VideoWorkbench(QWidget):
                                                    codec=codec,
                                                    aid=getattr(self, "_cur_aid", None),
                                                    parent=self,
-                                                   segment_sec=segment_sec)
+                                                   segment_sec=segment_sec,
+                                                   time_range=time_range,
+                                                   with_audio=with_audio)
         self._export_worker.progress.connect(self._export_progress)
         self._export_worker.done.connect(self._export_done)
         self._export_worker.start()
@@ -6466,6 +6472,62 @@ class _ExportDialog(MessageBoxBase):
                                        % TH.t("text_dim"))
         self.viewLayout.addWidget(self.est_lbl)
 
+        # ---- v3.8.7：导出范围与音轨（用户提的两个需求）----
+        #
+        # ① 分时间段导出：长片子改一小段也要重导全片，成本太高。
+        #    现在可选「只导 A~B 秒」，配合起止时间两个输入框。
+        # ② 不含音轨：有时只要画面（给外面配音/做素材），
+        #    跳过混音能省一次 ffmpeg 调用（几秒到几十秒）。
+        _vb.addWidget(QLabel("导出范围", self))
+        r7 = QHBoxLayout()
+        self.chk_range = QCheckBox("只导指定时间段", self)
+        self.ed_t0 = LineEdit(self)
+        self.ed_t1 = LineEdit(self)
+        for e in (self.ed_t0, self.ed_t1):
+            e.setPlaceholderText("秒")
+            e.setFixedWidth(90)
+            e.setEnabled(False)
+        self.ed_t0.setPlaceholderText("从…")
+        self.ed_t1.setPlaceholderText("到…")
+
+        def _toggle_range(on):
+            self.ed_t0.setEnabled(bool(on))
+            self.ed_t1.setEnabled(bool(on))
+            if on:
+                # 默认填全片，用户改一个数就行
+                with contextlib.suppress(Exception):
+                    dur = V.project_duration(self.proj)
+                    if not (self.ed_t0.text() or "").strip():
+                        self.ed_t0.setText("0")
+                    if not (self.ed_t1.text() or "").strip():
+                        self.ed_t1.setText("%.1f" % dur)
+            self._refresh_estimate()
+
+        self.chk_range.toggled.connect(_toggle_range)
+        r7.addWidget(self.chk_range)
+        r7.addWidget(QLabel("从", self))
+        r7.addWidget(self.ed_t0)
+        r7.addWidget(QLabel("到", self))
+        r7.addWidget(self.ed_t1)
+        r7.addWidget(CaptionLabel("秒", self))
+        r7.addStretch(1)
+        _vb.addLayout(r7)
+        self.range_hint = CaptionLabel(
+            "留空 = 全片。分段导出（segment_sec）与时间段同时用时，"
+            "分段覆盖所选区间。", self)
+        self.range_hint.setWordWrap(True)
+        self.range_hint.setStyleSheet("color:%s; font-size:11px;"
+                                      % TH.t("text_dim"))
+        _vb.addWidget(self.range_hint)
+
+        r8 = QHBoxLayout()
+        self.chk_noaudio = QCheckBox("不含音轨（只导画面）", self)
+        self.chk_noaudio.setToolTip(
+            "跳过混音与合流。适合另配 BGM、导出无声素材、或只想快速看画面。")
+        r8.addWidget(self.chk_noaudio)
+        r8.addStretch(1)
+        _vb.addLayout(r8)
+
         self.cmb_out.currentIndexChanged.connect(self._refresh_estimate)
         self.cmb_fps.currentIndexChanged.connect(self._on_fps_changed)
         self.cmb_workers.currentIndexChanged.connect(self._refresh_estimate)
@@ -6634,6 +6696,49 @@ class _ExportDialog(MessageBoxBase):
         workers = self._workers_value()
         return (os.path.normpath(self.ed_path.text().strip()), scale, fps,
                 workers, self._animate_value(), self._encoder_value())
+
+    # ---- v3.8.7：导出范围与音轨 ----
+    def export_range(self):
+        """返回 (start_sec, end_sec) 或 None（全片）。
+
+        不合法（非数字/起止颠倒/负数）一律当全片并提示，
+        **绝不静默导错区间** —— 那是「导出内容不对」最常见的来源。
+        """
+        if not self.chk_range.isChecked():
+            return None
+        try:
+            a = float((self.ed_t0.text() or "").strip() or 0)
+            b = float((self.ed_t1.text() or "").strip())
+        except (TypeError, ValueError):
+            TOAST.toast_warn(self, "时间段无效",
+                             "起止时间必须是数字（秒），本次按全片导出",
+                             duration=4000)
+            return None
+        dur = 0.0
+        with contextlib.suppress(Exception):
+            dur = float(V.project_duration(self.proj))
+        if b <= a:
+            TOAST.toast_warn(self, "时间段无效",
+                             "结束时间必须大于开始时间，本次按全片导出",
+                             duration=4000)
+            return None
+        if a < 0:
+            a = 0.0
+        if dur > 0 and a >= dur:
+            TOAST.toast_warn(self, "时间段无效",
+                             "开始时间 %.1fs 超过工程时长 %.1fs，本次按全片导出"
+                             % (a, dur), duration=4000)
+            return None
+        if dur > 0 and b > dur:
+            b = dur
+        return (a, b)
+
+    def export_with_audio(self):
+        """是否带音轨。默认 True（老行为不变）。"""
+        try:
+            return not self.chk_noaudio.isChecked()
+        except Exception:
+            return True
 
 class _ImportModelDialog(MessageBoxBase):
     """导入模型对话框（用户需求：命名 + 一级分类 + 二级改模人 + 缩略图）。

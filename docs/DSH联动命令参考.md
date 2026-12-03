@@ -901,12 +901,38 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 |---|---|---|
 | kind | string | `video`（mp4）/ `audio`（音轨）/ `srt`（字幕）/ `webgal`（WebGAL 工程） |
 | path | string | 可选，默认存到工程目录 |
+| **from_sec** | number | **可选，时间段起点（秒）**。与 `to_sec` 同时给才生效（v3.8.7） |
+| **to_sec** | number | **可选，时间段终点（秒）**。必须 `> from_sec`，否则忽略 |
+| **with_audio** | bool | **可选，默认 `true`**。`false` = 只导画面，跳过混音（v3.8.7） |
+| scale | number | 可选，0.1~1.0（1.0 = 跟工程分辨率）。**注意：只影响输出尺寸，不影响 L2D 渲染分辨率** |
+| segment_sec | number | 可选，分段导出（≥10 秒才生效），崩溃后续传 |
+| animate | bool | 默认 `true`。关掉会得到定格立绘 |
+| workers / fps | number | 可选，帧级并行线程数 / 覆盖帧率 |
 
 ```json
 {"cmd": "export.run", "args": {"kind": "srt"}}
 {"cmd": "export.run", "args": {"kind": "audio", "path": "D:/out/bgm.wav"}}
 {"cmd": "export.run", "args": {"kind": "video", "path": "D:/out/成片.mp4"}}
 ```
+
+**时间段导出（v3.8.7）** —— 改了一小段不用重导全片：
+
+```json
+{"cmd": "export.run", "args": {
+    "kind": "video", "path": "D:/out/片段.mp4",
+    "from_sec": 300, "to_sec": 360, "with_audio": false
+}}
+```
+帧数 = `(to_sec - from_sec) × fps`。回包 `data.time_range` / `data.with_audio`
+会回显实际生效的值，便于核对（传了非法区间会被忽略并回落全片，
+回包里 `time_range: null` 就是没生效）。
+
+**不含音轨** —— 只要画面时用，跳过混音 + ffmpeg 合流，省几秒到几十秒：
+
+```json
+{"cmd": "export.run", "args": {"kind": "video", "with_audio": false}}
+```
+成品没有音频流（用 `ffprobe` 查不到 `Audio:` 那行）。
 
 ### `export.stop`
 **强制停止**正在跑的视频导出。`export.run` 的 `kind=video` 是异步的，

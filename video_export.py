@@ -4148,7 +4148,8 @@ try:
 
         def __init__(self, proj, out_path, preview_scale=1.0, fps=None,
                      quality=None, workers=None, l2d_animate=None, parent=None,
-                     codec=None, aid=None, segment_sec=None):
+                     codec=None, aid=None, segment_sec=None,
+                     time_range=None, with_audio=True):
             super().__init__(parent)
             self.proj = proj
             self.path = out_path
@@ -4191,6 +4192,20 @@ try:
             # 防上一次导出残留的 enabled 泄漏进来；② cancel 时叫醒阻塞在
             # 泵上的合成线程。None（脚本/测试直接 run()）= 不动全局状态。
             self.l2d_animate = None if l2d_animate is None else bool(l2d_animate)
+            # v3.8.7：导出时间段（用户需求「长片子改一小段不用重导全片」）。
+            # time_range=None/非法 -> 全片（老行为不变）。
+            # 合法 = (start_sec, end_sec)，两者都 >=0 且 end > start。
+            self.time_range = None
+            with contextlib.suppress((TypeError, ValueError)):
+                if time_range is not None and len(time_range) == 2:
+                    a = float(time_range[0])
+                    b = float(time_range[1])
+                    if a >= 0 and b > a:
+                        self.time_range = (a, b)
+            # v3.8.7：是否带音轨（用户需求「只要画面」）。
+            # False 时跳过混音 + ffmpeg 合流，省几秒到几十秒，
+            # 且不受「无 ffmpeg 就没声音」影响（本来就没有）。
+            self.with_audio = bool(with_audio)
             self._cancel = False
             # v3.8.6：泵故障自动停止时给用户的说明（None = 不是泵故障）
             self._l2d_fatal_msg = ""
@@ -4272,6 +4287,12 @@ try:
                 fps = self.fps_override or float(self.proj["fps"])
                 n = max(1, int(round(
                     V.project_duration(self.proj, self.aid) * fps)))
+                # v3.8.7：时间段支持。_t0 是所选区间起点（秒），
+                # 帧号 i 对应时间 = _t0 + i/fps。全片时 _t0=0，行为不变。
+                _t0 = float(self.time_range[0]) if self.time_range else 0.0
+                if self.time_range:
+                    _span = float(self.time_range[1]) - _t0
+                    n = max(1, int(round(_span * fps)))
                 # v3.8.3：开跑就把进度快照初始化好（export.progress 据此算 ETA）
                 export_progress_reset(self.path, fps=fps, frames_total=n)
                 vw = cv2.VideoWriter(self.path,
@@ -4509,8 +4530,9 @@ try:
                                "（已完成的分段已保存，重跑可就地续传）"))
                         return
                     while nxt < n and len(window) < nw * 2:
+                        # v3.8.7：加时间段偏移（全片时 _t0=0，行为不变）
                         window.append(pool.submit(self._compose_parallel,
-                                                  nxt / fps))
+                                                  _t0 + nxt / fps))
                         nxt += 1
                     frame = window.popleft().result()
                     if frame.shape[0] != H or frame.shape[1] != W:
@@ -4640,7 +4662,9 @@ try:
                     #   在句子中间被切断，且断点续传时音频不用重算）
                     export_progress_set_stage("merging")
                     try:
-                        _audio = mix_audio(self.proj, 44100, self.aid)
+                        # v3.8.7：用户勾了「不含音轨」就跳过混音
+                        _audio = (mix_audio(self.proj, 44100, self.aid)
+                                  if self.with_audio else None)
                         _wavp = None
                         if _audio is not None and np.any(_audio):
                             _wavp = tempfile.mktemp(suffix=".wav")
@@ -4697,7 +4721,9 @@ try:
                 # `mix_audio(...) if self.scale >= 1.0 else None`，导致所有
                 # 非「跟工程」档位（720p/540p/480p）导出**静默无声**——
                 # 混音与画面缩放毫无关系，缩放只影响编码分辨率。
-                audio = mix_audio(self.proj, 44100, self.aid)
+                # v3.8.7：不含音轨时直接跳过混音 + 合流
+                audio = (mix_audio(self.proj, 44100, self.aid)
+                         if self.with_audio else None)
                 if audio is None or not np.any(audio):
                     self._emit_done(True, self.path)
                     return
@@ -4789,15 +4815,22 @@ try:
                 #   · 调用方只看到「文件不涨了」，分不清是写完还是坏了
                 #
                 # 实测就是这样丢了一次 211 MB / 473 秒的导出。
-                # release() 在异常路径上至少能把已编码的部分固化成可读文件
-                # （cv2 会写入 moov，虽然可能缺尾部帧，但至少能播、能续查）。
+                #
+                # v3.8.7 修正：原来这里无条件 release + 打印「异常路径」，
+                # 但 finally 与 try 同作用域，locals() 里**永远**有 vw
+                # —— 于是每次正常运行也会打印那条误导性日志。
+                #
+                # 判定「是否异常退出」用进度快照：正常路径都走 _emit_done()
+                # -> export_progress_done() 把 active 置 False；
+                # 若此刻 active 还是 True，说明异常/提前 return 没走 _emit_done。
                 try:
+                    _abnormal = bool(export_progress().get("active"))
                     _vw_local = locals().get("vw")
-                    if _vw_local is not None:
+                    if _abnormal and _vw_local is not None:
                         with contextlib.suppress(Exception):
                             _vw_local.release()
                             print("[导出] finally 兜底释放了 VideoWriter"
-                                  "（异常路径，已尽量固化文件）")
+                                  "（异常退出，已尽量固化文件）")
                 except Exception:
                     pass
                 cv2.setNumThreads(0)     # 恢复 cv2 全局默认（预览还要用）
