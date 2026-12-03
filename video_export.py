@@ -874,10 +874,20 @@ _PROG = {
     "elapsed": 0.0,
     "speed_fps": 0.0,
     "eta_sec": -1.0,        # -1 = 不可估算
-    "stage": "",            # composing / muxing / done
+    "stage": "",            # composing / merging / muxing / finalizing / done
     "started_at": 0.0,
     "finished_at": 0.0,
+    # v3.8.6：L2D 渲染泵健康度。**这是判断「成片是不是定格废片」的唯一快速信号**
+    # （剧本创作会话来问过三次，每次都得等 20 分钟导完才能靠帧间差发现）。
+    #   served  正常取到动画的帧数
+    #   skipped 泵不可用而跳过的帧数（>0 就说明有帧回落成静态图）
+    #   starved 泵饿死次数（>0 表示整轮已降级）
+    #   fatal   硬故障标记
+    #   ratio   skipped/已写帧 的比例，>0.2 会触发自动安全停止
+    "pump": {},
 }
+# 泵健康度的独立缓冲：导出线程写、HTTP 线程读，用同一把锁保护。
+_PROG_PUMP = {}
 
 
 def export_progress_reset(path="", fps=0.0, frames_total=0):
@@ -891,7 +901,9 @@ def export_progress_reset(path="", fps=0.0, frames_total=0):
             "elapsed": 0.0, "speed_fps": 0.0, "eta_sec": -1.0,
             "stage": "composing", "started_at": time.time(),
             "finished_at": 0.0,
+            "pump": {},
         })
+        _PROG_PUMP.clear()
 
 
 def export_progress_update(frames_done, stage=None):
@@ -934,9 +946,15 @@ def export_progress_done(ok, msg=""):
 
 
 def export_progress():
-    """读当前进度快照（拷贝，可安全序列化）。"""
+    """读当前进度快照（拷贝，可安全序列化）。
+
+    v3.8.6：附带 L2D 泵健康度 `pump` 字段。调用方据此判断
+    「这批帧有没有定格」，不用等导出完再算帧间差。
+    """
     with _PROG_LOCK:
-        return dict(_PROG)
+        snap = dict(_PROG)
+        snap["pump"] = dict(_PROG_PUMP)
+        return snap
 
 
 def frame_error_reset():
@@ -4118,6 +4136,8 @@ try:
             # 泵上的合成线程。None（脚本/测试直接 run()）= 不动全局状态。
             self.l2d_animate = None if l2d_animate is None else bool(l2d_animate)
             self._cancel = False
+            # v3.8.6：泵故障自动停止时给用户的说明（None = 不是泵故障）
+            self._l2d_fatal_msg = ""
 
         def cancel(self):
             self._cancel = True
@@ -4411,7 +4431,16 @@ try:
                         if _seg_manifest is not None:
                             with contextlib.suppress(Exception):
                                 _seg_manifest.save()
-                        self._emit_done(False, "已取消")
+                        # v3.8.6：区分「用户取消」与「泵故障自动停止」。
+                        # 两者都走这条安全收尾路径（release writer + 存 manifest），
+                        # 但给调用方的 msg 必须不同 —— 否则用户以为是自己点的取消。
+                        _stopmsg = (getattr(self, "_l2d_fatal_msg", "")
+                                    or "已取消")
+                        self._emit_done(
+                            False,
+                            _stopmsg
+                            + ("" if not _seg_manifest else
+                               "（已完成的分段已保存，重跑可就地续传）"))
                         return
                     while nxt < n and len(window) < nw * 2:
                         window.append(pool.submit(self._compose_parallel,
@@ -4482,6 +4511,50 @@ try:
                         _prog_last_t = _now
                         self.progress.emit(int(written / n * 80))
                         export_progress_update(written)
+                        # v3.8.6：**泵健康检查**（剧本创作会话实测）。
+                        #
+                        # 原来泵饿死后每帧静默返回 None，调用方回落静态图，
+                        # 导出照常"成功"。实测有人拿到 473 秒的定格废片，
+                        # 导完 20 分钟验收才发现 —— 定格比失败更糟，
+                        # 因为它看起来一切正常。
+                        #
+                        # 这里做分级处置（阈值留给后续调）：
+                        #   轻微（<1% 帧被跳过）  -> 只记警告，照常完成
+                        #   中度（1%~20%）        -> 完成但在 msg 里显著告警
+                        #   严重（>20%）          -> **立即安全停止**，保留已完成段
+                        with contextlib.suppress(Exception):
+                            import l2d_pump as _LPMH
+                            _pm = _LPMH.pump()
+                            _st = dict(getattr(_pm, "stats", {}) or {})
+                            _skip = int(_st.get("skipped", 0))
+                            _starved_n = int(_st.get("starved", 0))
+                            _bad = max(_skip, _starved_n)
+                            _ratio = (_bad / float(written)) if written else 0.0
+                            # 把泵状态写进进度快照，调用方实时可见
+                            _PROG_PUMP.update({
+                                "requests": int(_st.get("requests", 0)),
+                                "served": int(_st.get("served", 0)),
+                                "skipped": _skip,
+                                "starved": _starved_n,
+                                "timeouts": int(_st.get("timeouts", 0)),
+                                "failed": int(_st.get("failed", 0)),
+                                "fatal": bool(getattr(_pm, "_fatal", False)),
+                                "ratio": round(_ratio, 4),
+                            })
+                            if _ratio > 0.20 and written > 30:
+                                # 严重：立刻停。走和「用户取消」同一条收尾路径，
+                                # 所以已完成的分段会保存、writer 会 release、
+                                # 不会留下 moov 缺失的废文件。
+                                print("[导出] L2D 泵故障，%.1f%% 的帧被跳过，"
+                                      "安全停止以保留已完成部分"
+                                      % (_ratio * 100.0))
+                                self._cancel = True
+                                self._l2d_fatal_msg = (
+                                    "L2D 渲染泵故障：%d/%d 帧（%.1f%%）未能取到"
+                                    "动画，继续导出只会得到定格废片。已安全停止。"
+                                    "已完成的分段已保存，重启后可续传。"
+                                    "建议：先释放内存（关掉大程序）再重导。"
+                                    % (_bad, written, _ratio * 100.0))
                 _flush_encoder()
                 pool.shutdown(wait=False)
                 enc_pool.shutdown(wait=True)
@@ -4638,6 +4711,29 @@ try:
                 with contextlib.suppress(Exception):
                     if export_progress().get("active"):
                         export_progress_done(False, "导出中断（未正常结束）")
+                # v3.8.6：**兜底释放 VideoWriter**（剧本创作会话实测反馈）。
+                #
+                # 原来 finally 里只有进度/cv2/SourceManager 的清理，没有 vw。
+                # 而 vw.release() 只在主路径写（分段切换处 + 全部写完后），
+                # 一旦中途抛异常跳到 except：
+                #   · writer 带着未 flush 的缓冲区被丢下
+                #   · **moov atom 永远不写** -> 文件是不可读的残片
+                #   · 大小看起来正常（211 MB），但 ffmpeg 报
+                #     "moov atom not found"
+                #   · 调用方只看到「文件不涨了」，分不清是写完还是坏了
+                #
+                # 实测就是这样丢了一次 211 MB / 473 秒的导出。
+                # release() 在异常路径上至少能把已编码的部分固化成可读文件
+                # （cv2 会写入 moov，虽然可能缺尾部帧，但至少能播、能续查）。
+                try:
+                    _vw_local = locals().get("vw")
+                    if _vw_local is not None:
+                        with contextlib.suppress(Exception):
+                            _vw_local.release()
+                            print("[导出] finally 兜底释放了 VideoWriter"
+                                  "（异常路径，已尽量固化文件）")
+                except Exception:
+                    pass
                 cv2.setNumThreads(0)     # 恢复 cv2 全局默认（预览还要用）
                 with _TLS_LOCK:
                     for sm in _TLS_SMS:

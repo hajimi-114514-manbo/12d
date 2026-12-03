@@ -140,6 +140,10 @@ class L2DAnimPump(object):
         self._active = False              # 有导出在跑才启 timer
         self._beats = 0                   # timer 心跳计数（饥饿检测用）
         self._starved = False             # 本轮泵饿死 -> 后续直接回落定格
+        # v3.8.6：硬故障标记。泵饿死/渲染后端不可用时置位，
+        # 导出层据此判断「这批帧是不是定格废片」（不再是靠猜 stats）。
+        self._fatal = False
+        self._fatal_reason = ""
         self.enabled = False              # 本轮导出是否走逐帧动画
         self.fps = 30.0                   # 相位网格 = 导出帧率
         self.ring_keep = RING_KEEP        # 每道缓存帧数（configure 按线程数放大）
@@ -211,6 +215,8 @@ class L2DAnimPump(object):
         with self._lock:
             self._active = True
             self._starved = False      # 每轮导出重新判定，别带上轮的结论
+            self._fatal = False        # v3.8.6：同上，硬故障标记也不能带过来
+            self._fatal_reason = ""
             self._beats = 0
             self.stats = {"requests": 0, "served": 0, "ring_hit": 0,
                           "restarted": 0, "failed": 0, "timeouts": 0,
@@ -443,6 +449,25 @@ class L2DAnimPump(object):
             self._bump("starved")
             self._starved = True
             self._unavailable_reason = "主线程未回到事件循环（泵饿死）"
+            # v3.8.6：**泵饿死是硬故障，必须留痕**（剧本创作会话实测）。
+            #
+            # 原来这里只是静默置位，之后每帧 request() 在微秒级返回 None，
+            # 调用方回落静态 atlas -> 整片定格，而导出**照常"成功"**。
+            # 剧本创作那边有一次就这么拿到 473 秒的定格废片，验收才发现。
+            #
+            # 现在做三件事：
+            #   ① 记 _fatal，让导出层能查到（不是靠猜 stats）
+            #   ② 打一行 stderr，即使没人查也能在日志里看到
+            #   ③ 记发生时刻的帧号，便于判断「从第几帧开始废」
+            self._fatal = True
+            self._fatal_reason = self._unavailable_reason
+            with contextlib.suppress(Exception):
+                import sys as _sys
+                _sys.stderr.write(
+                    "[l2d_pump] 泵饿死：主线程 3 秒内未回到事件循环，"
+                    "本帧起后续全部回落定格。已服务 %s 帧。\n"
+                    % (self.stats.get("served", 0),))
+                _sys.stderr.flush()
             return None
         if not job.done.is_set():
             self._bump("timeouts")
