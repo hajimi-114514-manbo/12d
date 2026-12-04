@@ -497,6 +497,33 @@ if HAS_WEBENGINE:
             # 同一角色跨片段共用一个 slot：模型实例不重建，动作只在 motion
             # 字符串真的变了才切。
             slots_map = VM.figure_slot_map(proj)
+            # v3.8.13（用户 + 剧本创作）：**立绘运镜按槽位精确应用**。
+            #
+            # 原来运镜走 setCamera{layer:"fig"} 下发，页面只能作用到唯一的
+            # #figcam 容器 —— 而所有立绘是同一张 PIXI canvas 画的，于是
+            # 一条 -target=fig-center 会把所有立绘一起移走（用户实测：
+            # 只想让爱音左移，高松灯也跟着移出去）。
+            #
+            # 正解：**不用 setCamera，直接把运镜乘进每个 slot 自己的
+            # setTransform**。每个立绘模型是独立的 PIXI DisplayObject
+            # （stage_preview 的 (figLayer||app.stage).addChild(model)），
+            # 所以能逐槽位精确变换，不做任何裁剪近似。
+            #
+            # 槽位怎么判：复用导出侧同一套 _fig_slot_of_track 规则
+            # （轨道名提示优先，其次 layout.x），保证预览与导出口径一致。
+            _cam_any = None
+            with contextlib.suppress(Exception):
+                import video_export as VE
+                _cam_any = VE.camera_at(proj, t, None)
+            # clip id -> 所属轨道（建一次索引；逐帧线性查找太慢）
+            _tr_of_clip = {}
+            if _cam_any:
+                with contextlib.suppress(Exception):
+                    for _t2 in VM._tracks_of(proj):
+                        for _c2 in (_t2.get("clips") or []):
+                            _cid2 = str((_c2 or {}).get("id") or "")
+                            if _cid2:
+                                _tr_of_clip[_cid2] = _t2
             for c in figs:
                 cid = str(c.get("id"))
                 src = c.get("source") or {}
@@ -504,6 +531,15 @@ if HAS_WEBENGINE:
                 ref = self.register_model_dir(path)
                 slot_id = slots_map.get(cid) or cid
                 lay = VM.layout_at(c)
+                # 按本槽位取运镜并叠加进 layout（导出侧同一函数，口径一致）
+                if _cam_any:
+                    with contextlib.suppress(Exception):
+                        import video_export as VE
+                        _tr = _tr_of_clip.get(cid)
+                        _slot = VE._fig_slot_of_track(_tr, lay)
+                        _cam = VE.camera_at(proj, t, None, slot=_slot)
+                        if _cam:
+                            lay = VE._camera_lift(_cam, lay, 1920, 1080)
                 target[slot_id] = {
                     "ref": ref,
                     "layout": (round(float(lay["x"]), 4),
@@ -823,6 +859,14 @@ if HAS_WEBENGINE:
                 # 引擎语义：fig-* 只动立绘、bg-main 只动背景。原来预览
                 # 完全不看 target，一律作用在整个舞台（背景+立绘一起动），
                 # 与导出口径不一致。
+                #
+                # v3.8.12（用户 + 剧本创作指出）：**只归到 "fig" 这一层还不够**。
+                # fig-center / fig-left / fig-right 是三个**独立槽位**，
+                # 引擎里各动各的；原来三条都压成 layer="fig"，页面收到一条
+                # 就同时套到所有立绘 DOM 上 —— 用户点 fig-center 想让爱音
+                # 左移，高松灯也跟着移出去了。预览和导出**同错**（导出侧
+                # 也刚一并修了），所以预览里就能看到这个 bug。
+                # 现在把 target 原样带下去，页面按 slot 精确作用。
                 _mt = _re.search(r"-target=(\S+)", cmd)
                 _tgt = _mt.group(1).rstrip(";").strip() if _mt else "bg-main"
                 if _tgt.startswith("fig"):
@@ -849,7 +893,7 @@ if HAS_WEBENGINE:
                 # 但**仍会先被 pick 中**（从而 _cam_key 有值）。
                 # 提前 continue 会让这类特效完全不进候选（实测回归：
                 # realtime_preview_test 3a 推送 setCamera 从 1 条变 0 条）。
-                out.append((et, kfs, total_ms, times, _layer))
+                out.append((et, kfs, total_ms, times, _layer, _tgt))
             out.sort(key=lambda x: x[0])
             self._cam_cache_key = key
             self._cam_cache = out
@@ -878,29 +922,48 @@ if HAS_WEBENGINE:
                 # v3.8.3：**按层各自取最后一条** —— 背景和立绘可以是两条
                 # 独立运镜（「独立构图」），原实现只取全局最后一条，另一层
                 # 的运镜会被直接丢掉。
-                picked_by_layer = {}
-                for et, kfs, total_ms, times, layer in best:
+                #
+                # v3.8.12：键从 layer 改成 **target**（fig-center/left/right
+                # 是三个槽位，不是同一层）。原来三条 fig-* 互相覆盖，
+                # 最后只剩一条 layer="fig"，页面就把它套到所有立绘上。
+                picked = {}
+                for et, kfs, total_ms, times, layer, tgt in best:
                     if et > t + 1e-6: break
-                    picked_by_layer[layer] = (et, kfs, total_ms, times)
-                if not picked_by_layer:
+                    # v3.8.13：**fig-* 不再走这条 path**。
+                    # 立绘运镜已改成在 _do_apply 里直接乘进每个 slot 自己的
+                    # setTransform（逐槽位精确），若这里再下发一次 layer="fig"
+                    # 会叠加两次。背景 / stage 仍走本函数（DOM 层能整体变换）。
+                    if layer == "fig":
+                        continue
+                    picked[tgt] = (et, kfs, total_ms, times, layer)
+                if not picked:
+                    # v3.8.13：注意这里是「本帧没有 bg/stage 运镜」，
+                    # 不代表「没有任何运镜」（fig-* 现在走 setTransform，
+                    # 不经过这里）。所以只清理 **DOM 层** 的残留变换，
+                    # 不要去重置立绘——那是 _do_apply 的职责。
                     if getattr(self, "_cam_key", None) is not None:
                         self._cam_key = None
                         self._send("setCamera", {"active": False})
                     return
                 emitted = False
-                for _layer, (_t0, _kfs, _tms, _times) in picked_by_layer.items():
+                for _tgt, (_t0, _kfs, _tms, _times, _layer) in picked.items():
                     if self._emit_camera_layer(_layer, _t0, _kfs, _tms,
-                                               _times, t):
+                                               _times, t, target=_tgt):
                         emitted = True
                 if not emitted:
                     return
             except Exception:
                 pass
 
-        def _emit_camera_layer(self, layer, t0, kfs, total_ms, times, t):
-            """把某一层（bg/fig/stage）的运镜按当前时刻采样后下发。
+        def _emit_camera_layer(self, layer, t0, kfs, total_ms, times, t,
+                               target=""):
+            """把某一层/某槽位（bg / fig-center / fig-left / ...）的运镜下。
 
             返回 True=有下发；False=该时刻无有效进度（保持不变）。
+
+            v3.8.12：新增 target 参数。fig-* 时把槽位（center/left/right）
+            一起下发，页面只作用到对应节点 —— 这是修「一条 fig-center
+            让所有立绘一起动」的关键（导出侧同步修了）。
             """
             try:
                 import json as _json
@@ -962,6 +1025,9 @@ if HAS_WEBENGINE:
                 blur = _pair("blur")
                 alpha = _pair("alpha")
                 cam = {"active": True, "p": round(p, 4), "layer": layer}
+                # v3.8.13：fig-* 已不走这里（见 _apply_camera 里的 continue），
+                # 立绘运镜改由 _do_apply 乘进每个 slot 的 setTransform。
+                # 所以这里不再下发 slot —— 留着只会让人误以为 fig 还走这条。
                 if sx is not None: cam["scaleX"] = round(sx, 4)
                 if sy is not None: cam["scaleY"] = round(sy, 4)
                 # position 是「舞台百分比偏移」（引擎里 ±50 约等于半个屏）

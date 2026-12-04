@@ -43,6 +43,120 @@ V_DIR = os.path.dirname(os.path.abspath(__file__))
 FFMPEG_CANDIDATES = [os.path.join(V_DIR, "ffmpeg.exe"),
                      r"D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe"]
 
+
+# ==================== 素材路径解析（绝对 / 相对都认）====================
+#
+# 2026-12-04（剧本创作报 + 用户要求「同时兼容绝对路径和相对路径」）：
+#
+# 原来 `PuppetSource.__init__` 直接 `self.path = str(project_dir)` 后拼
+# `layers_meta.json` / `model.json` 判存在。传相对路径时：
+#   · 相对**当前工作目录**拼 —— 而导出/预览进程的 CWD 未必是素材库
+#   · 于是判存在失败 -> 抛 ValueError -> 上游 `except: return None, None`
+#     -> **立绘静默消失，字幕照常显示，一句报错都没有**
+# 剧本创作实测三种写法：
+#   PuppetSource(r"D:\...\figure\anon\school_winter-2023")  -> OK
+#   PuppetSource("figure/anon/school_winter-2023")           -> ValueError
+#   PuppetSource("figure\\anon\\school_winter-2023")         -> ValueError
+#
+# 但 **WebGAL 脚本的标准写法就是相对路径**（`changeFigure:figure/anon/xxx`），
+# 手写脚本、第三方分享的脚本、官方素材包全是这个形式。所以必须认。
+#
+# 解析策略（按顺序试，第一个「真实存在」的赢；都不存在就原样返回，
+# 让下游按原行为报错/占位 —— 绝不因为解析不出来而改变既有语义）：
+#   ① 绝对路径  -> normpath 直接用
+#   ② 相对路径  -> 依次拼这些基准目录：
+#        a. 素材库根（asset_paths.asset_library_dir()，最权威）
+#        b. 应用目录 V_DIR
+#        c. 当前工作目录
+#        d. 素材库根的上一级（聊天记录里见过 `webgal_games/asset_library/...`
+#           被写成相对路径带 asset_library 前缀的情况）
+#   ③ 正斜杠统一转成平台分隔符再试（Windows 上 `figure/anon/x` 直接拼
+#      其实也能 isfile，但显式转更稳，且便于打印规范路径）
+_ASSET_ROOT_CACHE = {"root": None, "ts": 0.0}
+
+
+def _asset_library_root():
+    """素材库根目录（带缓存；拿不到返回 ""）。"""
+    import time as _t
+    now = _t.time()
+    if _ASSET_ROOT_CACHE["root"] is not None and \
+            (now - _ASSET_ROOT_CACHE["ts"]) < 30.0:
+        return _ASSET_ROOT_CACHE["root"]
+    root = ""
+    try:
+        import asset_paths as AP
+        d = AP.asset_library_dir() or ""
+        if d and os.path.isdir(d):
+            root = os.path.normpath(d)
+    except Exception:
+        # asset_paths 不可用（比如在纯脚本环境跑）：退回候选里找
+        with contextlib.suppress(Exception):
+            for c in (os.path.join(V_DIR, "asset_library"),
+                      r"D:\work\puppet\webgal_games\asset_library"):
+                if os.path.isdir(c):
+                    root = os.path.normpath(c)
+                    break
+    _ASSET_ROOT_CACHE["root"] = root
+    _ASSET_ROOT_CACHE["ts"] = now
+    return root
+
+
+def _resolve_asset_path(p):
+    """把素材路径解析成**真实存在**的绝对路径；解析不出来就原样返回。
+
+    这是「绝对路径 / 相对路径都认」的唯一入口。设计原则：
+      · 只做**加法**：找到存在的就返回它；找不到原样返回，行为与旧版一致
+      · 不抛异常：绝不让路径解析成为新的失败点
+      · 幂等：绝对路径且存在的，原样 normpath 返回（不做多余 IO）
+
+    为什么「找不到就原样返回」而不是抛错：下游有既有的优雅降级
+    （图集占位卡 / 静默回落），贸然抛错会把「能出图只是路径怪」变成
+    「整个导出崩掉」。
+    """
+    raw = str(p or "").strip()
+    if not raw:
+        return raw
+    # color: / 其它伪协议前缀：不碰
+    low = raw.lower()
+    if low.startswith(("color:", "http://", "https://", "data:")):
+        return raw
+
+    # ① 绝对路径
+    if os.path.isabs(raw):
+        cand = os.path.normpath(raw)
+        return cand if os.path.exists(cand) else raw
+
+    # ② 相对路径：统一分隔符后再逐基准试
+    rel = raw.replace("/", os.sep).replace("\\", os.sep)
+    # 去掉开头的分隔符，避免 os.path.join 把绝对路径当相对丢弃基准
+    rel = rel.lstrip(os.sep)
+
+    bases = []
+    root = _asset_library_root()
+    if root:
+        bases.append(root)
+        # d. 素材库的上一级（`asset_library/figure/...` 这种带前缀写法）
+        bases.append(os.path.dirname(root))
+    bases.append(V_DIR)
+    with contextlib.suppress(Exception):
+        bases.append(os.getcwd())
+
+    for b in bases:
+        try:
+            cand = os.path.normpath(os.path.join(b, rel))
+        except Exception:
+            continue
+        if os.path.exists(cand):
+            return cand
+
+    # ③ 都不存在：原样返回（保持旧语义，下游自行降级/报错）
+    return raw
+
+
+def resolve_path(p):
+    """对外别名：给其它模块（webgal_import / 命令层）复用的路径解析。"""
+    return _resolve_asset_path(p)
+
 VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".webm")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tga", ".webp")
 AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".flac")
@@ -382,7 +496,11 @@ class PuppetSource(FrameSource):
     _lip_tag = ""
 
     def __init__(self, project_dir):
-        self.path = str(project_dir)
+        # 相对路径解析（v3.8.11，见 _resolve_asset_path 的长注释）：
+        # WebGAL 脚本标准写法是 `figure/anon/school_winter-2023` 这种相对路径，
+        # 原来直接拼 layers_meta.json 判存在会失败 -> 抛 ValueError ->
+        # 上游静默回落 -> 立绘消失且无报错。这里先解析成真实存在的绝对路径。
+        self.path = _resolve_asset_path(project_dir)
         self._atlas = None
         meta = os.path.join(self.path, "layers_meta.json")
         if not os.path.isfile(meta):
@@ -394,7 +512,17 @@ class PuppetSource(FrameSource):
                 self._cubism2_atlas(mj)
                 self._closed = False
                 return
-            raise ValueError("不是木偶工程目录（缺 layers_meta.json）: %s" % self.path)
+            # 失败要「响一点」：把「可能是相对路径没解析到」直接写进异常文本，
+            # 否则下一个人还要再花半小时定位（剧本创作实测踩过）。
+            _hint = ""
+            if not os.path.isabs(str(project_dir)):
+                _root = _asset_library_root()
+                _hint = ("\n（注意：这是相对路径 %r，已按素材库根 %r / 应用目录 / "
+                         "当前目录依次尝试，都没找到。若模型在素材库里，"
+                         "请核对路径或改用绝对路径）"
+                         % (str(project_dir), _root or "（未定位到）"))
+            raise ValueError("不是木偶工程目录（缺 layers_meta.json）: %s%s"
+                             % (self.path, _hint))
         if V_DIR not in sys.path:
             sys.path.insert(0, V_DIR)
         import l2d_rig_core as C       # 无 UI 核心层，纯 numpy/cv2/PIL/scipy
@@ -770,7 +898,11 @@ def open_source(source):
     fac = _KIND_FACTORY.get(kind)
     if fac is None:
         raise ValueError("未知素材 kind: %r" % (kind,))
-    return fac(path)
+    # v3.8.11：统一在这里把相对路径解析成绝对路径（唯一入口，见
+    # _resolve_asset_path）。所有 Source 类都从这儿进，改一处全生效，
+    # 不用每个类各改一遍（剧本创作建议的方案②）。
+    # 注意 ColorSource 已在上面提前返回，不会走到这里。
+    return fac(_resolve_asset_path(path))
 
 
 # ---------------- 音频探测辅助 ----------------
@@ -839,8 +971,12 @@ def _wav_duration(path):
 
 def probe_source(path):
     """探测素材 -> source dict（kind 自动判定），字段与 video_model.new_source 对齐。
-    目录且含 layers_meta.json -> puppet；视频/图片/音频按扩展名；未知 -> ValueError。"""
-    path = str(path)
+    目录且含 layers_meta.json -> puppet；视频/图片/音频按扩展名；未知 -> ValueError。
+
+    v3.8.11：先解析相对路径（`_resolve_asset_path`）。否则
+    `os.path.isdir("figure/anon/x")` 会按 CWD 判，从别的目录调用就不认。
+    """
+    path = _resolve_asset_path(path)
     if os.path.isdir(path):
         # H2：木偶工程（layers_meta.json）或 Cubism2 模型目录（model.json）
         # 都归 puppet kind——后者由 PuppetSource 内部走图集占位回退。

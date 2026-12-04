@@ -1286,9 +1286,19 @@ def _parse_camera_cmd(cmd):
 
 
 def _camera_effects(proj, aid):
-    """该幕所有立绘层运镜指令 [(t, kfs)]，按 t 升序（只留 fig-* target）。
+    """该幕所有立绘层运镜指令 [(t, target, kfs)]，按 t 升序（只留 fig-* target）。
 
     只收立绘层：背景层（bg-main）本轮不做，免得改动既有 bg 合成路径。
+
+    v3.8.12（2026-12-05 用户指出）：**target 必须一起带出来**。
+    原来只 `if target not in _CAM_FIG_TARGETS: continue` 判一下就把 target
+    丢了，下游 `camera_at()` 拿不到「这条运镜是给哪个槽位的」，于是
+    合成时只能 `if is_fig and _cam:` —— **所有立绘轨共用同一个运镜**。
+
+    实测后果（projects\\3话）：t=253.8 同时有
+        -target=fig-left   和   -target=fig-right
+    两条原本该分别作用在左/右两个立绘上，实际却是两个都吃到「两条叠加」
+    的合成状态 —— 既错位又放大，正是「立绘爆缩糊在中央」的形态之一。
     """
     out = []
     try:
@@ -1305,9 +1315,82 @@ def _camera_effects(proj, aid):
             et = float(ef.get("t"))
         except Exception:
             continue
-        out.append((et, kfs))
+        out.append((et, target, kfs))
     out.sort(key=lambda x: x[0])
     return out
+
+
+def _fig_slot_of_track(tr, lay=None):
+    """判断某条立绘轨属于哪个槽位 fig-left / fig-center / fig-right。
+
+    怎么定槽位（按优先级，够用且可预期）：
+      ① 轨道名里的提示：名字含“左/右/中”或 left/right/center
+      ② **按 layout.x 水平位置**（最贴近事实：引擎的 fig-left/right
+         本来就是按屏幕位置分的）：x<0.4 左、x>0.6 右、其余中间
+      ③ 都没有 -> fig-center
+
+    为什么以 x 为主而不是靠轨道名：用户建轨时名字随意（本项目就是
+    「FIG-爱音」「FIG-灯」，名字里没有方向信息），而 x 是真实位置。
+    但如果名字里明确写了方向，以名字为准（用户意图更直接）。
+
+    返回 "fig-left" / "fig-center" / "fig-right"。
+    """
+    name = str((tr or {}).get("name") or "").lower()
+    # ① 名字提示（中英文都认）
+    if any(k in name for k in ("左", "left", "-l", "_l")):
+        return "fig-left"
+    if any(k in name for k in ("右", "right", "-r", "_r")):
+        return "fig-right"
+    if any(k in name for k in ("中", "center", "centre", "mid")):
+        return "fig-center"
+    # ② 按实际水平位置
+    try:
+        x = float((lay or {}).get("x"))
+    except (TypeError, ValueError):
+        x = 0.5
+    if x < 0.40:
+        return "fig-left"
+    if x > 0.60:
+        return "fig-right"
+    return "fig-center"
+
+
+def camera_at(proj, t, aid=None, slot=None):
+    """t 时刻**某个立绘槽位**生效的运镜状态；没有则 None。
+
+    返回 {"scale": {"x","y"}, "position": {"x","y"}, "rotation", "alpha",
+          "blur"}，其中 position 仍是**逻辑舞台像素**（未换算到画布）。
+    语义：取 t 之前**最后一条属于该槽位**的立绘运镜（引擎「新指令覆盖
+    旧状态」），在它自己的关键帧时间轴上采样。
+
+    v3.8.12：加了 slot 参数。slot=None 时保持旧行为（取最后一条 fig-*
+    运镜，不区分槽位），供不关心槽位的调用方使用；传了 slot 就只认
+    target 与该槽位一致的那些 —— 这是修「fig-center 作用到所有立绘」的
+    关键。
+    """
+    lst = _camera_list_for(proj, aid)
+    if not lst:
+        return None
+    picked = None
+    for et, target, kfs in lst:
+        if et > t + 1e-6:
+            break
+        # 指定槽位时只认该槽位的运镜（target 精确匹配）
+        if slot is not None and target != slot:
+            continue
+        picked = (et, kfs)
+    if picked is None:
+        return None
+    et, kfs = picked
+    try:
+        import camera_path as CP
+        s = CP.sample_at(kfs, max(0.0, (t - et) * 1000.0))
+    except Exception:
+        return None
+    if not isinstance(s, dict):
+        return None
+    # CP.sample_at 附带 _p/_seg 两个诊断键，剔除掉免得污染下游
+    return {k: v for k, v in s.items() if not str(k).startswith("_")}
 
 
 def _camera_cache_key(proj, aid):
@@ -1339,36 +1422,6 @@ def _camera_list_for(proj, aid):
         _CAM_LIST_CACHE.clear()
     _CAM_LIST_CACHE[k] = (proj, v)
     return v
-
-
-def camera_at(proj, t, aid=None):
-    """t 时刻立绘层生效的运镜状态；没有则 None。
-
-    返回 {"scale": {"x","y"}, "position": {"x","y"}, "rotation", "alpha",
-          "blur"}，其中 position 仍是**逻辑舞台像素**（未换算到画布）。
-    语义：取 t 之前**最后一条**立绘运镜（引擎「新指令覆盖旧状态」），
-    在它自己的关键帧时间轴上采样。
-    """
-    lst = _camera_list_for(proj, aid)
-    if not lst:
-        return None
-    picked = None
-    for et, kfs in lst:
-        if et > t + 1e-6:
-            break
-        picked = (et, kfs)
-    if picked is None:
-        return None
-    et, kfs = picked
-    try:
-        import camera_path as CP
-        s = CP.sample_at(kfs, max(0.0, (t - et) * 1000.0))
-    except Exception:
-        return None
-    if not isinstance(s, dict):
-        return None
-    # CP.sample_at 附带 _p/_seg 两个诊断键，剔除掉免得污染下游
-    return {k: v for k, v in s.items() if not str(k).startswith("_")}
 
 
 def _camera_lift(cam, lay, W, H):
@@ -3091,7 +3144,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         # ---- 旧逐轨叠加路径（无滤镜：逐像素零 diff 保证）----
         # v3.8.3 立绘运镜：这条路径也要叠加，否则「无滤镜工程」的运镜
         # 在导出里仍然不可见（大多数工程走的就是这条）。
-        _cam0 = camera_at(proj, t, aid)
+        # v3.8.12：同分层路径，**按槽位取运镜**（见下方分层分支的注释）。
+        _cam_any0 = camera_at(proj, t, aid)
         for tr in V._tracks_of(proj, aid):      # 列表序 = 底→顶（后加的在上）
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
@@ -3152,8 +3206,12 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             if _is_fig0 and _looks_like_placeholder(img):
                 # v3.8.3：无滤镜路径也要查占位卡（大多数工程走这条）
                 placeholder_note(clip, (clip.get("source") or {}).get("path"))
-            if _cam0 and _is_fig0:
-                _lay0 = _camera_lift(_cam0, _lay0, W, H)
+            if _cam_any0 and _is_fig0:
+                # v3.8.12：**按本轨槽位取运镜**，不再一条治理所有立绘
+                _slot0 = _fig_slot_of_track(tr, _lay0)
+                _cam0 = camera_at(proj, t, aid, slot=_slot0)
+                if _cam0:
+                    _lay0 = _camera_lift(_cam0, _lay0, W, H)
             paste_layer(canvas, img, _lay0)
     else:
         # ---- v3.5.6 分层合成（滤镜按 target 作用层）----
@@ -3163,16 +3221,30 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         bg_jobs, fig_jobs, main_jobs = [], [], []
         # v3.8.3 立绘运镜：t 时刻的运镜状态（无运镜时为 None，零开销）。
         # 只作用立绘层；背景层本轮不做。
-        _cam = camera_at(proj, t, aid)
+        #
+        # v3.8.12（用户 + 剧本创作指出）：**必须按槽位取运镜**。
+        # 原来这里只取一条 `camera_at(proj, t, aid)` 然后 `if is_fig and _cam`
+        # 无差别套到所有 FIG 轨上 —— 一条 -target=fig-center 会让所有立绘
+        # 一起动。实测 projects\3话：t=362 只有一条 fig-center（用户只想让
+        # 爱音左移出屏），结果高松灯也跟着移出去了。
+        #
+        # 现在：先按每条轨自己的槽位算出该槽的运镜，再只作用给那条轨。
+        # `_cam_any` 只是「本帧有没有任何立绘运镜」的快速短路（没有就完全
+        # 不查槽位，零额外开销）。
+        _cam_any = camera_at(proj, t, aid)
         for tr in V._tracks_of(proj, aid):
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
             if clip is None: continue
             lay = V.layout_at(clip)
             is_fig = str(tr.get("name") or "").startswith("FIG")
-            if is_fig and _cam:
-                # 运镜叠加进 layout（不改原对象），后续仍走既有 _paste_rgba
-                lay = _camera_lift(_cam, lay, W, H)
+            if is_fig and _cam_any:
+                # 本轨的槽位（按轨道名提示 / layout.x 推断）
+                _slot = _fig_slot_of_track(tr, lay)
+                _cam = camera_at(proj, t, aid, slot=_slot)
+                if _cam:
+                    # 运镜叠加进 layout（不改原对象），后续仍走既有 _paste_rgba
+                    lay = _camera_lift(_cam, lay, W, H)
             try:
                 src = src_get(clip["source"])
                 # v3.5.11：真 L2D 源按自身 clip 的 motion/expression 渲染
@@ -3214,8 +3286,13 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 if _looks_like_placeholder(img):
                     placeholder_note(clip, (clip.get("source") or {}).get(
                         "path"))
+                # v3.8.14：4 元组 —— 多带一个槽位 key（fig-center/left/right），
+                # 让 _fig_pass 能给**每个立绘**用它自己的滤镜参数，
+                # 而不是所有立绘共用最后一组。
+                _fkey_slot = _fig_slot_of_track(tr, lay)
                 fig_jobs.append((img, lay,
-                                 bool(getattr(src, "is_static", False))))
+                                 bool(getattr(src, "is_static", False)),
+                                 _fkey_slot))
             else: main_jobs.append((img, lay))
         # v3.7.1 背景转场（滤镜分层路径）：窗口内背景层要混「旧+新」两层。
         # 做法与无滤镜路径一致，但两帧都要**各自过一遍 bg 滤镜链**再混合
@@ -3245,9 +3322,27 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             _lay["v"] = v
             return v
         bg_fx = fx_map.get("bg-main") or fx_map.get("bg")
-        fig_fx = None
+        # v3.8.14（用户：「worker4 就是爆脸」）：**fig 滤镜也必须按槽位分开**。
+        #
+        # 原写法：
+        #     fig_fx = None
+        #     for k, v in fx_map.items():
+        #         if k.startswith("fig"): fig_fx = v
+        # 把 fig-center / fig-left / fig-right **三个槽位的滤镜压成一个**，
+        # 且遍历顺序决定谁最后胜出（dict 序里后出现的覆盖前面）。
+        # 于是「给灯单独调的滤镜」会被套到爱音身上，反之亦然。
+        #
+        # 实测 projects\3话：t=178~205 有 fig-center 的滤镜（bevel/bloom），
+        # t=250 变成 fig-center + fig-left 两个，t=362 三个都有 ——
+        # 谁最后遍历到就用谁的参数，与画面上是哪个立绘无关。
+        #
+        # 现在留成 dict，让 _fig_pass 按每个 job 自己的槽位取。
+        fig_fx_by_slot = {}
         for k, v in fx_map.items():
-            if k.startswith("fig"): fig_fx = v
+            if k.startswith("fig"):
+                fig_fx_by_slot[k] = v
+        # 注意：**不要**再合成一个「统一的 fig_fx」—— 那正是本次修的缺陷
+        # （所有立绘共用最后一组滤镜）。_fig_pass 按 job 的槽位自己取。
 
         def _bg_pass():
             # v3.7.6 真 bug 修复：有 motion 指令时优先走 _compose_bg_motion。
@@ -3356,16 +3451,39 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             nonlocal fig                        # v3.5.9：惰性分配需回写外层
             # v3.5.8：全部立绘为静态源（is_static）+ 纯空间 fig 滤镜 ->
             # 立绘层整层缓存（paste+chain ~80ms -> copy ~12ms）
-            fsig = _fx_sig(fig_fx)
+            #
+            # v3.8.14（用户：「worker4 就是爆脸」）：**fkey 必须含槽位**。
+            #
+            # 原来的键只有 (id(img), x, y, scale, rot) + (fsig, W, H)，
+            # 而 fsig 是「所有 fig-* 压成一个」的签名。于是：
+            #   · 某帧只有爱音在 center、某帧只有灯在 right
+            #   · 两帧 fig_jobs 长度都是 1，id(img) 在多线程下可能被复用
+            #   · fsig 因为共用一个 fig_fx 也可能相同
+            # -> **命中另一槽位的整层缓存**，而缓存里是那张 1920x1080 的
+            #    完整立绘层（位置/尺寸都是别人的），直接 over 进 canvas，
+            #    表现就是「一块被放大的立绘糊在画面中央」= 爆脸。
+            #
+            # 现在：每个 job 带自己的槽位 key，fkey 里体现槽位，且滤镜
+            # 按槽位分别取 —— 缓存不再可能跨槽位串。
+            _job_slots = tuple(str(j[3]) if len(j) > 3 else "" for j in fig_jobs)
+            _fx_sigs = []
+            for _j in fig_jobs:
+                _sl = str(_j[3]) if len(_j) > 3 else ""
+                _f = fig_fx_by_slot.get(_sl)
+                _fx_sigs.append(_fx_sig(_f))
+            # 整层缓存只在「所有立绘都没有各自滤镜」或「全部签名稳定」时可用
+            fsig = (tuple(_fx_sigs) if _fx_sigs and all(
+                s is not None for s in _fx_sigs) else None)
             fkey = None
             if fsig is not None and fig_jobs and \
-                    all(st for _i, _l, st in fig_jobs):
+                    all(st for _i, _l, st, *_r in fig_jobs):
                 fkey = tuple(
                     (id(img), round(float(lay["x"]), 6),
                      round(float(lay["y"]), 6),
                      round(float(lay["scale"]), 6),
                      round(float(lay["rot"]), 6))
-                    for img, lay, _st in fig_jobs) + (fsig, W, H)
+                    for img, lay, _st, *_r in fig_jobs) \
+                    + (fsig, _job_slots, W, H)
             if fkey is not None:
                 hit = _fx_cache_get(_FIG_FX_CACHE, fkey)
                 if hit is not None:
@@ -3385,10 +3503,45 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                         sub[...] = (sub_fig[..., :3] * a
                                     + sub * (1 - a)).astype(np.uint8)
                     return
-            for img, lay, st in fig_jobs:
+            # v3.8.14：**每个立绘过自己的滤镜链**。
+            #
+            # 原写法是「全部贴完，最后整体 _fx_chain_rgba(fig, fig_fx)」——
+            # 等于把最后一组 fig-* 滤镜套到所有立绘上（爱音会吃到灯的
+            # bevel/bloom 参数）。现在逐 job 处理：贴一层，若该槽位有滤镜
+            # 就只对**这一层**过的区域滤镜。
+            #
+            # 实现上仍然共用一张 fig 层（下游 _paste_over 需要整层），
+            # 但每个 job 的滤镜只作用于它自己的 bbox 区域。
+            for _j in fig_jobs:
+                img, lay, st = _j[0], _j[1], _j[2]
+                _sl = str(_j[3]) if len(_j) > 3 else ""
                 if fig is None: fig = np.zeros((H, W, 4), np.uint8)   # 非命中才分配
-                _paste_rgba(fig, img, lay, static=st)
-            if fig_fx and fig is not None: _fx_chain_rgba(fig, fig_fx, ctx)
+                _one_fx = fig_fx_by_slot.get(_sl)
+                if _one_fx:
+                    # 单独合成一层再滤镜，避免滤镜串到别的立绘
+                    _tmp = np.zeros((H, W, 4), np.uint8)
+                    _paste_rgba(_tmp, img, lay, static=st)
+                    _fx_chain_rgba(_tmp, _one_fx, ctx)
+                    # 把滤镜后的层按 alpha-over 叠进总层（只算 bbox，省时间）
+                    _ta = _tmp[..., 3]
+                    _rows = np.any(_ta > 0, axis=1)
+                    if _rows.any():
+                        _cols = np.any(_ta > 0, axis=0)
+                        _ys = np.nonzero(_rows)[0]
+                        _xs = np.nonzero(_cols)[0]
+                        _y0, _y1 = int(_ys[0]), int(_ys[-1]) + 1
+                        _x0, _x1 = int(_xs[0]), int(_xs[-1]) + 1
+                        _src = _tmp[_y0:_y1, _x0:_x1]
+                        _dst = fig[_y0:_y1, _x0:_x1]
+                        _a = _src[..., 3:4].astype(np.float32) / 255.0
+                        _dst[..., :3] = (_src[..., :3] * _a
+                                         + _dst[..., :3] * (1 - _a)
+                                         ).astype(np.uint8)
+                        _dst[..., 3] = np.maximum(
+                            _dst[..., 3],
+                            _src[..., 3]).astype(np.uint8)
+                else:
+                    _paste_rgba(fig, img, lay, static=st)
             if fkey is not None: _fx_cache_put(_FIG_FX_CACHE, fkey, fig)
 
         # v3.5.8（task-74）任务3：bg 层与 fig 层完全独立（各自数组、ctx

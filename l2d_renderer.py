@@ -348,15 +348,37 @@ class L2DRenderer(object):
 
     # ---------------- 模型注册 ----------------
     def register(self, model_dir):
-        """注册模型目录 -> scheme 引用（如 model/ab12cd34/relative/dir）。"""
+        """注册模型目录 -> scheme 引用（如 model/ab12cd34/relative/dir）。
+
+        v3.8.11：**先解析相对路径**（2026-12-04 用户报「相对路径问题好像没修」）。
+
+        为什么这里也要解析：`video_source.PuppetSource` 和 `open_source`
+        已经能认相对路径了，但**渲染器是另一条独立的链路** ——
+        预览/导出实际调的是 `pump.request()` -> `render_animated()`
+        -> 需要先 `register(path)` 拿到页面 scheme 引用，而这里原来
+        直接把 model_dir 原样丢给 `register_model_dir`，相对路径会
+        注册失败（返回 None）-> 上层回落剪影/空图。
+
+        实测（projects\3话）：json 里 FIG 轨存的是
+            figure/anon/school_winter-2023
+            figure/tomori/school_winter-2023
+        都是 WebGAL 风格相对路径。`video_source._resolve_asset_path`
+        能把它们正确解析成素材库绝对路径，但渲染器这条链没走那个函数，
+        所以画面上立绘仍然不出现。
+        """
         if self._preview is None and not self._ensure_view(): return None
         try:
-            ref = self._preview.register_model_dir(model_dir)
+            import video_source as _VS
+            _resolved = _VS._resolve_asset_path(model_dir)
+        except Exception:
+            _resolved = model_dir
+        try:
+            ref = self._preview.register_model_dir(_resolved)
             if ref:
                 # 方案 B：顺手把该模型的参数 id 名单备好（Cubism2 的 moc 里是
                 # 明文 PARAM_*，抽一次缓存住），loadModel 时下发页面做姿态插值。
                 # 抽不到就下发 []，页面自动降级为不插值（等价旧行为）。
-                _POSE_PARAMS_BY_REF[ref] = _moc_pose_params(model_dir)
+                _POSE_PARAMS_BY_REF[ref] = _moc_pose_params(_resolved)
             return ref
         except Exception as e:
             self._last_err = "register: %r" % (e,)
