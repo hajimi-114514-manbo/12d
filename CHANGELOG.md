@@ -7,6 +7,169 @@
 
 ---
 
+## v3.8.1（2026-12-05 凌晨）总述：三处「不分槽位」+ 静默失败堵漏 + 模型编辑入口
+
+这一批几乎全部来自「做片子时踩到」和「别的会话实测报告」。核心是一条主线：
+**同一个设计缺陷（不区分立绘槽位）重复出现在三个地方**，而它们都表现为
+「画面看起来正常，但内容错了」。
+
+### 一、立绘运镜不分槽位（用户指出 + 剧本创作 id=421/422 实测）
+
+`if is_fig and _cam` 只判断「是不是立绘轨道」，完全不看 `-target` 指的是哪个
+槽位。于是**一条 `-target=fig-center` 会让所有立绘一起动**。
+
+实测（projects\3话）：用户只想让爱音左移，结果高松灯也跟着移出屏幕。
+
+根因：`camera_at()` 只返回运镜状态、不返回 target，下游拿不到槽位信息。
+
+修法：
+- `_camera_effects` 保留 target：`(et, target, kfs)`
+- `camera_at(proj, t, aid, slot=None)` —— slot=None 保持旧行为
+- 新增 `_fig_slot_of_track(tr, lay)`：轨道名提示优先（左/右/中、
+  left/right/center），其次按 `layout.x`（<0.40 左 / 0.40~0.60 中 / >0.60 右）
+- 导出**两处**调用点（无滤镜路径 + 分层路径）都按槽位取
+- 预览：去掉 `setCamera` 的 fig 路径，改成把运镜**乘进每个 slot 自己的
+  `setTransform`**。每个立绘模型是独立 PIXI DisplayObject，能精确变换，
+  不需要 clip-path 近似。预览与导出**共用同一套函数**，口径一致。
+
+### 二、立绘滤镜也不分槽位（用户：「worker4 就是爆脸」）
+
+顺着一查，同样的问题还有两处：
+
+1. `fig_fx = None; for k,v in fx_map.items(): if k.startswith("fig"): fig_fx = v`
+   —— 三个 fig-* 槽位压成一个变量，**遍历顺序决定谁最后胜出**。
+   给灯单独调的滤镜会被套到爱音身上。
+2. `_FIG_FX_CACHE` 的 fkey 不含槽位（`(id(img), x, y, scale, rot) + (fsig, W, H)`），
+   而 `_PASTE_CACHE` 有 `ent[0] is img` 身份校验、这个**没有**。
+
+第 2 条是「爆脸」的直接机理：某帧只有爱音(center)、某帧只有灯(right)，
+两帧 `fig_jobs` 长度都是 1，多线程下 `id(img)` 被复用 → 命中另一槽位的
+**整层缓存**（1920x1080 完整立绘层，位置尺寸都是别人的）→ 直接 over 进
+canvas = 「一块被放大的立绘糊在画面中央」。
+
+修法：`fig_fx_by_slot` dict / `fig_jobs` 改 4 元组带槽位 / fkey 加入
+`_job_slots` / 逐 job 过滤镜（每层先过自己的滤镜链再按 alpha 叠进总层）。
+
+**诚实保留**：爆脸没能真正复现。上面是代码层机理推断（三处不分槽位、
+缓存缺身份校验都是确凿的），但「这是不是就是爆脸的原因」仍需实际导出验证。
+
+### 三、帧有效性判据太松（剧本创作实测：885/1290 帧缺立绘而 pump 全 0）
+
+`_grab_ready` 原来：
+
+```python
+if img is not None and img.size and int(img[..., 3].max()) > 8:
+    return img        # 整帧只要有 1 个不透明像素就算成功
+```
+
+主线程被占死 / 纹理没上传完时，页面会吐出「几乎全透明、只剩边缘几个像素」
+的 PNG，被当成有效帧贴进成品 —— 立绘区是空的，而 `served+1`、`skipped`
+不涨，health check 一次都不报警。
+
+修法：新增 `_frame_usable()` + `MIN_OPAQUE_RATIO = 0.005`，看**不透明像素
+占比**而非最大值（正常立绘 bbox 约 44~66%，取 0.5% 比真实值低两个数量级，
+不误伤窄条立绘）。`l2d_pump._serve` 用同一判据，health check 把 `failed`
+计入严重度。
+
+验证：双向判据 15/15（正常帧全判可用、全透明/1像素/0.05%/0.3% 全判坏）；
+真实渲染 10/10 无误伤。
+
+### 四、`_grab_ready` 预算算错（第 5 次卡死的根因）
+
+py-spy 两次采样停在 `_wait → time.sleep`，即**卡在重试循环里反复转**。
+
+根因：预算检查写在 `grab_rgba` 之前，但 `grab_rgba` 内部的
+`_js(timeout=8.0)` 一次就能阻塞主线程 8 秒 —— 6 秒预算只是「不再开新一轮」，
+管不住当前这一轮已进去的 8 秒。`tries=6` 最坏 48s/帧。
+
+修法：`deadline` 绝对时刻 + 单次超时按**剩余次数均分**（保证重试机会）+
+redraw 门槛动态化 + `grab_rgba` 新增 `timeout` 形参。
+
+验收：硬预算压测 5/5（阻塞 8s + 预算 6s → 实测 5.95s，grab 6 次 redraw 5 次，
+重试机制完整保留）；真实渲染 30 帧中位 46ms（改前 45.3ms，无退化）。
+
+### 五、并发渲染状态错位（动作切换顿跳）
+
+`_Job` 只存 `(lane, k)`，`_serve` 用 lane 的**当前** motion/expression/lip
+渲染。导出侧一次提交 `workers×2` 个未来帧，排队期间 lane 已被后续 clip
+改写 → 「旧 clip 的 k」被「新动作」渲染。
+
+再加上 `ln.motion_changed` 是共享布尔量（并发时每个排队请求都看到 True）、
+`ring` 命中漏动作签名 —— 三个缺陷叠在一起。
+
+修法：`_Job` 入队时快照状态 / `wants_switch` 锁内一次性取走 /
+ring 命中增加动作签名比对 / `_mswitch_done` 按 `(mid, sig)` 去重。
+
+验收：`workers=1/2/4` 三档成品**逐位一致**；切换处帧差形状从「峰值在第 1 帧」
+（硬切）变成「峰值居中」（smoothstep）。
+
+### 六、素材路径不认相对路径（剧本创作 id=417）
+
+`PuppetSource.__init__` 直接 `self.path = str(project_dir)` 后拼
+`layers_meta.json` 判存在。相对路径按 CWD 拼 → 失败 → 抛 ValueError →
+上游 `except: return None, None` → **立绘消失、字幕照常、零报错**。
+
+但 WebGAL 脚本标准写法就是相对路径（`changeFigure:figure/anon/xxx`）。
+
+修法：新增 `_resolve_asset_path()`，按顺序试 素材库根 / 库根上一级 /
+应用目录 / CWD，**第一个真实存在的赢**；都不存在就原样返回（只做加法，
+不改变既有降级语义）。接在 `PuppetSource.__init__` / `open_source` /
+`probe_source` 三个入口。异常文本加「这是相对路径」提示。
+
+**还有一处漏网**：`l2d_renderer.register()` 是另一条独立链路
+（`pump.request → render_animated → register → register_model_dir`），
+原来也原样传。A/B 实测：原样传得到
+`ref='model/school_winter-2023-e934b9db/...'`（缺 anon/ 段），
+解析后才是正确的 `model/anon-39e5b2dc/...` —— **注册不报错、只是注册错了**，
+这是「静默失败」的真实机制。已一并修。
+
+### 七、任务栏图标变成 Python 的（用户报）
+
+根因不是图标文件丢了，而是 **Windows 任务栏的图标与分组由
+AppUserModelID 决定**，不完全看 `setWindowIcon()`。从
+`python.exe l2d_rig_qt.py` 启动时进程没有显式 AUMID，任务栏就归到
+python.exe 名下（实测改动前 `GetCurrentProcessExplicitAppUserModelID`
+返回 `0x80004005` = 未设置）。
+
+修法：`set_app_user_model_id()` 在 **`QApplication()` 之前**调用
+（窗口一旦建好，AUMID 对它的任务栏归属就定型了）+
+`app.setWindowIcon()` 设全局默认图标（只给个别窗口设的话，切换窗口时会闪回）。
+
+### 八、模型编辑入口（用户：「去除掉图片编辑功能，换成模型编辑」）
+
+欢迎页第一张卡片 `image_edit` → `model_edit`。旧的进去是劈图/绑骨骼工作台
+（把一张插画拆图层做伪 L2D），与现在的 Live2D 素材库是两套东西；而模型管理
+原先只藏在视频工作台素材页的「导入模型」按钮里（还要先切到 media 页），
+入口太深。
+
+新增 `model_editor.py`：独立模型编辑窗口。素材库总览（398 个模型 / 13 个角色）、
+角色筛选、导入模型、批量补缩略图（QThread 里跑不卡 UI）。
+
+**顺带**：视频工作台加「模型」顶菜单（打开模型编辑 / 导入模型 /
+清理失效缩略图），不用再关掉重开。
+
+### 九、界面上其它两处
+
+- 导出对话框加「只导指定时间段」+「不含音轨」（用户要求）
+- 完成哨兵：`<output>.done` / `<output>.failed`（JSON），调用方可只看文件
+
+### 十、文档
+
+- `docs/需求池.md` 补缺陷 7（并发渲染，一栈三缺陷）的完整链条，
+  并修掉早前被控制字符吞掉的 6 处文本（`force` 变 `orce` 之类）
+- `HANDOFF_转场字幕表情修复.md`（1107 行）重写为 `HANDOFF.md`（266 行）：
+  只留「下次接手不看就会踩坑」的事实，删掉已完成的实现细节
+
+### 质量
+
+- 回归 **26/27**（`test_render_thumb.py` 是已知 Qt 崩溃 `-1073741819`，
+  在 HEAD 上同样复现，非本批引入）
+- 三处「不分槽位」都做了定向验证：相对路径三种写法解析到同一目录、
+  `camera_at(slot=)` 只取该槽位、`fig_fx_by_slot` 分开、
+  `compose_frame` 冒烟 178/182/190 秒正常出图
+
+---
+
 ## 未发布（2026-12-02）修两类静默错误 + 立绘运镜 + L2D 导出 + 重启选工程
 
 本批全部由「做片子踩到坑」驱动，其中前两项是**别的会话实测报告**指出来的。
