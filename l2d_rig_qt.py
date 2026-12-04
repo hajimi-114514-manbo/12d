@@ -294,6 +294,58 @@ ICON_PNG = os.path.join(V2, "assets", "anon_sewing_icon.png")
 ICON_ICO = os.path.join(V2, "assets", "anon_sewing_icon.ico")
 DEFAULT_DIR = os.path.join(V2, "示例工程")
 
+# ===== 任务栏图标 / 进程分组（v3.8.10，2026-12-04）=====
+#
+# 用户报「任务栏图标变成 Python 的了」。原因不是图标文件丢了，而是：
+#
+#   Windows 任务栏的图标与**分组**由 AppUserModelID 决定，不完全看
+#   setWindowIcon()。从 `python.exe l2d_rig_qt.py` 这种方式启动时，
+#   进程没有显式 AUMID，任务栏就归到 python.exe 名下、显示 Python 图标。
+#   实测当前进程的 AUMID 是 None（GetCurrentProcessExplicitAppUserModelID
+#   返回 0x80004005 = E_FAIL），佐证了这一点。
+#
+# 修法两步，缺一不可：
+#   ① SetCurrentProcessExplicitAppUserModelID 给本进程一个独立身份
+#      （要在**创建任何窗口之前**调用，否则已建窗口仍按旧身份分组）
+#   ② QApplication.setWindowIcon 设全局默认图标
+#      （只 setWindowIcon 到个别窗口的话，欢迎页/工作台切换时会闪回默认）
+#
+# 为什么 AUMID 用这种格式：Windows 约定 `公司.产品.版本`，可与开始菜单
+# 快捷方式的 AppUserModelID 属性对上，钉到任务栏后也不丢图标。
+APP_USER_MODEL_ID = "MuppetStudio.MuppetStudio.1"
+
+
+def set_app_user_model_id(aumid=APP_USER_MODEL_ID):
+    """给当前进程设置显式 AppUserModelID（Windows 专用，其他平台静默跳过）。
+
+    返回 True 表示设置成功；失败不抛异常——这只是任务栏图标挑不挑剔的问题，
+    绝不该阻断启动。实测 shell32.SetCurrentProcessExplicitAppUserModelID
+    在 Win10/11 上恒定可用。
+    """
+    try:
+        import ctypes
+        from ctypes import windll
+        hr = windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            ctypes.c_wchar_p(str(aumid)))
+        return hr == 0
+    except Exception:
+        return False
+
+
+def app_icon():
+    """进程图标（QIcon 或 None）。优先 .ico：任务栏小尺寸下比 PNG 缩放清晰。"""
+    try:
+        from PySide6.QtGui import QIcon
+        for p in (ICON_ICO, ICON_PNG):
+            if os.path.exists(p):
+                ic = QIcon(p)
+                if not ic.isNull():
+                    return ic
+    except Exception:
+        pass
+    return None
+
+
 # v3.6.7：标题栏高度（用户要求「上面窗体行可以减少高度」）。
 # qfluentwidgets 的 FluentTitleBar 写死 48px，而那条里只有「图标 + 标题 +
 # 三个菜单按钮 + 窗口按钮」，48 有明显富余。压到 40 后仍能放下 28px 按钮，
@@ -6156,9 +6208,24 @@ def _run_pending_update():
 
 
 def run_app():
+    # ===== 任务栏图标：必须在 QApplication 之前设 AUMID =====
+    # 见 APP_USER_MODEL_ID 的注释：窗口一旦创建，进程的 AUMID 就定型了，
+    # 之后再设也不会改变已建窗口在任务栏上的归属（会继续显示 Python 图标）。
+    _aumid_ok = set_app_user_model_id()
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
+    # 全局默认图标：欢迎页 / 工作台 / 模型编辑都继承它。
+    # 个别窗口自己 setWindowIcon 的仍然优先（这层只是兜底，
+    # 避免"某个窗口忘了设就闪回默认图标"）。
+    _ic = app_icon()
+    if _ic is not None:
+        app.setWindowIcon(_ic)
+    if not _aumid_ok:
+        # 只提示不阻断：图标不好看远没有启动不了严重
+        with contextlib.suppress(Exception):
+            sys.stderr.write("[启动] AppUserModelID 设置失败，"
+                             "任务栏可能仍显示 Python 图标\n")
     # 菜单左/上边界夹取：qfluentwidgets 顶层菜单只夹右边界，按钮贴左时
     # 菜单会整个跑出屏幕、文字只剩右半截（详见 _install_menu_edge_fix）。
     # 放在 QApplication 之后：qfluentwidgets 的 menu 模块此时已可导入。
