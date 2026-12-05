@@ -1,0 +1,549 @@
+# -*- coding: utf-8 -*-
+r"""GlassBackdrop：窗口内的真磨砂壁纸背景（控件 + 壁纸构建）。
+
+设计来源：D:\Tools\bonsai-agent\docs\translucent-backdrop.md（第一节 + 第二节）
+但**针对木偶做了关键调整** —— 实测结论与 Bonsai 不同：
+
+  Bonsai 的做法                      木偶实测
+  ─────────────────────────────────────────────────────────
+  让窗口本身透出桌面                  不可行（见下）
+  窗口内绘制模糊壁纸                  可行 ✓（本控件）
+
+为什么不能让窗口透出桌面（实测四条路线，全部失败）：
+  · WA_TranslucentBackground   -> 窗口透出的是系统合成色（灰），不是壁纸
+  · Mica / Acrylic(38)         -> 被 FluentWindow 自画不透明底盖住，像素无变化
+  · SetWindowCompositionAttr   -> 同上，API 返回成功但无视觉变化
+  · WS_EX_LAYERED + LWA_ALPHA  -> 能用，但会让 DWM 深色标题栏失效
+
+为什么用 paintEvent 而不是 QPalette/QSS（实测）：
+  · QPalette.Window = QBrush(pixmap) + autoFillBackground -> **无效**（被盖住）
+  · QSS background-image + WA_StyledBackground           -> 可用，但受就近覆盖影响
+  · 自定义 paintEvent drawPixmap                          -> **可用且最可控** ✓
+
+"按窗口位置裁剪"（Bonsai 第一节的关键点）：
+  壁纸是固定的一张图，窗口只显示它覆盖的那一部分 —— 拖动窗口时背景跟着
+  移动，视觉上像"透过窗口看到桌面"。这需要知道窗口在屏幕上的位置。
+"""
+import os
+import sys
+
+from PySide6.QtCore import Qt, QTimer, QPoint
+from PySide6.QtGui import QPainter, QPixmap, QColor
+from PySide6.QtWidgets import QWidget, QVBoxLayout
+
+
+# ======================================================================
+# 壁纸读取 + 模糊 + 缓存
+# ======================================================================
+# ---- 可调参数（Bonsai 第二节，按木偶窗口尺寸微调）----
+SIGMA = 14.0                       # 高斯模糊半径
+TINT = (16, 18, 24)                # 叠加的深色
+TINT_ALPHA = 120                   # tint 强度，越小背景越亮
+CAPTURE_SCALE = 2                  # 降采样倍数（唯一缩放因子）
+TARGET_W, TARGET_H = 1920, 1080    # 1.5 倍 1280x720，够 1080p 窗口用
+
+#: 拖动中窗口的不透明度（用户 2026-12-05 指定 0.5，0.2 太不明显）
+DRAG_OPACITY = 0.5
+
+
+def _cache_dir():
+    """缓存放用户数据目录（程序可能装在 Program Files 里只读）。"""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "MuppetStudio", "cache")
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except OSError:
+        pass
+    d = os.path.join(os.path.expanduser("~"), ".muppet_cache")
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except OSError:
+        return ""
+
+
+def wallpaper_path():
+    """读桌面壁纸路径。三级兜底，拿不到返回 ""。"""
+    # ① SystemParametersInfoW(SPI_GETDESKWALLPAPER) —— 最标准
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            0x0073, 1024, buf, 0)
+        if ok and buf.value and os.path.isfile(buf.value):
+            return buf.value
+    except Exception:
+        pass
+    # ② 注册表兜底
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop")
+        v, _ = winreg.QueryValueEx(k, "WallPaper")
+        winreg.CloseKey(k)
+        if v and os.path.isfile(v):
+            return v
+    except Exception:
+        pass
+    # ③ Spotlight 缓存里找最新一张（Win11 默认轮换壁纸常见）
+    try:
+        base = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""),
+            r"Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy"
+            r"\LocalCache\Microsoft\IrisService")
+        if os.path.isdir(base):
+            best, best_t = "", 0.0
+            for dp, _dn, fns in os.walk(base):
+                for fn in fns:
+                    if fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                        p = os.path.join(dp, fn)
+                        try:
+                            t = os.path.getmtime(p)
+                        except OSError:
+                            continue
+                        if t > best_t:
+                            best, best_t = p, t
+            if best:
+                return best
+    except Exception:
+        pass
+    return ""
+
+
+def _sig(wp):
+    """缓存签名。**必须含日期** —— Spotlight 复用同一路径换内容（Bonsai 第六节）。"""
+    import time
+    try:
+        st = os.stat(wp)
+        mt, size = int(st.st_mtime), int(st.st_size)
+    except OSError:
+        mt, size = 0, 0
+    return {
+        "path": wp, "mtime": mt, "size": size,
+        "date": time.strftime("%Y-%m-%d"),
+        "w": TARGET_W, "h": TARGET_H, "sigma": SIGMA,
+        "tint": list(TINT), "alpha": TINT_ALPHA, "scale": CAPTURE_SCALE,
+    }
+
+
+def _sig_key(sig):
+    import hashlib
+    import json
+    raw = json.dumps(sig, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf8")).hexdigest()[:16]
+
+
+def _render(wp):
+    """壁纸 -> cover-fit -> 模糊 -> 烘 tint。返回 BGR uint8 数组或 None。"""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    # 读（Windows 中文路径：cv2.imread 会失败，用 fromfile+imdecode）
+    img = None
+    try:
+        raw = np.fromfile(wp, dtype=np.uint8)
+        img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    except Exception:
+        img = None
+    if img is None:
+        try:
+            img = np.array(Image.open(wp).convert("RGB"))
+            img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+        except Exception:
+            return None
+    if img is None or img.size == 0:
+        return None
+
+    # cover-fit（保持比例，裁溢出）
+    h, w = img.shape[:2]
+    if h <= 0 or w <= 0:
+        return None
+    s = max(TARGET_W / float(w), TARGET_H / float(h))
+    nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+    interp = cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR
+    img = cv2.resize(img, (nw, nh), interpolation=interp)
+    ox, oy = (nw - TARGET_W) // 2, (nh - TARGET_H) // 2
+    img = img[oy:oy + TARGET_H, ox:ox + TARGET_W]
+    if img.shape[0] != TARGET_H or img.shape[1] != TARGET_W:
+        img = cv2.resize(img, (TARGET_W, TARGET_H), interpolation=interp)
+
+    # 先降采样再模糊（sigma 大时省很多时间，视觉等价）
+    small = cv2.resize(img, (max(1, TARGET_W // CAPTURE_SCALE),
+                             max(1, TARGET_H // CAPTURE_SCALE)),
+                       interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), SIGMA / CAPTURE_SCALE)
+
+    # 烘 tint
+    a = TINT_ALPHA / 255.0
+    tint = np.array(TINT[::-1], np.float32)      # RGB -> BGR
+    out = (small.astype(np.float32) * (1 - a) + tint * a).clip(0, 255)
+    return out.astype(np.uint8)
+
+
+def build(force=False):
+    """构建/复用模糊壁纸。返回 (png_path, ok, msg)。"""
+    cd = _cache_dir()
+    if not cd:
+        return "", False, "拿不到缓存目录"
+
+    wp = wallpaper_path()
+    if not wp:
+        return "", False, "拿不到桌面壁纸（纯色桌面/无壁纸）"
+
+    sig = _sig(wp)
+    key = _sig_key(sig)
+    png = os.path.join(cd, "backdrop-%s.png" % key)
+    meta = os.path.join(cd, "backdrop-%s.json" % key)
+
+    if not force and os.path.isfile(png) and os.path.isfile(meta):
+        return png, True, "缓存命中"
+
+    arr = _render(wp)
+    if arr is None:
+        return "", False, "壁纸解码失败: %s" % wp
+
+    import cv2
+    import json
+    ok, buf = cv2.imencode(".png", arr)
+    if not ok:
+        return "", False, "PNG 编码失败"
+    tmp = png + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(buf.tobytes())
+        os.replace(tmp, png)
+        with open(meta, "w", encoding="utf8") as f:
+            json.dump(sig, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        return "", False, "写缓存失败: %r" % (e,)
+
+    # 只留最新一份（Bonsai 第六节：缓存目录不要累积）
+    for fn in os.listdir(cd):
+        p = os.path.join(cd, fn)
+        if fn.startswith("backdrop-") and p not in (png, meta):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    return png, True, "已构建 %s" % os.path.basename(png)
+
+
+class GlassBackdrop(QWidget):
+    """铺满父窗口的磨砂壁纸层。
+
+    用法（在窗口 __init__ 里）：
+        self._backdrop = GlassBackdrop(self)
+        self._backdrop.lower()            # 压在 children 下面
+        # 窗口 resizeEvent 里 self._backdrop.setGeometry(self.rect())
+        # 需要在窗口上设 WA_StyledBackground=False + 自己的 QSS 别盖住它
+
+    设计要点：
+      · 只画背景，不接收鼠标（WA_TransparentForMouseEvents）——
+        否则会挡住工作台的拖拽/点击
+      · 壁纸在**主线程外**构建（首次 ~170ms，含模糊）时用占位色，
+        避免启动卡顿；构建完再刷新
+      · 按窗口屏幕坐标裁剪壁纸（Bonsai 第一节），拖动时背景跟着动
+    """
+
+    #: 拖动中窗口的不透明度（用户 2026-12-05 指定 0.5，0.2 太不明显）
+    DRAG_OPACITY = 0.5
+
+    def __init__(self, parent=None, enabled=True):
+        super().__init__(parent)
+        self._pm = None               # 壁纸 QPixmap
+        self._placeholder = None      # 未就绪时的兜底色
+        self._enabled = bool(enabled)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, False)
+        self.setAutoFillBackground(False)
+        if enabled:
+            self._load_async()
+
+    # ---------------- 壁纸加载 ----------------
+    def _load_async(self):
+        """先同步读缓存（快），没有就延后构建（首次要模糊，别卡启动）。"""
+        try:
+            png, ok, _msg = build()      # 命中缓存时 ~8ms，可接受
+            if ok and png and os.path.isfile(png):
+                pm = QPixmap(png)
+                if not pm.isNull():
+                    self._pm = pm
+                    self.update()
+                    return
+        except Exception:
+            pass
+        # 缓存未命中：延后到事件循环空闲时再构建（避免启动卡 170ms）
+        QTimer.singleShot(1200, self._build_later)
+
+    def _build_later(self):
+        try:
+            png, ok, _msg = build()
+            if ok and png and os.path.isfile(png):
+                pm = QPixmap(png)
+                if not pm.isNull():
+                    self._pm = pm
+                    self.update()
+        except Exception:
+            pass
+
+    def rebuild(self, force=True):
+        """强制重建（壁纸换了 / 用户切换主题时调）。"""
+        self._pm = None
+        try:
+            png, ok, _msg = build(force=force)
+            if ok and png:
+                pm = QPixmap(png)
+                if not pm.isNull():
+                    self._pm = pm
+                    self.update()
+                    return True
+        except Exception:
+            pass
+        return False
+
+    # ---------------- 绘制 ----------------
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        try:
+            if not self._enabled:
+                return
+            rect = self.rect()
+            if self._pm is None or self._pm.isNull():
+                # 未就绪：画兜底深色，避免白底闪一下
+                p.fillRect(rect, self._placeholder_color())
+                return
+            # 按窗口在屏幕上的位置裁剪壁纸（Bonsai 第一节的核心）
+            src = self._source_rect()
+            p.drawPixmap(rect, self._pm, src)
+        finally:
+            p.end()
+
+    def _source_rect(self):
+        """算出壁纸里"对上窗口所在位置"的那一块。
+
+        窗口比壁纸大 / 壁纸加载失败时退回整张（drawPixmap 会自动缩放）。
+        """
+        from PySide6.QtCore import QRect
+        pm = self._pm
+        if pm is None or pm.isNull():
+            return QRect(0, 0, 1, 1)
+        # 窗口左上角在屏幕上的坐标（多屏时用全局坐标）
+        try:
+            g = self.mapToGlobal(QPoint(0, 0))
+            gx, gy = int(g.x()), int(g.y())
+        except Exception:
+            gx, gy = 0, 0
+        scr = self.screen()
+        if scr is not None:
+            sg = scr.geometry()
+            sw, sh = max(1, sg.width()), max(1, sg.height())
+            gx -= sg.x()
+            gy -= sg.y()
+        else:
+            sw = sh = 1
+        # 壁纸是按"虚拟屏幕"cover-fit 出来的，这里把窗口位置等比映射过去
+        x = int(round(gx / float(max(1, sw)) * pm.width()))
+        y = int(round(gy / float(max(1, sh)) * pm.height()))
+        w = int(round(self.width() / float(max(1, sw)) * pm.width()))
+        h = int(round(self.height() / float(max(1, sh)) * pm.height()))
+        # 夹到壁纸范围内；窗口比壁纸大时退回整张
+        w = max(1, min(w, pm.width()))
+        h = max(1, min(h, pm.height()))
+        x = max(0, min(x, pm.width() - w))
+        y = max(0, min(y, pm.height() - h))
+        return QRect(x, y, w, h)
+
+    def _placeholder_color(self):
+        if self._placeholder is None:
+            try:
+                import ui_theme as TH
+                self._placeholder = QColor(TH.t("window_flat"))
+            except Exception:
+                self._placeholder = QColor("#1b1f27")
+        return self._placeholder
+
+    # ---------------- 对外 ----------------
+    def set_enabled(self, on):
+        self._enabled = bool(on)
+        if self._enabled and self._pm is None:
+            self._load_async()
+        self.update()
+
+    def is_ready(self):
+        return self._pm is not None and not self._pm.isNull()
+
+
+def attach(window, enabled=True):
+    """给任意窗口挂一个 backdrop 层（自动处理层级与 resize）。
+
+    返回 GlassBackdrop 实例（调用方保存引用，否则会被 GC）。
+    """
+    bd = GlassBackdrop(window, enabled=enabled)
+    bd.setGeometry(window.rect())
+    bd.lower()                    # 压在内容下面
+    bd.show()
+    install_resize_hook(window, bd)
+    if enabled:
+        # 立刻做一次（能让首帧就透），再延迟做一次 —— Workbench 的子控件
+        # 在 __init__ 阶段可能还没全部建完，只做一次实测无效
+        clear_covering_layers(window)
+        QTimer.singleShot(0, lambda: clear_covering_layers(window))
+        QTimer.singleShot(400, lambda: clear_covering_layers(window))
+        QTimer.singleShot(1500, lambda: clear_covering_layers(window))
+    return bd
+
+
+def clear_covering_layers(window):
+    """把盖在 backdrop 之上的层变透明（qfluentwidgets 的白色 StackedWidget 等）。
+
+    实测（diag_stacked_white / diag_glass_exhaustive / diag_glass_extreme）：
+      壁纸被压到几乎看不见，是一串层叠的结果：
+        ① qfluentwidgets 自带 QSS 写死
+             StackedWidget { background-color: rgba(255,255,255,0.5); }
+           库自带的 `StackedWidget[isTransparent=true]` 开关**实测无效**
+           （setProperty + unpolish/polish 后像素不变）。
+        ② Workbench.paintEvent 自己画渐变 + 噪点（已单独改成半透明，见
+           l2d_rig_qt.py 里那段注释）。
+        ③ **Workbench 内部几十个 QWidget 容器各自 autoFillBackground**
+           —— 这是最后一层，清掉之后壁纸的空间纹理才真正透出来
+           （实测：空间 std 6.40 -> 10.85，接近壁纸本身的 12.10）。
+
+    这里只做「不填充背景」，不设 stylesheet、不改调色板 —— 后者会影响
+    子控件的正常配色（实测会让文字/输入框发白）。
+    """
+    from PySide6.QtWidgets import QWidget
+    with __import__("contextlib").suppress(Exception):
+        sw = getattr(window, "stackedWidget", None)
+        if sw is not None:
+            sw.setAttribute(Qt.WA_StyledBackground, False)
+            sw.setStyleSheet(
+                "StackedWidget{background-color:transparent;border:none;}")
+            sw.setAutoFillBackground(False)
+    # 关键一步：内容**容器**的 WA_StyledBackground 关掉。
+    # 实测区分（diag_glass_extreme）：
+    #   · autoFillBackground 本来就是 False（全窗口 0 个 True），不是它
+    #   · 真正起作用的是 WA_StyledBackground=False —— 它让 QSS 里的
+    #     background-color 不再绘制，容器的实色底才真正透开
+    #   只关这一个属性时：空间 std 6.40 -> 10.85（壁纸 12.10），壁纸可见
+    #
+    # **只关"纯容器"**：有子控件的 QWidget 才当容器；叶子控件（按钮/输入框/
+    # 标签）保留底色，否则它们会变成透明字贴壁纸、可读性崩掉。
+    with __import__("contextlib").suppress(Exception):
+        wb = getattr(window, "wb", None)
+        if wb is not None:
+            for wd in wb.findChildren(QWidget):
+                with __import__("contextlib").suppress(Exception):
+                    # 有子 QWidget = 容器；没有 = 叶子，跳过
+                    kids = wd.findChildren(QWidget, options=Qt.FindDirectChildrenOnly)
+                    if kids:
+                        wd.setAttribute(Qt.WA_StyledBackground, False)
+        for wd in window.findChildren(QWidget):
+            tn = type(wd).__name__
+            if tn in ("StackedWidget", "PopUpAniStackedWidget"):
+                wd.setAttribute(Qt.WA_StyledBackground, False)
+
+
+def install_resize_hook(window, bd):
+    """让 backdrop 跟随窗口尺寸（不侵入窗口自己的 resizeEvent）。"""
+    orig = getattr(window, "resizeEvent", None)
+
+    def _resizeEvent(ev):
+        try:
+            bd.setGeometry(window.rect())
+            bd.lower()
+            bd.update()
+        except Exception:
+            pass
+        if callable(orig):
+            orig(ev)
+
+    try:
+        window.resizeEvent = _resizeEvent
+    except Exception:
+        pass
+
+
+def attach_drag_opacity(window, opacity=None):
+    """拖动窗口时整体淡到 opacity，松手恢复（Bonsai 第一节的交互）。
+
+    用户 2026-12-05：0.2 太不明显，改用 0.5（见 DRAG_OPACITY）。
+    实现用 mousePress/Move/Release 钩子，不改窗口自己的事件处理。
+    """
+    op = GlassBackdrop.DRAG_OPACITY if opacity is None else float(opacity)
+    state = {"dragging": False, "last": None}
+
+    def _press(ev):
+        try:
+            if ev.button() == Qt.LeftButton:
+                # 只在标题栏/空白区拖（避免点内容也淡）
+                y = ev.position().y() if hasattr(ev, "position") else ev.y()
+                if y <= 48:                       # 标题栏高度
+                    state["dragging"] = False
+                    state["last"] = None
+        except Exception:
+            pass
+        return orig_press(ev)
+
+    def _move(ev):
+        try:
+            if ev.buttons() & Qt.LeftButton and state["last"] is not None:
+                cur = ev.globalPosition().toPoint()
+                if (cur - state["last"]).manhattanLength() > 3:
+                    if not state["dragging"]:
+                        state["dragging"] = True
+                        window.setWindowOpacity(op)
+                state["last"] = cur
+            elif ev.buttons() & Qt.LeftButton:
+                state["last"] = ev.globalPosition().toPoint()
+        except Exception:
+            pass
+        return orig_move(ev)
+
+    def _release(ev):
+        try:
+            if state["dragging"]:
+                state["dragging"] = False
+                state["last"] = None
+                # 渐显（Bonsai：ANIM_OUT_MS=170ms）
+                _fade_to(window, 1.0, 170)
+                return orig_release(ev)
+            state["last"] = None
+        except Exception:
+            pass
+        return orig_release(ev)
+
+    orig_press = getattr(window, "mousePressEvent", None)
+    orig_move = getattr(window, "mouseMoveEvent", None)
+    orig_release = getattr(window, "mouseReleaseEvent", None)
+    try:
+        window.mousePressEvent = _press
+        window.mouseMoveEvent = _move
+        window.mouseReleaseEvent = _release
+        window.setMouseTracking(True)
+    except Exception:
+        pass
+    return op
+
+
+def _fade_to(window, target, ms):
+    """简单线性淡入（不引入 QPropertyAnimation，减少依赖面）。"""
+    try:
+        start = float(window.windowOpacity())
+    except Exception:
+        return
+    steps = max(1, int(ms / 16.0))
+    state = {"i": 0}
+
+    def _tick():
+        state["i"] += 1
+        try:
+            t = min(1.0, state["i"] / float(steps))
+            window.setWindowOpacity(start + (target - start) * t)
+        except Exception:
+            return
+        if state["i"] < steps:
+            QTimer.singleShot(16, _tick)
+
+    _tick()

@@ -2488,22 +2488,57 @@ class Workbench(AssetMenuMixin, QWidget):
         return tile
 
     def paintEvent(self, e):
-        """自绘磨砂底（跟视频工作台同款：渐变 + 噪点）。"""
+        """自绘磨砂底（跟视频工作台同款：渐变 + 噪点）。
+
+        v3.8.2（用户要求「按 translucent-backdrop.md 改 UI」）：
+        检测到壁纸背景时，渐变改为**半透明**，让底层 GlassBackdrop 的
+        模糊壁纸透上来 —— 这就是真磨砂。没有壁纸时保持原样（零感知）。
+
+        为什么必须改这里而不是加 QSS：Workbench 有自己的 paintEvent，
+        用实色 fillRect 铺满，任何 stylesheet:transparent 都被它盖掉
+        （实测三种 QSS 改法像素差异 0.0）。
+        """
         from PySide6.QtGui import QPainter, QLinearGradient, QColor
         pnt = QPainter(self)
+        # 壁纸背景是否已安装（_GLASS_BD 在模块级，运行时必然已定义）
+        try:
+            _glass = _GLASS_BD[0] is not None
+        except Exception:
+            _glass = False
+        # 壁纸可见时的叠加不透明度（越小壁纸越透）。
+        #
+        # 实测扫描（窗口 3x3 网格平均亮度的空间标准差；壁纸本身 = 12.10，
+        # 关闭背景时 = 6.61）：
+        #    110→8.49 | 90→8.82 | 70→9.24 | 50→9.73
+        #    30→10.19 | 10→10.66 | 0→10.85（纯壁纸，但文字没底）
+        # 选 70：壁纸纹理清晰可见（std 9.24，比关闭高 40%），
+        # 同时保留足够底色保证正文可读。MUPPET_GLASS_TINT 可覆盖。
+        import os as _os
+        try:
+            A = int(_os.environ.get("MUPPET_GLASS_TINT", "70")) \
+                if _glass else 255
+        except (TypeError, ValueError):
+            A = 70 if _glass else 255
+        A = max(0, min(255, A))
         g = QLinearGradient(0, 0, self.width(), self.height())
         if TH.is_light():
-            g.setColorAt(0.0, QColor("#cfdcec"))
-            g.setColorAt(0.28, QColor("#eef3f9"))
-            g.setColorAt(0.55, QColor("#dee8f4"))
-            g.setColorAt(0.78, QColor("#f2f6fb"))
-            g.setColorAt(1.0, QColor("#d5e1ef"))
+            g.setColorAt(0.0, QColor(207, 220, 236, A))
+            g.setColorAt(0.28, QColor(238, 243, 249, A))
+            g.setColorAt(0.55, QColor(222, 232, 244, A))
+            g.setColorAt(0.78, QColor(242, 246, 251, A))
+            g.setColorAt(1.0, QColor(213, 225, 239, A))
         else:
             c = TH.qcolor("window_bg")
+            c.setAlpha(A)
             g.setColorAt(0.0, c)
             g.setColorAt(1.0, c)
         pnt.fillRect(self.rect(), g)
+        # 噪点层同样要按 A 衰减，否则它会把壁纸遮回去
+        if _glass:
+            pnt.setOpacity(A / 255.0)
         pnt.drawTiledPixmap(self.rect(), self._frost_tile())
+        if _glass:
+            pnt.setOpacity(1.0)
 
     def _apply_theme(self):
         """切主题时重刷工具栏/分隔条等跟随主题的样式。"""
@@ -5010,6 +5045,50 @@ def _refresh_styles():
 TH.register(_refresh_styles)
 
 
+# ======================================================================
+# v3.8.2：真磨砂壁纸背景（用户要求「按 translucent-backdrop.md 改 UI」）
+# ======================================================================
+# 实现见 glass_backdrop.py。要点：
+#   · 木偶**不能**让窗口透出桌面（实测四条路线全失败），只能在窗口内
+#     画一张预模糊的壁纸 —— 视觉等价，可被截图，零合成风险
+#   · 默认**关闭**，由 MUPPET_GLASS_BACKDROP=1 打开。原因：壁纸是每台
+#     机器不同的，贸然改默认外观风险大；先给用户开关验证
+#   · 拖动窗口时整体淡到 0.5（用户 2026-12-05 指定，0.2 太不明显）
+_GLASS_BD = [None]
+
+
+def _glass_backdrop_enabled():
+    return os.environ.get("MUPPET_GLASS_BACKDROP", "").strip() in (
+        "1", "true", "yes", "on")
+
+
+def _install_glass_backdrop(win):
+    """给窗口挂磨砂背景（幂等；失败静默，绝不影响启动）。"""
+    if not _glass_backdrop_enabled():
+        return None
+    if _GLASS_BD[0] is not None:
+        return _GLASS_BD[0]
+    try:
+        import glass_backdrop as _GB
+    except Exception:
+        return None
+    try:
+        bd = _GB.attach(win)
+        _GB.attach_drag_opacity(win)
+        _GLASS_BD[0] = bd
+        # FluentWindow 会用自己的不透明底盖住 backdrop —— 把主内容区
+        # 和标题栏设成半透明，让底下的壁纸透上来（这是 Bonsai 第一节
+        # 「panel_bg 用 rgba」在 Qt 里的等价做法）。
+        with contextlib.suppress(Exception):
+            win.setAttribute(Qt.WA_StyledBackground, True)
+            win.setStyleSheet(
+                "QWidget#workbench{background:transparent;}"
+                "QWidget#stackedWidget{background:transparent;}")
+        return bd
+    except Exception:
+        return None
+
+
 class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
@@ -5036,6 +5115,10 @@ class MainWindow(FluentWindow):
         self.nav_item = self.navigationInterface.widget("workbench")
         if self.nav_item is not None:
             self.nav_item.setVisible(False)
+
+        # v3.8.2: 磨砂壁纸背景（默认关，见 _install_glass_backdrop）
+        with contextlib.suppress(Exception):
+            _install_glass_backdrop(self)
         # 工程列表（导航项）
         self._proj_items = {}          # routeKey -> 工程目录
         # 拆分进度注入：工作台按钮已隐藏，写进工作台状态栏（prog）即可，进度不丢
@@ -5420,6 +5503,9 @@ class FluentShellWindow(AssetMenuMixin, FluentWindow):
                 self.navigationInterface.panel.returnButton.setVisible(False)
         self.navigationInterface.setVisible(False)
         self._apply_titlebar_height()
+        # v3.8.2: 磨砂壁纸背景（同上）
+        with contextlib.suppress(Exception):
+            _install_glass_backdrop(self)
 
     def _apply_titlebar_height(self):
         """把标题栏压到 TITLEBAR_H，并同步内容区顶部内距。
