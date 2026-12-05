@@ -89,10 +89,13 @@ def _asset_library_root():
         if d and os.path.isdir(d):
             root = os.path.normpath(d)
     except Exception:
-        # asset_paths 不可用（比如在纯脚本环境跑）：退回候选里找
+        # asset_paths 不可用（比如在纯脚本环境跑）：退回候选里找。
+        # 只认**程序目录旁**的 asset_library —— 公开版本不能硬编码开发机
+        # 路径（D:\work\puppet\webgal_games\asset_library），装到别人机器上
+        # 那目录不存在，白跑一次 isdir 且会让排查的人误以为"应该在那"。
         with contextlib.suppress(Exception):
             for c in (os.path.join(V_DIR, "asset_library"),
-                      r"D:\work\puppet\webgal_games\asset_library"):
+                      os.path.join(os.path.dirname(V_DIR), "asset_library")):
                 if os.path.isdir(c):
                     root = os.path.normpath(c)
                     break

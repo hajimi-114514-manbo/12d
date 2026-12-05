@@ -19,7 +19,10 @@ import os
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-sys.path.insert(0, r"D:\work\puppet\muppet_studio")
+# 本文件所在目录就是仓库根（本模块与 ui_theme / video_workbench 同级）。
+# 公开版本不能硬编码开发机的 D:\work\puppet\muppet_studio —— 装到别人机器上
+# 那行会让 `from PySide6...` 之后的所有同目录 import 全部失败。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PySide6.QtCore import Qt, QEvent, Signal  # noqa: E402
 from PySide6.QtGui import QKeySequence, QShortcut  # noqa: E402

@@ -1987,9 +1987,13 @@ FFMPEG_CANDIDATES = [
     os.path.join(_HERE, "ffmpeg.exe"),
     os.path.join(_HERE, "tools", "ffmpeg.exe"),
     os.path.join(_HERE, ".runtime", "ffmpeg.exe"),
+    # 下面三条是**尽力兜底**：公开用户机器上通常没有，找不到就跳过
+    # （ffmpeg_path() 逐个 isfile 判断，不存在不报错）。
+    # 保留的原因：开发者本机有系统级 ffmpeg 时省一次配置；
+    # 对普通用户无害 —— 但**不要**靠它们，首选永远是随包分发的 FFMPEG_FULL。
     r"C:\ffmpeg\bin\ffmpeg.exe",
     r"D:\ffmpeg\bin\ffmpeg.exe",
-    r"D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe",   # 遗留借用（保留兜底）
+    r"D:\BaiduNetdiskDownload\Vocal2Midi\ffmpeg.exe",   # 开发机遗留，保留兜底
 ]
 
 

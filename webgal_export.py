@@ -1306,7 +1306,30 @@ def _find_live2d_core(rt_dir=None):
         _L2D_CACHE["searched"] = True
         return d
     packenv = os.environ.get("MUPPET_WEBGAL_PACK_DIR", "").strip()
-    roots = [packenv] if packenv else [r"D:\BaiduNetdiskDownload"]
+    # v3.8.2（用户：「这个软件是公开的，要考虑到其他用户路径问题」）：
+    # 原来 roots 兜底写死 r"D:\BaiduNetdiskDownload" —— 那是**开发机**放
+    # 整合包的位置，别的用户机器上几乎不可能有，等于这条发现链对公开版本
+    # 完全失效（还会让人误以为"装到那儿就能被找到"）。
+    #
+    # 现在按通用性排序：
+    #   ① env MUPPET_WEBGAL_PACK_DIR（用户显式指定，最高优先）
+    #   ② 用户主目录下的常见下载位置（Downloads / 下载 / Desktop）
+    #   ③ 各盘符根目录（有人习惯 D:\ 直接放整合包）
+    # 全部只在「找不到 core」时才走，且逐层 isdir 短路，开销可忽略。
+    if packenv:
+        roots = [packenv]
+    else:
+        roots = []
+        home = os.path.expanduser("~")
+        for sub in ("Downloads", "下载", "Desktop", "桌面"):
+            p = os.path.join(home, sub)
+            if os.path.isdir(p):
+                roots.append(p)
+        # 盘符根（C~Z，存在才加）
+        for drv in "CDEFGH":
+            p = drv + ":\\"
+            if os.path.isdir(p):
+                roots.append(p)
     for root in roots:
         if not root or not os.path.isdir(root): continue
         pats = [os.path.join(root, "*WebGAL整合包*", "webgal-main", "public",

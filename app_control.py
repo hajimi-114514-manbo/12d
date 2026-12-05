@@ -64,19 +64,38 @@ _NEXT_TTL = 120.0          # 「待打开工程」有效期（秒）
 # 这里列的是**本会话绝对不写**的路径。只做写入拦截（读是允许的 ——
 # 收件箱要能读才知道对方说了什么），但即便是读也仅限于用户授权的
 # 那一个留言文件。
-_FORBIDDEN_WRITE = (
+# v3.8.2（用户：「这个软件是公开的，要考虑到其他用户路径问题」）：
+# 这组路径是**开发机上的协作留言板**，本软件是公开产品，装到别人机器上
+# 这些路径并不存在。硬编码留在代码里有三个问题：
+#   ① 暴露开发机的目录结构
+#   ② 别人机器上白跑 abspath 比较（无害但没意义）
+#   ③ 最要紧的：如果某个用户恰好也有同名目录，会被**误拦**
+# 所以改成「只在路径确实存在时才纳入护栏」——本机上照旧生效（目录在），
+# 别人机器上自然为空，不拦任何东西。
+_AI_TALK_DIR = r"D:\work\puppet\ai交流"
+
+
+def _guard_path(name):
+    """开发机协作留言板的规范化路径；本机没该文件就返回 ""（不纳入护栏）。"""
+    try:
+        p = os.path.join(_AI_TALK_DIR, name)
+        if not os.path.exists(p):
+            return ""
+        return os.path.normcase(os.path.abspath(p))
+    except Exception:
+        return ""
+
+
+_FORBIDDEN_WRITE = tuple(filter(None, (
     # 剧本创作会话的留言板（用户明确：只读，不修改）
-    os.path.normcase(os.path.abspath(
-        r"D:\work\puppet\ai交流\剧本创作.txt")),
-)
+    _guard_path("剧本创作.txt"),
+)))
 
 # 允许**读**的留言文件（只有这两个，别的一概不碰）
-ALLOWED_READ_BOARDS = (
-    os.path.normcase(os.path.abspath(
-        r"D:\work\puppet\ai交流\剧本创作.txt")),      # 收件箱（只读）
-    os.path.normcase(os.path.abspath(
-        r"D:\work\puppet\ai交流\木偶项目.txt")),      # 发件箱（可写）
-)
+ALLOWED_READ_BOARDS = tuple(filter(None, (
+    _guard_path("剧本创作.txt"),      # 收件箱（只读）
+    _guard_path("木偶项目.txt"),      # 发件箱（可写）
+)))
 
 
 def is_forbidden_write(path):

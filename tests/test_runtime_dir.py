@@ -12,7 +12,10 @@ import shutil
 import sys
 import tempfile
 
-ROOT = r"D:\work\puppet\muppet_studio"
+# v3.8.2（用户：「这个软件是公开的，要考虑到其他用户路径问题」）：
+# 原来写死 ROOT = r"D:\work\puppet\muppet_studio"，测试只在开发机跑得起来。
+# 改成从本文件位置反推仓库根（tests/ 的上一级），换机器/换盘都能跑。
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
