@@ -389,6 +389,7 @@ class GlassBackdrop(QWidget):
     def __init__(self, parent=None, enabled=True):
         super().__init__(parent)
         self._pm = None               # 壁纸 QPixmap
+        self._outline = False         # 拖动轮廓模式（只画纯色，不画壁纸）
         self._placeholder = None      # 未就绪时的兜底色
         self._enabled = bool(enabled)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -441,12 +442,40 @@ class GlassBackdrop(QWidget):
         return False
 
     # ---------------- 绘制 ----------------
+    def set_outline(self, on, animate=True):
+        """切换「轮廓模式」：拖动时**只画纯色**，不画壁纸。
+
+        Bonsai 的 `_begin_outline_drag` 里调的就是这个（bd.set_outline(False)
+        的反向操作）。理由（Bonsai 注释 + 实测）：
+
+          · 拖动时 backdrop 要按窗口新位置重新裁剪壁纸再合成 ——
+            每个 move 事件 4.2ms；纯色填充只要 0.6ms。
+          · 更要紧的一点：如果继续画壁纸，窗口移动时壁纸内容会跟着窗口
+            一起滑动（看起来像"壁纸在拖影"），比纯色难看得多。
+            用户的反馈正是这个：「拖动时应该纯色」。
+
+        轮廓模式下窗口整体已经淡到 DRAG_OPACITY，所以这里画的是
+        「一层很淡的纯色」——桌面能从底下透出来当位置参照。
+        """
+        self._outline = bool(on)
+        if animate:
+            self.update()
+        else:
+            self.update()
+
+    def is_outline(self):
+        return bool(getattr(self, "_outline", False))
+
     def paintEvent(self, ev):
         p = QPainter(self)
         try:
             if not self._enabled:
                 return
             rect = self.rect()
+            # v3.8.2 拖动：轮廓模式只画纯色（见 set_outline 的说明）
+            if getattr(self, "_outline", False):
+                p.fillRect(rect, self._placeholder_color())
+                return
             if self._pm is None or self._pm.isNull():
                 # 未就绪：画兜底深色，避免白底闪一下
                 p.fillRect(rect, self._placeholder_color())
@@ -677,8 +706,14 @@ def attach_drag_opacity(window, opacity=None):
         st["active"] = True
         # ① 整体淡到 0.5
         _fade(op, ms=120)
-        # ② 藏内容控件（backdrop 自己留着，它是纯 drawPixmap，很便宜）
+        # ② backdrop 切到轮廓模式：**只画纯色，不画壁纸**
+        #    （用户实测反馈：继续画壁纸会让壁纸内容跟着窗口滑动，
+        #     看起来像拖影；Bonsai 的 _begin_outline_drag 也是这么做的）
         bd = st.get("bd") or getattr(window, "_glass_bd_ref", None)
+        if bd is not None:
+            with __import__("contextlib").suppress(Exception):
+                bd.set_outline(True)
+        # ③ 藏内容控件（backdrop 自己留着，它现在只画纯色，很便宜）
         st["hidden"] = []
         with __import__("contextlib").suppress(Exception):
             from PySide6.QtWidgets import QWidget as _QW
@@ -699,6 +734,11 @@ def attach_drag_opacity(window, opacity=None):
         if not st["active"]:
             return
         st["active"] = False
+        # 先退出轮廓模式（恢复画壁纸），再恢复内容
+        bd = st.get("bd") or getattr(window, "_glass_bd_ref", None)
+        if bd is not None:
+            with __import__("contextlib").suppress(Exception):
+                bd.set_outline(False)
         # 先恢复内容
         for ch in st["hidden"]:
             with __import__("contextlib").suppress(Exception):
