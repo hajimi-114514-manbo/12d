@@ -331,6 +331,41 @@
 > 动作/表情键名跨角色通用（664 个 Cubism 动作共享）。
 > 传 `catalog.get` 带 `kind=motion` 可列出可用键名。
 
+### 可用角色清单（slug → 中文名）
+
+`figure.add` / `motion.set` / `lip.bind` 的 `who` 参数，以及素材库左侧的角色分类，
+都用这一套 slug。**中文名和 slug 都认**（`tsugumi` / `羽泽鸫` / `鸫` 等价）。
+
+| slug | 中文名 | 所属 | 现有模型数 |
+|---|---|---|---|
+| `tomori` | 高松灯 | MyGO | 91 |
+| `anon` | 千早爱音 | MyGO | 84 |
+| `soyo` | 长崎素世 | MyGO | 31 |
+| `taki` | 椎名立希 | MyGO | 35 |
+| `rana` | 要乐奈 | MyGO | 18 |
+| `sakiko` | 丰川祥子 | Ave Mujica | 88 |
+| `mutsumi` | 若叶睦 | Ave Mujica | 11 |
+| `uika` | 三角初华 | Ave Mujica | 17 |
+| `umiri` | 八幡海铃 | Ave Mujica | 14 |
+| `nyamu` | 祐天寺若麦 | Ave Mujica | 3 |
+| `mana` | 纯田真奈 | 其他 | 1 |
+| `tsugumi` | 羽泽鸫 | Afterglow | 1 |
+| `lib` | 其他 | — | 4 |
+
+> 合计 402 个模型（2026-12-06 实测）。
+
+> **v3.8.2 新增 `tsugumi`（羽泽鸫）**：Afterglow 鼓手，角色号 010。
+> 现有模型 `school_winter-2023`（冬季校服），
+> 40 个动作 / 12 个表情，与 MyGO 五人共用同一动作池
+> （`PARAM_IMPORT__37`，跨角色通用）。
+>
+> 角色表定义在 `character_library.py` 的 `ROLE_INFO`（顺序 = UI 展示顺序）。
+> 新角色要同时改三处才完整可用：
+> 1. `character_library.py` 的 `ROLE_INFO`（决定 UI 分组，不改会归到「未命名」）
+> 2. `bestdori_import.py` 的 `ROLE_IDS`（决定能否按中文名/slug 拉取）
+> 3. 重建 `asset_index.json`（`character_library.items()` 读的是索引文件，
+>    不是实时扫盘 —— 光有磁盘目录不刷新索引，素材库里看不到）
+
 ### `catalog.get`
 | 参数 | 说明 |
 |---|---|

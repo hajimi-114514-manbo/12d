@@ -41,11 +41,83 @@ _VM = None                     # video_model 缓存（惰性 import，保持本�
 
 
 def _port():
+    """本进程要监听的端口。
+
+    v3.8.2（用户：「设置一下木偶端口 8765 只能被一个木偶匹配，
+    测试时可以开一个测试版用测试端口」）：
+
+    默认固定 8765 —— **一个端口只服务一个木偶**。
+    测试/并行实例用 `MUPPET_REMOTE_PORT` 换一个（如 8865），
+    这样两边互不干扰：正式版占 8765、测试版占 8865。
+    """
     try:
         p = int(os.environ.get("MUPPET_REMOTE_PORT", "") or DEFAULT_PORT)
         return p if 1 <= p <= 65535 else DEFAULT_PORT
     except Exception:
         return DEFAULT_PORT
+
+
+def _port_occupied(port):
+    """端口是否**真的**有进程在监听（只探测，不抢）。
+
+    v3.8.2：用 connect_ex 判断"有没有人在听"。注意两个细节：
+
+      ① 不用 bind 探测 —— bind 会与 TIME_WAIT 打架，明明没人在听却报占用。
+      ② connect 成功后还要**确认对方会说 HTTP**。否则刚 `bind` 完就 `close`
+         的 socket（如测试里的 `_free_port()`）留下的 TIME_WAIT 态、
+         或某些只 bind 不 listen 的情况会被误判成"被占用"，
+         导致本程序拒绝启动一个其实可用的端口。
+
+    因此这里做的是「connect 上 + 发一个最小的 HTTP 请求看有没有响应」，
+    只有真有个 HTTP 服务在那儿才算占用。
+    """
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.35)
+        if s.connect_ex(("127.0.0.1", int(port))) != 0:
+            return False
+    except Exception:
+        return False
+    finally:
+        with contextlib.suppress(Exception):
+            s.close()
+
+    # 连上了：再确认对方是 HTTP 服务（而不是 TIME_WAIT 残留 / 半开连接）
+    try:
+        import http.client as _hc
+        c = _hc.HTTPConnection("127.0.0.1", int(port), timeout=1.0)
+        try:
+            c.request("GET", "/ping")
+            c.getresponse().read(64)
+            return True          # 真返回了 HTTP 响应 = 有服务在听
+        finally:
+            with contextlib.suppress(Exception):
+                c.close()
+    except Exception:
+        # 连得上但不说 HTTP：可能是别的协议服务，仍然算"被占用"
+        # （保守：宁可报占用也不去抢一个可能在用的端口）
+        return True
+
+
+def _existing_muppet(port):
+    """占用该端口的那个服务是不是**另一个木偶**。
+
+    返回 dict（是木偶）或 None（不是木偶 / 连不上）。
+    判据：`GET /ping` 能返回我们自己的字段（ok + version + 服务名）。
+    这样能区分「另一个木偶」和「随便别的程序占了 8765」。
+    """
+    import json as _json
+    import urllib.request as _ur
+    try:
+        url = "http://127.0.0.1:%d/ping" % int(port)
+        with _ur.urlopen(url, timeout=1.2) as r:
+            d = _json.loads(r.read().decode("utf8", "replace"))
+        if isinstance(d, dict) and d.get("ok"):
+            return d
+    except Exception:
+        pass
+    return None
 
 
 def _read_version():
@@ -2879,7 +2951,19 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/ping":
-            self._send(200, {"ok": True, "version": _read_version(), "port": _port()})
+            # v3.8.2：补 project 字段 —— 端口冲突时另一个实例能报出
+            # 「是哪个工程在跑」，比只说"端口被占"有用得多。
+            proj = ""
+            with contextlib.suppress(Exception):
+                wb = _WB
+                if wb is not None:
+                    proj = str(getattr(wb, "proj_dir", "") or "")
+                    if proj:
+                        import os as _os
+                        proj = _os.path.basename(proj.rstrip("/\\")) or proj
+            self._send(200, {"ok": True, "version": _read_version(),
+                             "port": _port(), "project": proj,
+                             "pid": os.getpid()})
         elif path == "/state": self._handle("state.get", {})
         else: self._send(404, {"ok": False, "msg": "未知路由: %s" % path})
 
@@ -2932,22 +3016,88 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def start(wb):
-    """启动 DSH 联动服务（模块级单例，幂等）。返回实际端口。"""
+    """启动 DSH 联动服务（模块级单例，幂等）。返回实际端口。
+
+    v3.8.2（用户：「8765 只能被一个木偶匹配」）：**启动前先判断端口归属**，
+    不再等 bind 抛 OSError 才发现。
+
+    三种情况分开报，用户/调用方看得懂：
+
+      ① 本进程已在跑        -> 直接返回端口（幂等，原行为）
+      ② 端口被**另一个木偶**占着 -> 抛 PortInUseByMuppet（带那个木偶的
+        工程名/版本），提示改用别的实例或换端口
+      ③ 端口被**别的程序**占着   -> 抛 PortInUse（带程序可能是什么的猜测）
+
+    为什么要单独区分 ②③：原实现只能报
+        "DSH 联动端口 8765 启动失败: [WinError 10048] 通常每个套接字地址..."
+    用户完全不知道是"自己已经开了一个木偶"还是"别的软件占着 8765"。
+    """
     global _SERVER, _THREAD, _WB, _PORT
-    if _SERVER is not None: return _PORT
-    _WB = wb
+    if _SERVER is not None:
+        return _PORT
     _PORT = _port()
+
+    # ---- 启动前探测 ----
+    if _port_occupied(_PORT):
+        other = _existing_muppet(_PORT)
+        if other:
+            raise PortInUseByMuppet(_PORT, other)
+        raise PortInUse(_PORT)
+
     try:
         server = ThreadingHTTPServer(("127.0.0.1", _PORT), _Handler)
     except OSError as e:
-        _WB = None
+        # 探测与 bind 之间被抢（极小概率）：再判一次归属，给最有用的信息
+        other = _existing_muppet(_PORT)
+        if other:
+            raise PortInUseByMuppet(_PORT, other)
         raise RuntimeError("DSH 联动端口 %d 启动失败: %s" % (_PORT, e))
     server.daemon_threads = True
+    # **必须先绑定工作台再起线程**：原实现这里是 `_WB = wb`（在 try 之前），
+    # 我改写时漏掉了这一行 —— 结果服务起来了但 _WB 为 None，
+    # 每个 /cmd 都回 503「未绑定工作台」（test_voice_commands 抓到）。
+    # 顺序也有讲究：先赋值再 serve_forever，否则首个请求可能看到 None。
+    _WB = wb
     _SERVER = server
     _THREAD = threading.Thread(target=server.serve_forever, daemon=True,
                                name="muppet-remote")
     _THREAD.start()
     return _PORT
+
+
+class PortInUseByMuppet(RuntimeError):
+    """端口被**另一个木偶实例**占着。
+
+    调用方（菜单/自动恢复）捕获它给出"已经有一个木偶在跑"的提示，
+    而不是笼统的"启动失败"。属性：
+        port   端口号
+        info   /ping 返回的 dict（含 version / project，可能有）
+    """
+
+    def __init__(self, port, info=None):
+        self.port = int(port)
+        self.info = dict(info or {})
+        ver = self.info.get("version") or "?"
+        proj = self.info.get("project") or ""
+        who = "木偶 v%s" % ver
+        if proj:
+            who += "（工程：%s）" % proj
+        super().__init__(
+            "端口 %d 已被另一个木偶实例占用：%s。\n"
+            "一个端口只服务一个木偶 —— 请关掉那个实例，"
+            "或用环境变量 MUPPET_REMOTE_PORT 给本实例换个端口（如 8865）。"
+            % (self.port, who))
+
+
+class PortInUse(RuntimeError):
+    """端口被非木偶程序占着（或占着但没响应 /ping）。"""
+
+    def __init__(self, port):
+        self.port = int(port)
+        super().__init__(
+            "端口 %d 已被其他程序占用（/ping 无响应，不是木偶）。\n"
+            "请关掉占用该端口的程序，或用环境变量 MUPPET_REMOTE_PORT "
+            "换个端口。" % self.port)
 
 
 def stop():

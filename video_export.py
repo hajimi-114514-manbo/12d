@@ -2162,6 +2162,24 @@ def _pick_video_codec(prefer=None):
 # 结构时持锁，重计算与大数组运算都在锁外，不损失并行度。
 _CACHE_LOCK = threading.RLock()
 
+# v3.8.2（剧本创作实测：workers=4 概率性「爆脸」，workers=1 正常）：
+# **取帧状态锁** —— 保护 FrameSource 上那批可变字段。
+#
+# 背景：SourceManager 按路径缓存，同一路径永远返回**同一个** source 对象
+# （必须如此，否则每帧重建 L2D 视图）。而 PuppetSource 带可变状态：
+#     set_preset(motion, expression)  -> 写 self._motion_id / _expression_id
+#     src._lip_vals / _lip_gain       -> 写口型
+#     frame(t)                        -> 读上述字段
+# compose_frame 里的三步裸调用在多 worker 下是读改写竞态：
+#     线程A set_preset("smile01") -> 线程B set_preset("idle01")
+#     -> 线程A frame() 用 smile01 的 clip 参数渲染出 idle01 的动作
+# 立绘本体与动作来自不同 clip，`_paste_prep` 拿到尺寸/内容错配的位图，
+# `s0=min(W/w,H/h)` 算出异常缩放 -> 画面出现「一块矩形被放大糊住」。
+#
+# 锁只在「设状态 + 取一帧」这一小段持有，不含 resize/paste 等重活，
+# 对并行度影响有限（实测待验）。
+_FRAME_STATE_LOCK = threading.RLock()
+
 _BG_CACHE = {}
 
 # v3.5.8（task-74）：bg∥fig 双线程池（模块级复用，避免逐帧建线程；
@@ -2349,22 +2367,26 @@ def _frame_of_clip(clip, t, src_get, tr=None, proj=None, aid=None):
     转场要同时取「旧片段 / 新片段」两帧，所以把主循环里那段取帧逻辑
     （set_preset / 口型序列 / src_in 兜底）抽出来复用，避免两处走样。
     失败返回 (None, None)（调用方跳过该层，转场降级为单层）。
+
+    v3.8.2：**整段包在取帧锁里**（见 SourceManager.frame_of 的说明）。
+    这里不能只调 frame_of —— 它还要设口型，而口型也是可变状态。
     """
     try:
-        src = src_get(clip["source"])
-        setp = getattr(src, "set_preset", None)
-        if callable(setp):
-            setp(clip.get("motion", ""), clip.get("expression", ""))
-        if hasattr(src, "_lip_vals"):
-            # 口型序列需要 proj（按工程算包络）；没传就跳过（背景层本来
-            # 也没有口型，这里只是保持与主路径同构，避免属性缺省报错）。
-            if proj is not None:
-                _lip, _gain, _lipo = _lip_seq_for(proj, clip, aid, tr)
-                src._lip_vals = _lip
-                src._lip_gain = _gain
-                src._lip_tag = _lip_tag_of(clip)
-        img = src.frame(max(0.0, t - float(clip["start"])
-                            + float(clip.get("src_in") or 0.0)))
+        with _FRAME_STATE_LOCK:
+            src = src_get(clip["source"])
+            setp = getattr(src, "set_preset", None)
+            if callable(setp):
+                setp(clip.get("motion", ""), clip.get("expression", ""))
+            if hasattr(src, "_lip_vals"):
+                # 口型序列需要 proj（按工程算包络）；没传就跳过（背景层本来
+                # 也没有口型，这里只是保持与主路径同构，避免属性缺省报错）。
+                if proj is not None:
+                    _lip, _gain, _lipo = _lip_seq_for(proj, clip, aid, tr)
+                    src._lip_vals = _lip
+                    src._lip_gain = _gain
+                    src._lip_tag = _lip_tag_of(clip)
+            img = src.frame(max(0.0, t - float(clip["start"])
+                                + float(clip.get("src_in") or 0.0)))
     except Exception as _e:
         # v3.8.3：转场取帧失败也留痕（原来是彻底静默的）
         _frame_error_note(clip, _e, where="_frame_of_clip")
@@ -3174,32 +3196,36 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     pass
 
             try:
-                src = src_get(clip["source"])
-                # v3.5.11：L2D 源必须先按 clip 灌 motion/expression，否则
-                # 查询预渲染缓存用的键是空的 -> miss -> 退回占位卡（剪影）。
-                # FX 分支同样处理，两条路径都要有。
-                setp = getattr(src, "set_preset", None)
-                if callable(setp):
-                    setp(clip.get("motion", ""), clip.get("expression", ""))
-                # v3.6.9 口型：无滤镜分支也要挂开口度序列。
-                # 原来只有下面的「分层合成（带滤镜）」分支才赋 src._lip_vals，
-                # 无滤镜工程（大多数工程走这条）的导出根本没有嘴部动作。
-                # 计算与滤镜分支共用同一份 _lip_seq_for() 缓存，零额外开销。
-                if hasattr(src, "_lip_vals"):
-                    _lip, _gain, _lipo = _lip_seq_for(proj, clip, aid, tr)
-                    _lip_check_warn(clip, _lipo)      # v3.7.0 覆盖率自检
-                    src._lip_vals = _lip
-                    src._lip_gain = _gain
-                    # v3.7.3：把「这张表属于哪个 clip」一起挂上。同 ref 连续
-                    # 多 clip 时渲染层就是靠它判断换台词并强制重发 setLip。
-                    src._lip_tag = _lip_tag_of(clip)
-                # **clip["src_in"] 可能不存在**（手写/外部构造的 clip 不带它，
-                # 只有 V.new_clip 会补）。原来直接下标取 -> KeyError -> 被
-                # 外层 except 吞掉 -> 整条轨静默跳过 -> 画面全黑。
-                # 这是既有健壮性缺口：测试用 compose_frame 造像素对照时
-                # 一路黑屏，排查了很久才发现是这里。
-                img = src.frame(max(0.0, t - clip["start"]
-                                    + float(clip.get("src_in") or 0.0)))
+                # v3.8.2：**整段持取帧锁**（见 _FRAME_STATE_LOCK 的说明）。
+                # 原来 set_preset 与 frame 之间没有保护，多 worker 下
+                # 会读到别的线程设的 motion/expression -> 「爆脸」。
+                with _FRAME_STATE_LOCK:
+                    src = src_get(clip["source"])
+                    # v3.5.11：L2D 源必须先按 clip 灌 motion/expression，否则
+                    # 查询预渲染缓存用的键是空的 -> miss -> 退回占位卡（剪影）。
+                    # FX 分支同样处理，两条路径都要有。
+                    setp = getattr(src, "set_preset", None)
+                    if callable(setp):
+                        setp(clip.get("motion", ""), clip.get("expression", ""))
+                    # v3.6.9 口型：无滤镜分支也要挂开口度序列。
+                    # 原来只有下面的「分层合成（带滤镜）」分支才赋 src._lip_vals，
+                    # 无滤镜工程（大多数工程走这条）的导出根本没有嘴部动作。
+                    # 计算与滤镜分支共用同一份 _lip_seq_for() 缓存，零额外开销。
+                    if hasattr(src, "_lip_vals"):
+                        _lip, _gain, _lipo = _lip_seq_for(proj, clip, aid, tr)
+                        _lip_check_warn(clip, _lipo)  # v3.7.0 覆盖率自检
+                        src._lip_vals = _lip
+                        src._lip_gain = _gain
+                        # v3.7.3：把「这张表属于哪个 clip」一起挂上。同 ref 连续
+                        # 多 clip 时渲染层就是靠它判断换台词并强制重发 setLip。
+                        src._lip_tag = _lip_tag_of(clip)
+                    # **clip["src_in"] 可能不存在**（手写/外部构造的 clip 不带它，
+                    # 只有 V.new_clip 会补）。原来直接下标取 -> KeyError -> 被
+                    # 外层 except 吞掉 -> 整条轨静默跳过 -> 画面全黑。
+                    # 这是既有健壮性缺口：测试用 compose_frame 造像素对照时
+                    # 一路黑屏，排查了很久才发现是这里。
+                    img = src.frame(max(0.0, t - clip["start"]
+                                        + float(clip.get("src_in") or 0.0)))
             except Exception as _e:
                 # v3.8.3：不再静默 —— 记下 clip / 异常 / 路径，导出结束报出来
                 _frame_error_note(clip, _e, where="compose/plain")
@@ -3250,29 +3276,32 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     # 运镜叠加进 layout（不改原对象），后续仍走既有 _paste_rgba
                     lay = _camera_lift(_cam, lay, W, H)
             try:
-                src = src_get(clip["source"])
-                # v3.5.11：真 L2D 源按自身 clip 的 motion/expression 渲染
-                # （渲染器出图是「透明底立绘本体」，layout 仍由 _paste_rgba
-                # 应用，与图片源同一条路径）
-                setp = getattr(src, "set_preset", None)
-                if callable(setp):
-                    setp(clip.get("motion", ""), clip.get("expression", ""))
-                # v3.6.4 口型：把「本 clip 的开口度序列」挂到源上。
-                # 序列在 _lip_seq_for() 里按工程算一次并缓存（同一 clip
-                # 逐帧调用只算一遍）；没有绑定时返回 None，源会保持
-                # 「不控嘴」，模型自己按动作/物理走。
-                if hasattr(src, "_lip_vals"):
-                    _lip, _gain, _lipo = _lip_seq_for(proj, clip, aid, tr)
-                    _lip_check_warn(clip, _lipo)      # v3.7.0 覆盖率自检
-                    src._lip_vals = _lip
-                    src._lip_gain = _gain
-                    # v3.7.3：把「这张表属于哪个 clip」一起挂上。同 ref 连续
-                    # 多 clip 时渲染层就是靠它判断换台词并强制重发 setLip。
-                    src._lip_tag = _lip_tag_of(clip)
-                # 同旧路径：src_in 可能缺失，不能直接下标（否则 KeyError
-                # 被外层吞掉 -> 该轨静默跳过 -> 合成全黑）
-                img = src.frame(max(0.0, t - clip["start"]
-                                    + float(clip.get("src_in") or 0.0)))
+                # v3.8.2：**整段持取帧锁**（见 _FRAME_STATE_LOCK 的说明）。
+                # 分层路径与无滤镜路径是同一套取帧语义，竞态也一模一样。
+                with _FRAME_STATE_LOCK:
+                    src = src_get(clip["source"])
+                    # v3.5.11：真 L2D 源按自身 clip 的 motion/expression 渲染
+                    # （渲染器出图是「透明底立绘本体」，layout 仍由 _paste_rgba
+                    # 应用，与图片源同一条路径）
+                    setp = getattr(src, "set_preset", None)
+                    if callable(setp):
+                        setp(clip.get("motion", ""), clip.get("expression", ""))
+                    # v3.6.4 口型：把「本 clip 的开口度序列」挂到源上。
+                    # 序列在 _lip_seq_for() 里按工程算一次并缓存（同一 clip
+                    # 逐帧调用只算一遍）；没有绑定时返回 None，源会保持
+                    # 「不控嘴」，模型自己按动作/物理走。
+                    if hasattr(src, "_lip_vals"):
+                        _lip, _gain, _lipo = _lip_seq_for(proj, clip, aid, tr)
+                        _lip_check_warn(clip, _lipo)  # v3.7.0 覆盖率自检
+                        src._lip_vals = _lip
+                        src._lip_gain = _gain
+                        # v3.7.3：把「这张表属于哪个 clip」一起挂上。同 ref 连续
+                        # 多 clip 时渲染层就是靠它判断换台词并强制重发 setLip。
+                        src._lip_tag = _lip_tag_of(clip)
+                    # 同旧路径：src_in 可能缺失，不能直接下标（否则 KeyError
+                    # 被外层吞掉 -> 该轨静默跳过 -> 合成全黑）
+                    img = src.frame(max(0.0, t - clip["start"]
+                                        + float(clip.get("src_in") or 0.0)))
             except Exception as _e:
                 # v3.8.3：同样留痕（分层合成路径）
                 _frame_error_note(clip, _e, where="compose/layered")
@@ -3655,22 +3684,86 @@ def _scene_fade(proj, t, aid):
 
 
 class SourceManager:
-    """source dict -> FrameSource 缓存池；close_all 释放。"""
+    """source dict -> FrameSource 缓存池；close_all 释放。
+
+    v3.8.2（剧本创作实测：workers=4 概率性「爆脸」，workers=1 正常）：
+    **这个类原本既不是线程安全的，也没有考虑"同一对象被多线程共用"**。
+
+    两个独立缺陷：
+
+    ① `self._cache[k] not in -> open_source()` 没有锁。
+       多 worker 并发首次取同一 source 时会各自 open 一次（后半句赋值会
+       覆盖前一个，被覆盖的那个**永不 close** —— 泄漏 + WebEngine 视图堆积）。
+
+    ② 更要紧的：`get()` 按路径缓存，**同一路径永远返回同一个对象**，
+       而 `PuppetSource` 带可变状态：
+           set_preset(motion, expression)  -> 改 self._motion_id/_expression_id
+           frame(t)                        -> 读 self._motion_id/_expression_id
+       compose_frame 里的顺序是：
+           src = src_get(clip["source"])       # 拿对象
+           src.set_preset(clip.motion, ...)    # 写状态
+           img = src.frame(t)                  # 读状态
+       多线程下这就是经典的读写竞态：
+           线程A set_preset("smile01") -> 线程B set_preset("idle01")
+           -> 线程A frame() 读到 idle01 的动作，但用 smile01 的 clip 参数
+       立绘本体来自 A 的 clip、动作来自 B 的 —— 画面于是错乱，
+       而 `_paste_prep` 拿到尺寸/内容对不上的位图，`s0=min(W/w,H/H)` 算出
+       异常大的缩放 -> **正好是"一块矩形被放大糊住"的形态**。
+
+    修法：
+      · 加锁保护 open（①）
+      · **加一把"取帧锁"**：把「set_preset + frame」这一对操作变成原子的。
+        不改 PuppetSource 的接口（改动面太大，且图片/视频源也需要保护），
+        在管理器层提供 `frame_of(source, motion, expression, t, lip...)`
+        一次性做完三件事（②）。
+    """
 
     def __init__(self):
         self._cache = {}
+        self._lock = threading.RLock()      # 保护 _cache
+        # 取帧锁：set_preset + frame 必须原子。
+        # 用 RLock 是因为 frame_of 内部可能重入（同线程嵌套调用）。
+        self._frame_lock = threading.RLock()
 
     def get(self, source):
         k = source_key(source)
+        # ① 双重检查 + 锁，避免并发重复 open（泄漏）
         if k not in self._cache:
-            import video_source as VS
-            self._cache[k] = VS.open_source(source)
+            with self._lock:
+                if k not in self._cache:
+                    import video_source as VS
+                    self._cache[k] = VS.open_source(source)
         return self._cache[k]
 
+    def frame_of(self, source, t, motion=None, expression=None,
+                 lip=None, lip_gain=None, lip_tag=None):
+        """**线程安全取帧**：set_preset + frame 合并成一个原子操作。
+
+        替代原来「src_get -> set_preset -> frame」三步裸调用。
+        参数与 PuppetSource 的那几个属性一一对应；非 PuppetSource
+        （图片/视频）忽略这些参数，只做 frame。
+
+        返回 ndarray 或 None（与 frame() 同语义）。
+        """
+        src = self.get(source)
+        with self._frame_lock:
+            setp = getattr(src, "set_preset", None)
+            if callable(setp):
+                setp(motion or "", expression or "")
+            if hasattr(src, "_lip_vals"):
+                src._lip_vals = lip
+                src._lip_gain = lip_gain
+                if hasattr(src, "_lip_tag"):
+                    src._lip_tag = lip_tag
+            return src.frame(t)
+
     def close_all(self):
-        for s in self._cache.values():
-            with contextlib.suppress(Exception): s.close()
-        self._cache.clear()
+        with self._lock:
+            items = list(self._cache.values())
+            self._cache.clear()
+        for s in items:
+            with contextlib.suppress(Exception):
+                s.close()
         # v3.5.8：source 实例释放后其静态数组 id 可能被复用——贴层缓存
         # 必须随之清空（正确性兜底，见 _PASTE_CACHE 注释）。
         _paste_cache_clear()

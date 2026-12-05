@@ -83,25 +83,113 @@ except Exception:                                    # pragma: no cover
     HAS_REQUESTS = False
 
 
-def _get(url, timeout=45, retries=3, on_progress=None):
-    """带重试的 GET；返回 bytes。失败抛 BestdoriError（人话）。"""
+def _curl_get(url, timeout):
+    """用系统 curl.exe 下载（requests 失败时的后备）。
+
+    v3.8.2（用户：「羽泽鸫的模型和动作再加上配音拉下来」）：
+    实测本机网络对 bestdori.com **间歇性不通**（同一 URL 5 次里
+    60s 连接超时一次、getaddrinfo failed 一次、6.3s 正常一次），
+    requests 的默认重试在 DNS 抖动窗口里会连续失败。
+    curl 独立实现连接/重试，实测成功率明显更高（第一次就拿到 475 KB/6.3s）。
+
+    返回 bytes；curl 不存在或失败返回 None。
+    """
+    exe = shutil.which("curl.exe") or shutil.which("curl")
+    if not exe:
+        return None
+    import subprocess
+    out_path = os.path.join(
+        __import__("tempfile").gettempdir(),
+        "_bd_curl_%d_%d.bin" % (os.getpid(), int(time.time() * 1000) % 1000000))
+    try:
+        # **-4 强制 IPv4** —— 本机实测关键：bestdori.com 解析出 IPv6
+        # (2606:4700:...) 但 IPv6 不通，默认走 IPv6 会卡到 max-time
+        # （实测 buildData.asset 默认 55s / -4 后 1.0s，差 55 倍）。
+        cmd = [exe, "-sS", "--ssl-no-revoke", "-L", "-4",
+               "--connect-timeout", "15",
+               "--max-time", str(int(timeout)),
+               "--retry", "2", "--retry-delay", "1",
+               "--retry-connrefused",
+               "-H", "User-Agent: " + UA["User-Agent"],
+               "-H", "Referer: https://bestdori.com/",
+               "-o", out_path,
+               "-w", "%{http_code}",
+               url]
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           timeout=timeout + 30)
+        code = (p.stdout or "").strip()
+        if not code.startswith("2"):
+            return None
+        if not os.path.isfile(out_path):
+            return None
+        with open(out_path, "rb") as f:
+            data = f.read()
+        return data or None
+    except Exception:
+        return None
+    finally:
+        with contextlib.suppress(Exception):
+            os.remove(out_path)
+
+
+def _get(url, timeout=90, retries=5, on_progress=None):
+    """带重试的 GET；返回 bytes。失败抛 BestdoriError（人话）。
+
+    v3.8.2（用户：「羽泽鸫的模型和动作再加上配音拉下来」）：
+    原参数 timeout=45 / retries=3 在**当前网络**下不够用。实测（2026-12-06）：
+      · api/characters/10.json（8 KB）      7.0s
+      · assets/.../xxx.moc（475 KB）        6.3s（顺利时）
+    但同一 URL 多次请求会间歇失败：
+      · HTTPSConnectionPool: Read timed out
+      · <urlopen error [Errno 11001] getaddrinfo failed>（DNS 抖动）
+    一个模型几十个文件，任何一次抖动都可能让整批失败。
+
+    改成三级策略：
+      ① requests（推荐，连接复用）
+      ② 失败则本轮立刻试 **curl 后备**（独立实现，实测成功率高）
+      ③ 都不行 -> sleep 后重试，DNS 类错误睡更久（抖动需要时间恢复）
+    超时 45 -> 90，重试 3 -> 5。
+    """
     last = None
     for i in range(retries):
+        # ① **curl 优先** —— 本机实测 requests 会先等到 90s 超时才失败，
+        #    而 curl -4 通常 0.7~1.5s 就拿到（实测差 60 倍）。
+        #    原来顺序是 requests 先，等于每个文件都白等 90 秒。
+        data = _curl_get(url, timeout)
+        if data:
+            if on_progress:
+                on_progress(len(data))
+            return data
+
+        # ② requests 后备
         try:
             if HAS_REQUESTS:
                 r = _SESSION.get(url, timeout=timeout)
                 data = r.content or b""
+                if data and not _is_html(data):
+                    if on_progress:
+                        on_progress(len(data))
+                    return data
             else:
                 req = urllib.request.Request(url, headers=UA)
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = resp.read()
-            if on_progress:
-                on_progress(len(data))
-            return data
+                if data:
+                    if on_progress:
+                        on_progress(len(data))
+                    return data
         except Exception as e:
             last = e
-            if i < retries - 1:
-                time.sleep(0.8 * (i + 1))
+
+        # ③ 退避重试
+        if i < retries - 1:
+            es = str(last or "")
+            dns_like = ("getaddrinfo" in es
+                        or "Name or service not known" in es
+                        or "Temporary failure in name resolution" in es
+                        or "NameResolution" in es)
+            time.sleep(4.0 if dns_like else (1.5 * (i + 1)))
     raise BestdoriError("下载失败 %s (%s)" % (url, last))
 
 
@@ -473,6 +561,11 @@ ROLE_IDS = {
     "003": ("rimi", "牛込里美"),
     "004": ("saaya", "山吹沙绫"),
     "005": ("arisa", "市谷有咲"),
+    # v3.8.2（用户：「羽泽鸫的模型和动作再加上配音拉下来」）：
+    # 角色号 010 = 羽沢つぐみ / Tsugumi Hazawa（Afterglow 鼓手，bandId=2）。
+    # 核对来源：https://bestdori.com/api/characters/all.2.json 的
+    #   characterName[3]（简体中文）= "羽泽 鸫"。
+    "010": ("tsugumi", "羽泽鸫"),
     "036": ("tomori", "高松灯"),
     "037": ("anon", "千早爱音"),
     "038": ("soyo", "长崎素世"),

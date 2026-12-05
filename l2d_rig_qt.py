@@ -2365,6 +2365,36 @@ class AssetMenuMixin:
             _dsh_memo(True)
             TOAST.toast_ok(self, "DSH 联动", "远程命令通道已开启：127.0.0.1:%d（POST /cmd，仅本机）" % port, duration=3500)
         except Exception as e:
+            # v3.8.2（用户：「8765 只能被一个木偶匹配」）：
+            # 端口被占分两种，提示要不同 —— 原实现只会说"启动失败"，
+            # 用户不知道是自己多开了一个木偶还是别的软件占了。
+            try:
+                import remote_control as _RC2
+                if isinstance(e, _RC2.PortInUseByMuppet):
+                    info = getattr(e, "info", {}) or {}
+                    pid = info.get("pid")
+                    who = "另一个木偶（v%s" % (info.get("version") or "?")
+                    if info.get("project"):
+                        who += "，工程 %s" % info["project"]
+                    if pid:
+                        who += "，PID %s" % pid
+                    who += "）"
+                    TOAST.toast_warn(
+                        self, "DSH 联动",
+                        "端口 %d 已被%s占用。\n一个端口只服务一个木偶 —— "
+                        "请关掉那个实例，或用环境变量 MUPPET_REMOTE_PORT "
+                        "给本实例换端口（如 8865）。" % (_RC2._port(), who),
+                        duration=6000)
+                    return
+                if isinstance(e, _RC2.PortInUse):
+                    TOAST.toast_warn(
+                        self, "DSH 联动",
+                        "端口 %d 被其他程序占用（/ping 无响应，不是木偶）。\n"
+                        "请关掉占用它的程序，或用 MUPPET_REMOTE_PORT 换端口。"
+                        % _RC2._port(), duration=6000)
+                    return
+            except Exception:
+                pass
             TOAST.toast_err(self, "DSH 联动", "启动失败：%s" % e, duration=4000)
 
     def _dsh_link_resume(self):
