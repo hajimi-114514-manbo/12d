@@ -7,6 +7,156 @@
 
 ---
 
+## v3.8.2（2026-12-05 深夜）总述：真磨砂壁纸背景 + 拖动淡出 + 公开版本路径修复
+
+这一批的主线是「按 Bonsai 的 translucent-backdrop.md 改 UI」，加了两件副作用
+很大的事：**公开版本的路径可移植性**、以及**磨砂壁纸的完整链路**。
+
+### 一、公开版本的路径隐患（用户：「这个软件是公开的，要考虑到其他用户路径问题」）
+
+之前代码一直在开发机上跑，把 `D:\work\puppet\...` 当成理所当然的环境。
+装到别人机器上会出问题的地方逐条清理。
+
+**真 bug（会让功能失效）**
+
+- `command_palette.py` 用 `sys.path.insert` 写死开发机根目录 —— 别人机器上
+  这行指向不存在的目录，所有同目录 import 会失败。
+  改成 `os.path.dirname(os.path.abspath(__file__))`。
+- `webgal_export.py` 的 WebGAL 整合包搜索根写死 `D:\BaiduNetdiskDownload` ——
+  这条「自动发现 Live2D core」的链对公开版本等于失效。改成通用顺序：
+  env `MUPPET_WEBGAL_PACK_DIR` → 用户 Downloads/下载/Desktop/桌面 → 各盘符根。
+- `video_source.py` 素材库兜底候选写死开发机路径。改成程序目录旁 / 上一级。
+- `tests/test_runtime_dir.py` 的 `ROOT` 写死 —— 测试只在开发机跑得起来。
+  改成从 `__file__` 反推仓库根。
+
+**会误伤用户的问题**
+
+`app_control.py` 的权限护栏里塞了三个开发机留言板路径。这组路径是**开发机
+上的协作留言板**（本会话的行为约束，不是产品功能）。硬编码在公开发布的代码
+里会暴露目录结构，更要紧的是：如果某个用户恰好也有同名目录，会被**误拦**。
+改成 `_guard_path()`：只在文件确实存在时才纳入护栏。
+
+**验证**：语法 OK / 5 个模块导入 OK / 权限护栏本机仍生效 /
+**换到 `C:\Windows\Temp` 跑测试**（模拟公开用户不在仓库目录）单测通过 +
+全量回归 26/26 / 路径字面量 15 处降到 10 处（剩余全是系统字体、
+ffmpeg 兜底候选、测试假路径这几类合理保留）。
+
+### 二、真磨砂壁纸背景（用户：「按 translucent-backdrop.md 改改 UI」）
+
+先做了平台能力探测，**结论和 Bonsai 文档不同**——四条「让窗口透出桌面」的
+路线在木偶上全部不可用：
+
+| 路线 | 实测结果 |
+|---|---|
+| `WA_TranslucentBackground` | Qt 自动加 LAYERED，透出的是系统合成色（灰 65,71,86），不是壁纸 |
+| Mica / Acrylic（`SYSTEMBACKDROP_TYPE`=3） | 被 FluentWindow 自画不透明底盖住，像素**完全不变** |
+| `SetWindowCompositionAttribute` | API 返回成功，像素**完全不变** |
+| `WS_EX_LAYERED` + `LWA_ALPHA` | 能用，但会让 DWM 深色标题栏失效（不可兼得） |
+
+实测环境：`exstyle=0x100`（无 LAYERED）、`FramelessWindowHint=False`、
+`SYSTEMBACKDROP_TYPE` 读回 2（Mica 已设但被盖）。
+
+所以改用 Bonsai 的另一条路：**不指望系统合成，自己在窗口内画预模糊壁纸**。
+
+新增 `glass_backdrop.py`：
+- 壁纸链路：桌面壁纸 → cover-fit 到 1920x1080 → 降采样 1/2 → 高斯模糊(sigma=14)
+  → 烘 tint(16,18,24 @ 120) → 缓存 PNG。实测首次 261ms / 缓存命中 0ms / 220 KB。
+- 和 Bonsai 的三处刻意差异：
+  ① **不用实时截屏**。那需要 `WDA_EXCLUDEFROMCAPTURE` 排除自身，而这个标记是
+     **永久**的——窗口会从所有截图/录屏里消失。木偶是工作台软件，用户经常要
+     截图交流，不能让自己消失。所以用壁纸模式：零持续开销、可截屏。
+  ② 壁纸路径三级兜底：`SPI_GETDESKWALLPAPER` → 注册表 → Spotlight 缓存目录
+     （Win11 轮换壁纸时 SPI 有时返回空）。
+  ③ 缓存键**必须含日期**——Spotlight 复用同一路径换内容。
+
+控件 `GlassBackdrop`：自己 `paintEvent` 画（实测 `QPalette.Window` +
+`autoFillBackground` **无效**，QSS `background-image` 可用但受就近覆盖影响，
+`paintEvent` 最可控）；按窗口屏幕坐标裁剪壁纸；`WA_TransparentForMouseEvents`
+不挡交互；壁纸未就绪时画兜底深色不闪白。
+
+### 三、磨砂壁纸的设置入口（用户：「壁纸每台机器不同，给个选项让选目录，可以默认来个地址」）
+
+「设置 → 外观 → 磨砂壁纸」新增一块：
+- 「启用磨砂壁纸背景」勾选框（勾选/取消**立即生效**，不用重启）
+- 路径显示框 + 「选目录…」/「选图片…」/「用默认地址」三个按钮
+- 一行动态提示（当前来源、目录里有几张图、路径是否失效）
+
+默认地址优先级：系统当前壁纸所在目录 → `~/Pictures` / `~/图片` /
+`~/Pictures/Wallpapers` / `~/Pictures/壁纸` / `~/Downloads` / `~/下载` → 用户主目录。
+
+目录里取**文件名最靠前**的一张而不是随机——随机会导致每次启动壁纸都不一样，
+用户会以为程序出问题。
+
+偏好存 `%APPDATA%\MuppetStudio\glass_backdrop.json`（与 ui_theme.json 同目录）。
+`MUPPET_GLASS_BACKDROP` 环境变量可强制开关。
+
+### 四、拖动淡出（用户：「另外拖动隐藏也做一下，参考 bonsai」）
+
+**先承认一次错误**：我最初用 `mousePressEvent`/`mouseMoveEvent` 钩子做拖动检测，
+这个思路是错的——窗口拖动是**系统模态循环**，Qt 的 mouseMoveEvent 在那期间
+根本收不到，那段代码基本不会触发。
+
+照 Bonsai 改成拦 **`WM_ENTERSIZEMOVE`(0x0231) / `WM_EXITSIZEMOVE`(0x0232)**
+这对原生消息。它们精确包住整个拖动循环，不管拖动来自系统标题栏还是
+`startSystemMove()`。
+
+拖动开始：窗口淡到 **0.5**（16ms 定时器 + 三次缓出 `1-(1-t)³`，120ms）+
+backdrop 切「轮廓模式」只画纯色 + 隐藏内容子控件（≥80×60 的）。
+Bonsai 实测：裁剪背景每 move 事件 4.2ms，纯色填充 0.6ms。
+
+拖动结束：**先恢复内容、再淡入**——顺序反了会看到「空白矩形先亮起来、
+面板随后才出现」（Bonsai 踩过这个坑）。
+
+用户实测反馈「拖动时应该纯色」后补的一条：轮廓模式下 `paintEvent` 直接
+`fillRect` 就返回，跳过 `_source_rect` + `drawPixmap`。因为继续画壁纸会让
+壁纸内容跟着窗口一起滑动，看起来像拖影。
+
+验证（喂两条原生消息的 ctypes MSG，不走鼠标事件）：
+`opacity 1.000 → 0.498 → 1.000`；可见大控件 `15 → 0 → 15`；
+backdrop 自己**没被隐藏**；渐变中间态采样 17 次出现 7 次；连续 3 次无异常。
+壁纸/纯色切换：空间 std `17.35 → 0.00 → 17.35`（松手后与拖动前差 0.00）。
+
+### 五、三块面板半透明（用户：「这些可以做半透明」，指左素材库/右属性/底时间轴）
+
+做法是在 `ui_theme` 加一个全局开关，而不是各处改控件。理由：这三块分别用
+两种方式取色——左右面板用 `TH.t("panel_bg")`（QSS 串），时间轴用
+`TH.qcolor("tl_bg")`（paintEvent 自绘），而 `timeline_panel` 的模块级 `QColor`
+是 `_refresh_colors()` 整体重赋值的。只要在 `palette()` 层把大块面底色换成
+带 alpha 的版本，所有调用点自动跟随。
+
+新增 `set_glass_backdrop(on, alpha)` / `glass_backdrop_on()` / `_with_alpha()`；
+磨砂开启时替换 9 个「大块面」键（panel_bg / tl_bg / tl_lane / tl_head /
+tl_row_a / tl_row_b / card_bg / row_bg / canvas_bg）。**卡片/按钮/文字颜色不动**。
+
+修了三处遮挡：
+1. `VideoWorkbench.paintEvent` 整块铺满实色渐变（同主工作台那个问题）
+2. `_inner_bg()` 深色下返回 `panel_bg`——内层再叠一层就是 0.70²
+3. **`clear_covering_layers` 只查 `window.wb`，而视频窗口的内容根是
+   `window._wb`**——整棵内容树从来没被处理过（这是主因）
+
+验证：左侧素材库 `109.8→105.2`（差 9.21）、右侧属性 `43.9→40.4`（差 7.34）、
+底部时间轴 `29.7→28.6`（差 4.98）。
+
+### 质量
+
+- 回归 **26/27**（`test_render_thumb.py` 是已知 Qt 崩溃 `-1073741819`，
+  在 HEAD 上同样复现，非本批引入）
+- 壁纸构建 261ms / 缓存 0ms / 220 KB
+- 默认不启用时 `_GLASS_BD[0] is None`（老用户零感知）
+
+### 诚实保留
+
+- 壁纸的可读性只做了**数值判断**（留 70/255 的底色），没做真人目视核对。
+  觉得文字发灰就调 `MUPPET_GLASS_TINT`（值越大越暗越清晰）。
+- 亮色主题下的 tint 用的是另一组颜色，**没有实测扫描**（用户当前用深色）。
+- 多显示器只做了主屏处理，副屏上壁纸裁剪可能不精确。
+- 拖动的两条原生消息是**依据 Bonsai 文档和 Win32 语义**拦的，不是我实测的
+  「系统真的会发」。若某天不发，行为是「不淡出」，不会出错。
+- 素材库的 `CardWidget` 卡片底色是 qfluentwidgets 库内部画的，没让它半透明
+  （卡片保持实色合理，里面要放文字）。
+
+---
+
 ## v3.8.1（2026-12-05 凌晨）总述：三处「不分槽位」+ 静默失败堵漏 + 模型编辑入口
 
 这一批几乎全部来自「做片子时踩到」和「别的会话实测报告」。核心是一条主线：
