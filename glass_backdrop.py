@@ -64,8 +64,21 @@ def _cache_dir():
 
 
 def wallpaper_path():
-    """读桌面壁纸路径。三级兜底，拿不到返回 ""。"""
-    # ① SystemParametersInfoW(SPI_GETDESKWALLPAPER) —— 最标准
+    """读桌面壁纸路径。三级兜底，拿不到返回 ""。
+
+    优先级：
+      ① 用户在「设置 → 外观」里手选的图片/目录
+      ② SystemParametersInfoW(SPI_GETDESKWALLPAPER) —— 系统当前壁纸
+      ③ 注册表 Control Panel 里的 WallPaper 键
+      ④ Spotlight 缓存里找最新一张（Win11 默认轮换壁纸）
+    """
+    # ① 用户自选（图片文件，或目录里挑一张）
+    pref = get_pref_path()
+    if pref:
+        p = _pick_from_pref(pref)
+        if p:
+            return p
+    # ② 系统当前壁纸
     try:
         import ctypes
         buf = ctypes.create_unicode_buffer(1024)
@@ -75,7 +88,7 @@ def wallpaper_path():
             return buf.value
     except Exception:
         pass
-    # ② 注册表兜底
+    # ③ 注册表兜底
     try:
         import winreg
         k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop")
@@ -85,7 +98,7 @@ def wallpaper_path():
             return v
     except Exception:
         pass
-    # ③ Spotlight 缓存里找最新一张（Win11 默认轮换壁纸常见）
+    # ④ Spotlight 缓存里找最新一张
     try:
         base = os.path.join(
             os.environ.get("LOCALAPPDATA", ""),
@@ -95,7 +108,8 @@ def wallpaper_path():
             best, best_t = "", 0.0
             for dp, _dn, fns in os.walk(base):
                 for fn in fns:
-                    if fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                    if fn.lower().endswith((".jpg", ".jpeg", ".png",
+                                            ".bmp", ".webp")):
                         p = os.path.join(dp, fn)
                         try:
                             t = os.path.getmtime(p)
@@ -108,6 +122,129 @@ def wallpaper_path():
     except Exception:
         pass
     return ""
+
+
+# ======================================================================
+# 壁纸来源偏好（用户可在「设置 → 外观」里选目录/图片）
+# ======================================================================
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+
+
+def _pref_file():
+    """偏好文件路径（与 ui_theme.json 同目录，都是用户级配置）。"""
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "MuppetStudio")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return ""
+    return os.path.join(d, "glass_backdrop.json")
+
+
+def load_prefs():
+    """读偏好。返回 dict：{"path": 用户选的图片或目录, "enabled": bool}。"""
+    p = _pref_file()
+    if not p or not os.path.isfile(p):
+        return {}
+    import json
+    for enc in ("utf-8-sig", "utf-8"):
+        try:
+            with open(p, encoding=enc) as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            continue
+    return {}
+
+
+def save_prefs(**kw):
+    """合并保存偏好（不覆盖未传的键）。"""
+    p = _pref_file()
+    if not p:
+        return False
+    import json
+    cur = load_prefs()
+    cur.update({k: v for k, v in kw.items()})
+    try:
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            json.dump(cur, f, ensure_ascii=False, indent=1)
+        return True
+    except OSError:
+        return False
+
+
+def get_pref_path():
+    """用户选的壁纸来源（图片文件或目录）；没设过返回 ""。"""
+    return str(load_prefs().get("path") or "").strip()
+
+
+def set_pref_path(p):
+    """设置壁纸来源并让缓存失效（下次 build 会重建）。"""
+    p = str(p or "").strip()
+    save_prefs(path=p)
+    # 删掉旧缓存，避免用到上一张的图
+    cd = _cache_dir()
+    if cd:
+        for fn in os.listdir(cd):
+            if fn.startswith("backdrop-"):
+                try:
+                    os.remove(os.path.join(cd, fn))
+                except OSError:
+                    pass
+    return True
+
+
+def default_wallpaper_dir():
+    """默认给的壁纸目录：优先系统当前壁纸所在目录，否则用户图片目录。"""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        ok = ctypes.windll.user32.SystemParametersInfoW(0x0073, 1024, buf, 0)
+        if ok and buf.value and os.path.isfile(buf.value):
+            return os.path.dirname(buf.value)
+    except Exception:
+        pass
+    for sub in ("Pictures", "图片", "Pictures\\Wallpapers",
+                "Pictures\\壁纸", "Downloads", "下载"):
+        d = os.path.join(os.path.expanduser("~"), sub)
+        if os.path.isdir(d):
+            return d
+    return os.path.expanduser("~")
+
+
+def _pick_from_pref(pref):
+    """从偏好（可能是图片文件，可能是目录）解析出一张真实图片路径。
+
+    目录的情况下按**文件名排序取第一张** —— 稳定可复现（随机取会导致
+    每次启动壁纸都不一样，用户会困惑）。
+    """
+    if not pref:
+        return ""
+    if os.path.isfile(pref):
+        return pref if pref.lower().endswith(IMG_EXTS) else ""
+    if not os.path.isdir(pref):
+        return ""
+    try:
+        names = sorted(
+            n for n in os.listdir(pref)
+            if n.lower().endswith(IMG_EXTS)
+            and os.path.isfile(os.path.join(pref, n)))
+    except OSError:
+        return ""
+    return os.path.join(pref, names[0]) if names else ""
+
+
+def list_images(directory):
+    """列目录里的图片（排序，供 UI 展示/计数）。"""
+    if not directory or not os.path.isdir(directory):
+        return []
+    try:
+        return sorted(
+            os.path.join(directory, n) for n in os.listdir(directory)
+            if n.lower().endswith(IMG_EXTS)
+            and os.path.isfile(os.path.join(directory, n)))
+    except OSError:
+        return []
 
 
 def _sig(wp):

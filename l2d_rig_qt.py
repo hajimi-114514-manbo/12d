@@ -5051,15 +5051,26 @@ TH.register(_refresh_styles)
 # 实现见 glass_backdrop.py。要点：
 #   · 木偶**不能**让窗口透出桌面（实测四条路线全失败），只能在窗口内
 #     画一张预模糊的壁纸 —— 视觉等价，可被截图，零合成风险
-#   · 默认**关闭**，由 MUPPET_GLASS_BACKDROP=1 打开。原因：壁纸是每台
-#     机器不同的，贸然改默认外观风险大；先给用户开关验证
+#   · 开关在「编辑 → 设置 → 外观 → 磨砂壁纸」里（用户 2026-12-05 要求
+#     「壁纸每台机器不同，给个选项让选目录，可以默认来个地址」）。
+#     偏好存 %APPDATA%\MuppetStudio\glass_backdrop.json。
+#     也可用 MUPPET_GLASS_BACKDROP=1 强制打开（调试/免配置场景）。
 #   · 拖动窗口时整体淡到 0.5（用户 2026-12-05 指定，0.2 太不明显）
 _GLASS_BD = [None]
 
 
 def _glass_backdrop_enabled():
-    return os.environ.get("MUPPET_GLASS_BACKDROP", "").strip() in (
-        "1", "true", "yes", "on")
+    """是否启用磨砂壁纸：先看环境变量（强制），再看用户偏好。"""
+    env = os.environ.get("MUPPET_GLASS_BACKDROP", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    try:
+        import glass_backdrop as _GB
+        return bool(_GB.load_prefs().get("enabled"))
+    except Exception:
+        return False
 
 
 def _install_glass_backdrop(win):
@@ -5073,17 +5084,10 @@ def _install_glass_backdrop(win):
     except Exception:
         return None
     try:
+        # attach 内部会做四件事：建层 / 压到底 / 延迟清遮挡层 / 挂拖动淡出
         bd = _GB.attach(win)
         _GB.attach_drag_opacity(win)
         _GLASS_BD[0] = bd
-        # FluentWindow 会用自己的不透明底盖住 backdrop —— 把主内容区
-        # 和标题栏设成半透明，让底下的壁纸透上来（这是 Bonsai 第一节
-        # 「panel_bg 用 rgba」在 Qt 里的等价做法）。
-        with contextlib.suppress(Exception):
-            win.setAttribute(Qt.WA_StyledBackground, True)
-            win.setStyleSheet(
-                "QWidget#workbench{background:transparent;}"
-                "QWidget#stackedWidget{background:transparent;}")
         return bd
     except Exception:
         return None

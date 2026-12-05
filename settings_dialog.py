@@ -13,18 +13,29 @@
 设置面板比它们宽（最小 680），内容多的快捷键页放进 ScrollArea。
 """
 import contextlib
+import os
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeySequence
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
+                               QStackedWidget, QFileDialog)
 
 from qfluentwidgets import (MessageBoxBase, PushButton, RadioButton,
                             CaptionLabel, BodyLabel, StrongBodyLabel,
-                            SegmentedWidget, ScrollArea,
+                            SegmentedWidget, ScrollArea, CheckBox, LineEdit,
                             InfoBar, InfoBarPosition)
 
 import ui_theme as TH
 import shortcut_prefs as SP
+
+
+def _gb():
+    """懒导入 glass_backdrop（它依赖 cv2/PIL；导不进来时设置页要能降级）。"""
+    try:
+        import glass_backdrop
+        return glass_backdrop
+    except Exception:
+        return None
 
 
 # 只按修饰键时不触发录入（用户可能正按着 Ctrl 准备组合键）
@@ -250,8 +261,199 @@ class SettingsDialog(MessageBoxBase):
         self.lbl_theme_hint.setStyleSheet(
             "color:%s;background:transparent;" % TH.t("text_dim"))
         lay.addWidget(self.lbl_theme_hint)
+
+        # ---- 磨砂壁纸（v3.8.2）----
+        # 用户 2026-12-05：「壁纸每台机器不同，那就在设置外观里给个选项
+        # 让选目录，可以默认来个地址」
+        lay.addSpacing(14)
+        lay.addWidget(BodyLabel("磨砂壁纸", page))
+        self.cb_glass = CheckBox("启用磨砂壁纸背景", page)
+        self.cb_glass.setMinimumHeight(30)
+        _prefs = _gb().load_prefs() if _gb() is not None else {}
+        self.cb_glass.setChecked(bool(_prefs.get("enabled")))
+        self.cb_glass.stateChanged.connect(self._on_glass_toggle)
+        lay.addWidget(self.cb_glass)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.lbl_glass_path = LineEdit(page)
+        self.lbl_glass_path.setReadOnly(True)
+        self.lbl_glass_path.setPlaceholderText("未选择（默认用系统桌面壁纸）")
+        cur = str(_prefs.get("path") or "")
+        if cur:
+            self.lbl_glass_path.setText(cur)
+        row.addWidget(self.lbl_glass_path, 1)
+        self.btn_glass_dir = PushButton("选目录…", page)
+        self.btn_glass_dir.clicked.connect(lambda: self._pick_glass(True))
+        row.addWidget(self.btn_glass_dir)
+        self.btn_glass_file = PushButton("选图片…", page)
+        self.btn_glass_file.clicked.connect(lambda: self._pick_glass(False))
+        row.addWidget(self.btn_glass_file)
+        lay.addLayout(row)
+
+        # 一行提示 + 「用默认地址」按钮
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.lbl_glass_hint = CaptionLabel("", page)
+        self.lbl_glass_hint.setWordWrap(True)
+        self.lbl_glass_hint.setStyleSheet(
+            "color:%s;background:transparent;" % TH.t("text_dim"))
+        row2.addWidget(self.lbl_glass_hint, 1)
+        self.btn_glass_default = PushButton("用默认地址", page)
+        self.btn_glass_default.clicked.connect(self._glass_use_default)
+        row2.addWidget(self.btn_glass_default)
+        lay.addLayout(row2)
+        self._sync_glass_hint()
+
         lay.addStretch(1)
         return page
+
+    # ---------- 磨砂壁纸交互 ----------
+    def _on_glass_toggle(self, _state):
+        """勾选/取消：写偏好并立即应用（不用重启）。"""
+        on = bool(self.cb_glass.isChecked())
+        mod = _gb()
+        if mod is None:
+            return
+        mod.save_prefs(enabled=on)
+        self._apply_glass(on)
+        self._sync_glass_hint()
+
+    def _apply_glass(self, on):
+        """运行时启用/禁用壁纸层。
+
+        启用时挂 backdrop + 清掉遮挡层；禁用时移除层并把窗口恢复不透明。
+        """
+        mod = _gb()
+        if mod is None:
+            return
+        win = self.window()
+        try:
+            if on:
+                bd = mod.attach(win, enabled=True)
+                mod.attach_drag_opacity(win)
+                bd.rebuild(force=True)
+                # 记住实例，切主题时要重刷
+                try:
+                    import l2d_rig_qt as _LR
+                    _LR._GLASS_BD[0] = bd
+                except Exception:
+                    pass
+                InfoBar.success(
+                    "已启用", "磨砂壁纸会在下次重建后生效（约 0.3 秒）。",
+                    parent=self, position=InfoBarPosition.TOP, duration=2500)
+            else:
+                bd = getattr(win, "_glass_backdrop_obj", None)
+                try:
+                    import l2d_rig_qt as _LR
+                    bd = _LR._GLASS_BD[0] or bd
+                    _LR._GLASS_BD[0] = None
+                except Exception:
+                    pass
+                if bd is not None:
+                    with contextlib.suppress(Exception):
+                        bd.set_enabled(False)
+                        bd.hide()
+                        bd.deleteLater()
+                # 关掉后窗口要变回不透明底，否则会露出桌面
+                with contextlib.suppress(Exception):
+                    win.setWindowOpacity(1.0)
+                with contextlib.suppress(Exception):
+                    win.update()
+        except Exception as e:
+            InfoBar.error("操作失败", repr(e), parent=self,
+                          position=InfoBarPosition.TOP, duration=3000)
+
+    def _pick_glass(self, want_dir):
+        """选目录或选图片，存偏好并重建壁纸。"""
+        mod = _gb()
+        if mod is None:
+            return
+        start = self.lbl_glass_path.text().strip() or \
+            mod.default_wallpaper_dir()
+        if want_dir:
+            p = QFileDialog.getExistingDirectory(
+                self, "选择壁纸目录（取其中文件名最靠前的一张）", start)
+        else:
+            p, _f = QFileDialog.getOpenFileName(
+                self, "选择壁纸图片", start,
+                "图片 (*.jpg *.jpeg *.png *.bmp *.webp)")
+        if not p:
+            return
+        mod.set_pref_path(p)
+        self.lbl_glass_path.setText(p)
+        if not self.cb_glass.isChecked():
+            self.cb_glass.setChecked(True)     # 选了就想看到，默认帮用户勾上
+        self._sync_glass_hint()
+        self._rebuild_glass()
+
+    def _glass_use_default(self):
+        """填上默认地址（不立即启用，由用户点勾选）。"""
+        mod = _gb()
+        if mod is None:
+            return
+        d = mod.default_wallpaper_dir()
+        self.lbl_glass_path.setText(d)
+        mod.set_pref_path(d)
+        self._sync_glass_hint()
+        if self.cb_glass.isChecked():
+            self._rebuild_glass()
+
+    def _rebuild_glass(self):
+        mod = _gb()
+        if mod is None:
+            return
+        try:
+            png, ok, msg = mod.build(force=True)
+            if ok:
+                InfoBar.success("壁纸已更新", msg, parent=self,
+                                position=InfoBarPosition.TOP, duration=2500)
+                self._refresh_glass_layer()
+            else:
+                InfoBar.warning("壁纸不可用", msg, parent=self,
+                                position=InfoBarPosition.TOP, duration=3500)
+        except Exception as e:
+            InfoBar.error("重建失败", repr(e), parent=self,
+                          position=InfoBarPosition.TOP, duration=3000)
+
+    def _refresh_glass_layer(self):
+        """让已挂的 backdrop 重新加载新图。"""
+        try:
+            import l2d_rig_qt as _LR
+            bd = _LR._GLASS_BD[0]
+        except Exception:
+            bd = None
+        if bd is not None:
+            with contextlib.suppress(Exception):
+                bd.rebuild(force=True)
+
+    def _sync_glass_hint(self):
+        """刷新那行说明：当前来源是什么、能挑到几张。"""
+        mod = _gb()
+        if mod is None:
+            self.lbl_glass_hint.setText("磨砂壁纸模块不可用。")
+            return
+        p = self.lbl_glass_path.text().strip()
+        if not p:
+            # 没选：告诉用户会退到系统壁纸，并给出默认建议地址
+            d = mod.default_wallpaper_dir()
+            self.lbl_glass_hint.setText(
+                "未选择时使用系统当前桌面壁纸。默认建议地址：%s" % d)
+            return
+        if os.path.isdir(p):
+            n = len(mod.list_images(p))
+            if n:
+                self.lbl_glass_hint.setText(
+                    "目录内有 %d 张图片，取文件名最靠前的一张。" % n)
+            else:
+                self.lbl_glass_hint.setText(
+                    "该目录里没有图片（支持 jpg/png/bmp/webp）。")
+        elif os.path.isfile(p):
+            self.lbl_glass_hint.setText("使用指定图片：%s"
+                                        % os.path.basename(p))
+        else:
+            self.lbl_glass_hint.setText(
+                "路径不存在，会退回系统桌面壁纸。")
 
     def _set_theme(self, mode):
         if mode == TH.mode():
@@ -264,6 +466,8 @@ class SettingsDialog(MessageBoxBase):
         dim = "color:%s;background:transparent;" % TH.t("text_dim")
         self.lbl_tip.setStyleSheet(dim)
         self.lbl_theme_hint.setStyleSheet(dim)
+        with contextlib.suppress(Exception):
+            self.lbl_glass_hint.setStyleSheet(dim)
         for cap in self.page_keys.findChildren(CaptionLabel):
             cap.setStyleSheet(
                 "color:%s;font-size:11px;background:transparent;"
