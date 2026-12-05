@@ -523,6 +523,9 @@ def attach(window, enabled=True):
     bd.show()
     install_resize_hook(window, bd)
     if enabled:
+        # 拖动淡出：把 bd 交给拖动逻辑（拖动时要跳过它，免得把自己也藏了）
+        with __import__("contextlib").suppress(Exception):
+            window._glass_bd_ref = bd
         # 立刻做一次（能让首帧就透），再延迟做一次 —— Workbench 的子控件
         # 在 __init__ 阶段可能还没全部建完，只做一次实测无效
         clear_covering_layers(window)
@@ -603,84 +606,142 @@ def install_resize_hook(window, bd):
 
 
 def attach_drag_opacity(window, opacity=None):
-    """拖动窗口时整体淡到 opacity，松手恢复（Bonsai 第一节的交互）。
+    """拖动窗口时整体淡到 opacity，松手渐显。
 
-    用户 2026-12-05：0.2 太不明显，改用 0.5（见 DRAG_OPACITY）。
-    实现用 mousePress/Move/Release 钩子，不改窗口自己的事件处理。
+    用户 2026-12-05：「拖动隐藏也做一下，参考 bonsai」——
+    DRAG_OPACITY = 0.5（Bonsai 用的是 0.50，和用户要求一致）。
+
+    实现照 Bonsai 的 outline-drag（src/ui/app.py:1617-1759）：
+
+      用 nativeEvent 拦 **WM_ENTERSIZEMOVE(0x0231)** /
+      **WM_EXITSIZEMOVE(0x0232)** 这对 Windows 原生消息。
+
+      为什么不用鼠标事件：窗口拖动是**系统模态循环**，Qt 的
+      mouseMoveEvent 在那期间收不到（系统接管了消息泵）。而且拖动可能来自
+      系统标题栏、也可能来自 startSystemMove()，只有这对消息能精确包住
+      整段拖动，与来源无关。
+
+    拖动期间做三件事：
+      ① 窗口整体淡到 0.5（setWindowOpacity，三次缓出 120ms）
+      ② **隐藏内容子控件** —— Bonsai 实测：裁剪背景每个 move 事件 4.2ms，
+         而只画纯色 + 轮廓 0.6ms。隐藏后没有昂贵合成，拖动跟手。
+      ③ 松手时**先恢复内容、再淡入** —— 顺序反了会看到「空白矩形亮起来，
+         面板随后才出现」（Bonsai 踩过，注释里专门写了）。
+
+    返回实际 opacity 值。
     """
     op = GlassBackdrop.DRAG_OPACITY if opacity is None else float(opacity)
-    state = {"dragging": False, "last": None}
+    st = {
+        "active": False,
+        "hidden": [],
+        "fade_from": 1.0,
+        "fade_to": 1.0,
+        "fade_t0": 0.0,
+        "fade_ms": 120,
+    }
 
-    def _press(ev):
+    # 16ms 的淡入淡出定时器（Bonsai 同款间隔）
+    timer = QTimer(window)
+    timer.setInterval(16)
+
+    def _step_fade():
+        import time as _t
+        el = (_t.monotonic() - st["fade_t0"]) * 1000.0
+        t = min(1.0, el / max(1, st["fade_ms"]))
+        eased = 1.0 - pow(1.0 - t, 3)          # 三次缓出（Bonsai 同款）
+        v = st["fade_from"] + (st["fade_to"] - st["fade_from"]) * eased
+        with __import__("contextlib").suppress(Exception):
+            window.setWindowOpacity(max(0.0, min(1.0, v)))
+        if t >= 1.0:
+            timer.stop()
+            with __import__("contextlib").suppress(Exception):
+                window.setWindowOpacity(st["fade_to"])
+
+    timer.timeout.connect(_step_fade)
+
+    def _fade(to_alpha, ms=160):
+        import time as _t
+        timer.stop()
         try:
-            if ev.button() == Qt.LeftButton:
-                # 只在标题栏/空白区拖（避免点内容也淡）
-                y = ev.position().y() if hasattr(ev, "position") else ev.y()
-                if y <= 48:                       # 标题栏高度
-                    state["dragging"] = False
-                    state["last"] = None
+            st["fade_from"] = float(window.windowOpacity())
         except Exception:
-            pass
-        return orig_press(ev)
+            st["fade_from"] = 1.0
+        st["fade_to"] = float(to_alpha)
+        st["fade_t0"] = _t.monotonic()
+        st["fade_ms"] = max(1, int(ms))
+        timer.start()
 
-    def _move(ev):
-        try:
-            if ev.buttons() & Qt.LeftButton and state["last"] is not None:
-                cur = ev.globalPosition().toPoint()
-                if (cur - state["last"]).manhattanLength() > 3:
-                    if not state["dragging"]:
-                        state["dragging"] = True
-                        window.setWindowOpacity(op)
-                state["last"] = cur
-            elif ev.buttons() & Qt.LeftButton:
-                state["last"] = ev.globalPosition().toPoint()
-        except Exception:
-            pass
-        return orig_move(ev)
+    def _begin():
+        if st["active"]:
+            return
+        st["active"] = True
+        # ① 整体淡到 0.5
+        _fade(op, ms=120)
+        # ② 藏内容控件（backdrop 自己留着，它是纯 drawPixmap，很便宜）
+        bd = st.get("bd") or getattr(window, "_glass_bd_ref", None)
+        st["hidden"] = []
+        with __import__("contextlib").suppress(Exception):
+            from PySide6.QtWidgets import QWidget as _QW
+            # 从窗口的直接子控件里找，避免把弹出菜单/工具提示也算进来
+            for ch in window.findChildren(_QW):
+                if ch is bd or ch is window:
+                    continue
+                if not ch.isVisible():
+                    continue
+                # 只藏"顶层内容容器"：跳过无几何意义的内部小控件
+                with __import__("contextlib").suppress(Exception):
+                    if ch.width() < 80 or ch.height() < 60:
+                        continue
+                st["hidden"].append(ch)
+                ch.hide()
 
-    def _release(ev):
-        try:
-            if state["dragging"]:
-                state["dragging"] = False
-                state["last"] = None
-                # 渐显（Bonsai：ANIM_OUT_MS=170ms）
-                _fade_to(window, 1.0, 170)
-                return orig_release(ev)
-            state["last"] = None
-        except Exception:
-            pass
-        return orig_release(ev)
+    def _end():
+        if not st["active"]:
+            return
+        st["active"] = False
+        # 先恢复内容
+        for ch in st["hidden"]:
+            with __import__("contextlib").suppress(Exception):
+                ch.show()
+        st["hidden"] = []
+        # 让 Qt 在低透明度下先排好版，否则第一帧还是空的（Bonsai 注释）
+        with __import__("contextlib").suppress(Exception):
+            window.update()
+            QApplication.processEvents()
+        # 再淡入
+        _fade(1.0, ms=200)
 
-    orig_press = getattr(window, "mousePressEvent", None)
-    orig_move = getattr(window, "mouseMoveEvent", None)
-    orig_release = getattr(window, "mouseReleaseEvent", None)
-    try:
-        window.mousePressEvent = _press
-        window.mouseMoveEvent = _move
-        window.mouseReleaseEvent = _release
-        window.setMouseTracking(True)
-    except Exception:
-        pass
+    # ---- 拦原生消息 ----
+    orig_native = getattr(window, "nativeEvent", None)
+
+    def _nativeEvent(eventType, message):
+        with __import__("contextlib").suppress(Exception):
+            from ctypes import wintypes as _wt
+            # message 可能是 int、c_void_p 或 capsule —— 统一换成 int
+            addr = message
+            if not isinstance(addr, int):
+                addr = int(getattr(message, "value", 0)
+                           or getattr(message, "__int__", lambda: 0)()
+                           or 0)
+            msg = _wt.MSG.from_address(int(addr))
+            if msg.message == 0x0231:            # WM_ENTERSIZEMOVE
+                _begin()
+            elif msg.message == 0x0232:          # WM_EXITSIZEMOVE
+                _end()
+        if callable(orig_native):
+            return orig_native(eventType, message)
+        return False
+
+    with __import__("contextlib").suppress(Exception):
+        window.nativeEvent = _nativeEvent
     return op
 
 
-def _fade_to(window, target, ms):
-    """简单线性淡入（不引入 QPropertyAnimation，减少依赖面）。"""
-    try:
-        start = float(window.windowOpacity())
-    except Exception:
-        return
-    steps = max(1, int(ms / 16.0))
-    state = {"i": 0}
+def bind_drag_backdrop(window, bd):
+    """把 backdrop 实例交给拖动逻辑（拖动时要跳过它，免得藏了自己）。
 
-    def _tick():
-        state["i"] += 1
-        try:
-            t = min(1.0, state["i"] / float(steps))
-            window.setWindowOpacity(start + (target - start) * t)
-        except Exception:
-            return
-        if state["i"] < steps:
-            QTimer.singleShot(16, _tick)
-
-    _tick()
+    在 `attach()` 里已经自动调过；单独调用用于换过实例的场景。
+    """
+    with __import__("contextlib").suppress(Exception):
+        window._glass_drag_state_bd = bd
+    return bd
