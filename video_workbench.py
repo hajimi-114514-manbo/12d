@@ -109,7 +109,15 @@ def _inner_bg():
     三层 0.72 alpha 会叠成死白，磨砂渐变全被盖掉。
     深色主题：panel_bg —— 深色面板近不透明，叠多层也不会发白，
     但绝不能透明（透明会露出 Qt 默认白底，深色主题会瞎）。
+
+    v3.8.2（用户：「这些可以做半透明」，指左素材库/右属性/底时间轴）：
+    **开了磨砂壁纸后深色也返回 transparent** —— 此时底下有 GlassBackdrop
+    铺着，不存在"露出 Qt 默认白底"的问题；而且必须透明，否则
+    panel_bg(0.70) 叠两层 = 0.91，壁纸又透不上来了（实测左侧素材库
+    只变了 2.39，右侧/时间轴变了 12.65 —— 就是差在左栏多叠了一层）。
     """
+    if TH.glass_backdrop_on():
+        return "transparent"
     return "transparent" if TH.is_light() else TH.t("panel_bg")
 
 
@@ -1231,24 +1239,38 @@ class VideoWorkbench(QWidget):
         """自绘磨砂底：主题渐变 + 细微噪点纹理。
 
         深色主题退化成纯色 + 噪点（暗色下噪点几乎不可见，无副作用）。
+
+        v3.8.2（用户：「这些可以做半透明」，指左素材库/右属性/底时间轴）：
+        **开了磨砂壁纸后这层必须是半透明的**，否则它整块铺满窗口、
+        把底下 GlassBackdrop 的壁纸全盖掉 —— 面板 QSS 再怎么设 rgba
+        也没用（实测三块面板开磨砂后只变 0.84，就是被这一层压住）。
+        没开磨砂时保持原样（不透明，零感知）。
         """
         from PySide6.QtGui import QLinearGradient, QColor
         p = QPainter(self)
+        glass = TH.glass_backdrop_on()
+        # 壁纸可见时的叠加不透明度（与 l2d_rig_qt.Workbench 的 tint 同量级）
+        A = 70 if glass else 255
         g = QLinearGradient(0, 0, self.width(), self.height())
         if TH.is_light():
             # 冷白 → 微冷 → 冷白：幅度小但够看见起伏（太深会透成灰玻璃）
-            g.setColorAt(0.0, QColor("#cfdcec"))
-            g.setColorAt(0.28, QColor("#eef3f9"))
-            g.setColorAt(0.55, QColor("#dee8f4"))
-            g.setColorAt(0.78, QColor("#f2f6fb"))
-            g.setColorAt(1.0, QColor("#d5e1ef"))
+            g.setColorAt(0.0, QColor(207, 220, 236, A))
+            g.setColorAt(0.28, QColor(238, 243, 249, A))
+            g.setColorAt(0.55, QColor(222, 232, 244, A))
+            g.setColorAt(0.78, QColor(242, 246, 251, A))
+            g.setColorAt(1.0, QColor(213, 225, 239, A))
         else:
             c = TH.qcolor("window_bg")
+            c.setAlpha(A)
             g.setColorAt(0.0, c)
             g.setColorAt(1.0, c)
         p.fillRect(self.rect(), g)
-        # 噪点纹理平铺：磨砂的"颗粒感"
+        # 噪点纹理平铺：磨砂的"颗粒感"。开了壁纸要按 A 衰减，否则遮回去
+        if glass:
+            p.setOpacity(A / 255.0)
         p.drawTiledPixmap(self.rect(), self._frost_tile())
+        if glass:
+            p.setOpacity(1.0)
 
     def _apply_theme(self):
         """切主题时重刷那些在 setStyleSheet 里写死颜色的部件。"""

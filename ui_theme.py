@@ -248,13 +248,106 @@ def is_light():
     return _mode == "light"
 
 
+# ---------------------------------------------------------------- 磨砂壁纸联动
+# v3.8.2（用户：「这些可以做半透明」，指左侧素材库 / 右侧工程属性 / 底部时间轴）
+#
+# 面板底色的 alpha 由这里统一控制：
+#   · 没开磨砂壁纸  -> 原样（不透明，零感知）
+#   · 开了磨砂壁纸  -> 按 _GLASS_ALPHA 压暗到半透明，壁纸从底下透上来
+#
+# 为什么放在 ui_theme 而不是各控件里改：这三块面板分别用
+#   `TH.t("panel_bg")`（左右面板，QSS）和 `TH.qcolor("tl_bg")`（时间轴，
+# paintEvent 自绘）取色，而且 timeline_panel 的模块级 QColor 是
+# `_refresh_colors()` 整体重赋值的 —— 只要这里改，所有调用点自动跟随，
+# 不用碰任何自绘代码。
+_GLASS_ALPHA = 150          # 0.59，比 Workbench 的 tint 略透，让面板更明显
+_glass_on = False
+
+
+def set_glass_backdrop(on, alpha=None):
+    """告诉主题层"壁纸已启用"，让面板底色自动变半透明。
+
+    alpha: 0~255。None = 用默认 _GLASS_ALPHA。
+    调用方：glass_backdrop.attach() / 卸载时。
+    """
+    global _glass_on, _GLASS_ALPHA
+    if alpha is not None:
+        _GLASS_ALPHA = max(0, min(255, int(alpha)))
+    changed = (bool(on) != _glass_on)
+    _glass_on = bool(on)
+    if changed:
+        _reapply_all()
+    return _glass_on
+
+
+def glass_backdrop_on():
+    return bool(_glass_on)
+
+
+def _with_alpha(s, alpha):
+    """把 '#rrggbb' 或 'rgba(r,g,b,a)' 统一改成带指定 alpha 的 rgba(...)。
+
+    alpha 是 0~255 的整数（Qt QSS 的 rgba 第四参是 0~255）。
+    已经是 rgba 的只替换 alpha，保留 rgb；不是颜色就原样返回。
+    """
+    txt = str(s).strip()
+    if txt.startswith("rgba(") and txt.endswith(")"):
+        parts = [p.strip() for p in txt[5:-1].split(",")]
+        if len(parts) >= 3:
+            return "rgba(%s, %s, %s, %d)" % (parts[0], parts[1], parts[2],
+                                             int(alpha))
+        return txt
+    if txt.startswith("#") and len(txt) == 7:
+        try:
+            r = int(txt[1:3], 16)
+            g = int(txt[3:5], 16)
+            b = int(txt[5:7], 16)
+            return "rgba(%d, %d, %d, %d)" % (r, g, b, int(alpha))
+        except ValueError:
+            return txt
+    return txt
+
+
+# 开了磨砂后要跟着变半透明的键（都是"大块面"的底色；
+# 卡片/按钮/文字颜色**不动**，否则可读性会崩）
+_GLASS_KEYS = ("panel_bg", "tl_bg", "tl_lane", "tl_head",
+               "tl_row_a", "tl_row_b", "card_bg", "row_bg", "canvas_bg")
+
+
 def palette():
-    return PALETTES[_mode]
+    """当前主题配色。开了磨砂时把大块面底色换成半透明版本。"""
+    base = PALETTES[_mode]
+    if not _glass_on:
+        return base
+    out = dict(base)
+    for k in _GLASS_KEYS:
+        v = out.get(k)
+        if v is not None:
+            out[k] = _with_alpha(v, _GLASS_ALPHA)
+    return out
+
+
+def _reapply_all():
+    """重刷所有注册过的样式 + 重新套全局 QSS（磨砂开关切换时调）。"""
+    app = QApplication.instance()
+    with contextlib.suppress(Exception):
+        _reapply_library_sheets()
+    with contextlib.suppress(Exception):
+        _apply_global_qss(app)
+    for fn in list(_reloaders):
+        with contextlib.suppress(Exception):
+            fn()
+    with contextlib.suppress(Exception):
+        import timeline_panel
+        timeline_panel._refresh_colors()
+    with contextlib.suppress(Exception):
+        if app is not None:
+            app.processEvents()
 
 
 def t(key):
     """取 QSS 可用的颜色串（可直接塞进 setStyleSheet）。"""
-    return PALETTES[_mode][key]
+    return palette()[key]
 
 
 def qcolor(key):

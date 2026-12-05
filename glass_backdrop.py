@@ -535,6 +535,10 @@ class GlassBackdrop(QWidget):
         self._enabled = bool(on)
         if self._enabled and self._pm is None:
             self._load_async()
+        # 通知主题层：面板/时间轴要不要半透明
+        with __import__("contextlib").suppress(Exception):
+            import ui_theme as _TH
+            _TH.set_glass_backdrop(self._enabled)
         self.update()
 
     def is_ready(self):
@@ -555,6 +559,11 @@ def attach(window, enabled=True):
         # 拖动淡出：把 bd 交给拖动逻辑（拖动时要跳过它，免得把自己也藏了）
         with __import__("contextlib").suppress(Exception):
             window._glass_bd_ref = bd
+        # 告诉主题层「壁纸开了」-> 左右面板/时间轴底色自动变半透明
+        # （用户：「这些可以做半透明」）
+        with __import__("contextlib").suppress(Exception):
+            import ui_theme as _TH
+            _TH.set_glass_backdrop(True)
         # 立刻做一次（能让首帧就透），再延迟做一次 —— Workbench 的子控件
         # 在 __init__ 阶段可能还没全部建完，只做一次实测无效
         clear_covering_layers(window)
@@ -599,18 +608,29 @@ def clear_covering_layers(window):
     #
     # **只关"纯容器"**：有子控件的 QWidget 才当容器；叶子控件（按钮/输入框/
     # 标签）保留底色，否则它们会变成透明字贴壁纸、可读性崩掉。
-    with __import__("contextlib").suppress(Exception):
-        wb = getattr(window, "wb", None)
-        if wb is not None:
-            for wd in wb.findChildren(QWidget):
+    #
+    # v3.8.2 修正：视频窗口的内容根是 `window._wb`（VideoWorkbench），
+    # 不是 `window.wb`（那是骨骼编辑器的 Workbench）。原来只查 wb，
+    # 视频窗口整棵内容树都没被处理到 —— 实测三块面板开磨砂后只变 2.28。
+    roots = []
+    for attr in ("wb", "_wb"):
+        r = getattr(window, attr, None)
+        if r is not None:
+            roots.append(r)
+    for root in roots:
+        with __import__("contextlib").suppress(Exception):
+            for wd in root.findChildren(QWidget):
                 with __import__("contextlib").suppress(Exception):
                     # 有子 QWidget = 容器；没有 = 叶子，跳过
-                    kids = wd.findChildren(QWidget, options=Qt.FindDirectChildrenOnly)
+                    kids = wd.findChildren(QWidget,
+                                           options=Qt.FindDirectChildrenOnly)
                     if kids:
                         wd.setAttribute(Qt.WA_StyledBackground, False)
+    with __import__("contextlib").suppress(Exception):
         for wd in window.findChildren(QWidget):
             tn = type(wd).__name__
-            if tn in ("StackedWidget", "PopUpAniStackedWidget"):
+            if tn in ("StackedWidget", "PopUpAniStackedWidget",
+                      "QSplitter", "QFrame"):
                 wd.setAttribute(Qt.WA_StyledBackground, False)
 
 
