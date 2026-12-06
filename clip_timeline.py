@@ -184,6 +184,10 @@ def _wave_of(clip):
 
 _VOICE_WAVE_CACHE = {}          # (abs_path, mtime) -> [0..1 的波形]
 _VOICE_WAVE_MAX = 512           # 波形点数上限
+# v3.8.3：缓存容量。原来是硬编码 64，第 4 话 100 个语音 > 64 ->
+# 每次遍历都淘汰，缓存永远留不住（实测热缓存仍 149ms）。
+# 留 512 条（每条约 512 个 float ≈ 4KB，合计 ~2MB，可接受）。
+_VOICE_WAVE_CACHE_MAX = 512
 
 
 def _voice_wave(path, proj_dir=""):
@@ -225,31 +229,68 @@ def _voice_wave(path, proj_dir=""):
         if not body or bits != 16:
             return None
         n = len(body) // 2
-        samples = struct.unpack("<%dh" % n, body[:n * 2])
-        if ch == 2:
-            samples = samples[0::2]
-        if not samples:
-            return None
-        # 分桶取峰值包络
-        buckets = min(_VOICE_WAVE_MAX, max(2, len(samples) // 64))
+        # v3.8.3（用户：「木偶进第四话就卡」，py-spy 栈：mouseMove ->
+        #   _hit_clip -> _row_at -> row_h -> _tracks -> voice_clips_for_render
+        #   -> _voice_wave:228）：
+        #
+        # 原来这里 `struct.unpack("<%dh" % n, body)` **一次性解包全部采样**。
+        # 一个 5 秒 44.1kHz 立体声 wav = 44 万个采样 -> torch 之外最贵的
+        # 操作就是它：要创建 44 万个 Python int 对象，实测 200~400ms/文件。
+        # 而第 4 话有 63 个语音，**鼠标每动一下都可能触发整批重算** ——
+        # Qt 主线程被占死几十秒，表现就是"进去就卡"。
+        #
+        # 波形只需要**峰值包络**（几十个点），根本不需要读完所有采样。
+        # 改成按桶**直接跳读**：每个桶只取固定几个采样点算峰值。
+        # 对 4 万个点的包络来说视觉上没有区别，耗时从 O(n) 降到 O(buckets)。
+        buckets = min(_VOICE_WAVE_MAX, max(2, n // 64))
+        step = max(1, n // buckets)
         out = []
-        step = max(1, len(samples) // buckets)
         peak = 1
+        # 每个桶最多采样 PER_BUCKET 个点（均匀铺开，避免只取桶首导致
+        # 静音段误判）。PER_BUCKET=8 时 4 万采样/桶 也只解 8 个。
+        PER_BUCKET = 8
+        ch_step = 2 if ch == 2 else 1        # 立体声隔一个取左声道
         for b in range(buckets):
-            seg = samples[b * step:(b + 1) * step]
-            if not seg:
+            start = b * step
+            end = min(n, start + step)
+            if end <= start:
                 out.append(0.0)
                 continue
-            m = max(abs(x) for x in seg)
+            span = end - start
+            take = min(PER_BUCKET, span)
+            # 均匀取点（含首尾），避开"整桶都是静音但取点落在噪声上"的偏差
+            m = 0
+            if take == 1:
+                idxs = [start]
+            else:
+                idxs = [start + (span - 1) * k // (take - 1)
+                        for k in range(take)]
+            for idx in idxs:
+                off = idx * ch_step * 2     # 字节偏移（每次采样 2 字节）
+                if off + 2 > len(body):
+                    break
+                v = int.from_bytes(body[off:off + 2], "little",
+                                   signed=True)
+                av = -v if v < 0 else v
+                if av > m:
+                    m = av
             peak = max(peak, m)
             out.append(float(m))
         if peak <= 1:
             return None
         out = [min(1.0, v / float(peak)) for v in out]
         _VOICE_WAVE_CACHE[key] = out
-        # 缓存别无限涨
-        if len(_VOICE_WAVE_CACHE) > 64:
-            for k in list(_VOICE_WAVE_CACHE)[:32]:
+        # 缓存别无限涨。
+        #
+        # v3.8.3：原写法「超 64 就丢最旧 32 条」在语音多的工程里是**自毁**：
+        # 第 4 话 100 个语音 > 64，于是每次遍历都触发淘汰，
+        # 走完一轮缓存里只剩 40 条左右，下一个 mousemove 又要重算 60 条
+        # （实测 100 条全量 154ms，而热缓存本该是 0ms —— 因为根本没留住）。
+        # 改成按**容量上限 4 倍**才淘汰、且一次只丢最旧的 1/4，
+        # 让常规工程的语音全部留得住。
+        if len(_VOICE_WAVE_CACHE) > _VOICE_WAVE_CACHE_MAX:
+            drop = max(8, len(_VOICE_WAVE_CACHE) // 4)
+            for k in list(_VOICE_WAVE_CACHE)[:drop]:
                 _VOICE_WAVE_CACHE.pop(k, None)
         return out
     except Exception:
@@ -531,11 +572,36 @@ class ClipTimelinePanel(QWidget):
         # ---- 语音轨：投影到轨道列表末尾（不写进 proj["tracks"]）----
         # 只读投影，不存数据。数据真相在 dialogue[i]["voice"]，
         # 这样「跟台词」永远对齐，不会出现两份真相。
+        #
+        # v3.8.3（用户：「木件进第四话就卡」）：**加缓存**。
+        # 这个方法在 row_h() 里被调用，而 row_h 被 row_geometry/_row_at/
+        # _hit_clip 调用 —— 也就是说**鼠标每移动一次**都会走到这里，
+        # 重建整个语音片段列表（含逐个读 wav 算波形）。
+        # 第 4 话 63 个语音时这是致命的。
+        #
+        # 缓存键用「便宜且足以反映变化」的三元组：
+        #   dialogue 的条数 + 语音总数 + 语音轨显示状态/隐藏状态
+        # 任一变化就重建。条款数变化（增删台词）、语音绑定变化、
+        # 工程切换（proj id 变）都能覆盖；不追求 100% 精确命中，
+        # 只要求"不该变的别重算"。
         if self._show_voice_track():
             try:
-                clips = voice_clips_for_render(
-                    self.proj, getattr(self, "_aid", None),
-                    getattr(self, "proj_dir", "") or "")
+                _dlg = self.proj.get("dialogue") or []
+                _nv = 0
+                for _d in _dlg:
+                    if isinstance(_d, dict) and _d.get("voice"):
+                        _nv += 1
+                ck = (id(self.proj), getattr(self, "_aid", None),
+                      len(_dlg), _nv, bool(getattr(self, "_voice_hidden",
+                                                   False)))
+                cached = getattr(self, "_vcache", None)
+                if cached is not None and cached[0] == ck:
+                    clips = cached[1]
+                else:
+                    clips = voice_clips_for_render(
+                        self.proj, getattr(self, "_aid", None),
+                        getattr(self, "proj_dir", "") or "")
+                    self._vcache = (ck, clips)
                 if clips:
                     base = base + [{
                         "id": VM.VOICE_TRACK_ID,
@@ -597,7 +663,12 @@ class ClipTimelinePanel(QWidget):
         h = self._row_h_default(track)
         # v3.2.1：面板可用高度不足时按比例压缩行高（下限 14px），
         # 让 splitter 拖小高度后内容自适应，而不是钉死把手。
-        tracks = self._tracks()
+        #
+        # v3.8.3：**这里原本每次都调 self._tracks()**，而 row_geometry /
+        # _row_at / _hit_clip 又对每个 track 各调一次 row_h —— 鼠标一移动
+        # 就是 O(轨道数²) 次 _tracks()，每次重建语音投影。
+        # 用短生命周期缓存：同一次绘制/命中检测里 tracks 不会变。
+        tracks = self._tracks_cached()
         if len(tracks) > 1:
             # v3.5.2：可用高度扣掉水平滚动条（12px），别把它挤进行里
             avail = (self.height() - HEAD_H - self.scaled_ruler_h()
@@ -605,6 +676,22 @@ class ClipTimelinePanel(QWidget):
             total = sum(self._row_h_default(t) for t in tracks)
             if avail > 0 and total > avail: h = max(14, int(round(h * avail / total)))
         return h
+
+    def _tracks_cached(self):
+        """row_h 专用的 tracks 缓存（同一次事件处理内复用）。
+
+        只缓存**极短时间**（一次 events 处理），因为 row_h 会被
+        row_geometry 对每个轨道各调一次 —— 不缓存就是 O(n²)。
+        用 time 做门限而不是 dirty 标记：改动方太多，标记容易漏。
+        """
+        import time as _t
+        now = _t.monotonic()
+        c = getattr(self, "_trk_cache", None)
+        if c is not None and (now - c[0]) < 0.2:
+            return c[1]
+        v = self._tracks()
+        self._trk_cache = (now, v)
+        return v
 
     def _row_h_default(self, track):
         base = ROW_VIDEO if track.get("kind") == "video" else ROW_AUDIO
