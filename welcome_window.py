@@ -281,6 +281,18 @@ class WelcomeWindow(QWidget):
         self.btn_assets.setFixedHeight(38)
         self.btn_assets.clicked.connect(self._on_assets)
         sl.addWidget(self.btn_assets)
+        # v3.8.5（用户：「把外观设置放到欢迎页里」「应用于整个木偶」）：
+        # 欢迎页也要能进外观设置 —— 原来只有主窗口的「编辑 → 设置…」能进，
+        # 但用户开机先看到的是欢迎页，想换主题/自定义背景还得先进工程。
+        #
+        # 复用 `l2d_rig_qt._open_settings_panel`（同一个 SettingsDialog，
+        # 同一份偏好），所以改的东西对**整个木偶**生效，不是只影响欢迎页。
+        self.btn_appearance = PushButton("外观设置", side)
+        self.btn_appearance.setFixedHeight(38)
+        self.btn_appearance.setToolTip(
+            "主题 / 磨砂壁纸 / 自定义背景 —— 与主窗口「编辑 → 设置…」是同一份设置")
+        self.btn_appearance.clicked.connect(self._on_appearance)
+        sl.addWidget(self.btn_appearance)
         sl.addStretch(1)
         tip = CaptionLabel("每种工程最多保留 50 个", side)
         tip.setStyleSheet("color:%s;" % TH.t("text_dim"))
@@ -569,6 +581,35 @@ class WelcomeWindow(QWidget):
             dlg.exec()
         except Exception as e:
             TOAST.toast_warn(self, "资产管理", "打开失败: %s" % e, duration=5000)
+
+    def _on_appearance(self):
+        """「外观设置」：主题 / 磨砂壁纸 / 自定义背景（v3.8.5）。
+
+        **复用主窗口同一个入口**（`l2d_rig_qt._open_settings_panel`），
+        所以：
+          · 打开的是同一个 `SettingsDialog`，改的偏好也同一份
+            （%APPDATA%/MuppetStudio/ui_theme.json + glass_backdrop.json）
+          · 改完 `ui_theme` 会通过 `TH.register(...)` 回调重刷**所有**已注册
+            窗口 —— 整个木偶生效，不是只影响欢迎页。
+          · scope 用 "rig"：那是完整的一套（外观 + 快捷键），
+            视频窗那边用 "video" 只是裁剪显示，偏好是同一份。
+
+        惰性 import：settings_dialog 只依赖 PySide6 + ui_theme + glass_backdrop，
+        不拖 torch / l2d_rig_qt，所以欢迎页调它启动代价很小。
+        """
+        # 欢迎页启动时主模块可能还没 import（l2d_rig_qt 里那个 helper 依赖
+        # 它）。这里直接调 settings_dialog，避免把主模块拖起来。
+        try:
+            import settings_dialog as SD
+        except Exception as e:
+            TOAST.toast_warn(self, "外观设置", "模块加载失败: %s" % e,
+                             duration=5000)
+            return
+        try:
+            SD.open_settings(self.window(), "rig")
+        except Exception as e:
+            TOAST.toast_warn(self, "外观设置", "打开失败: %s" % e,
+                             duration=5000)
 
     # ---------------- 检查更新（task-13，点击才发网络请求，不阻塞启动） ----------------
     def _on_check_update(self):

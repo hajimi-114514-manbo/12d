@@ -371,16 +371,107 @@ class ModelEditorWindow(QWidget):
 
         root.addLayout(top)
 
+        # ---- 三栏：模型列表 | 中心舞台 | 动作列表（v3.8.5）----
+        # 用户 2026-12-06：「给模型编辑做一下动作列表,和中心舞台。
+        # 选择模型后,给出相应的动作列表并将在舞台中显示l2d组装后的模型,
+        # 选择动作后,自动应用舞台」
+        body = QHBoxLayout()
+        body.setSpacing(10)
+
+        # 左：模型卡片（可滚动）
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setMinimumWidth(430)
         self._host = QWidget()
         self._grid = QGridLayout(self._host)
         self._grid.setContentsMargins(0, 4, 0, 4)
         self._grid.setSpacing(10)
         self._grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self._scroll.setWidget(self._host)
-        root.addWidget(self._scroll, 1)
+        body.addWidget(self._scroll, 3)
+
+        # 中：舞台
+        stage_box = QVBoxLayout()
+        stage_box.setSpacing(6)
+        st_title = CaptionLabel("舞台", self)
+        st_title.setStyleSheet("color:%s;" % TH.t("text_dim"))
+        stage_box.addWidget(st_title)
+        self._stage = None
+        with contextlib.suppress(Exception):
+            import model_stage as MS
+            self._stage = MS.ModelStage(self)
+        if self._stage is not None:
+            stage_box.addWidget(self._stage, 1)
+            # v3.8.5：视图是**懒建**的（第一次选模型才有），所以不能在这里
+            # 直接 view().eventReceived.connect(...) —— 那时还是 None。
+            # 用 on_view 回调，视图创建后立刻接信号。
+            def _wire(v):
+                import contextlib as _cl
+                with _cl.suppress(Exception):
+                    v.eventReceived.connect(self._on_stage_event)
+            self._stage.on_view = _wire
+        else:
+            ph = QLabel("舞台模块不可用（model_stage 导入失败）", self)
+            ph.setAlignment(Qt.AlignCenter)
+            stage_box.addWidget(ph, 1)
+        body.addLayout(stage_box, 5)
+
+        # 右：动作 / 表情列表
+        act_box = QVBoxLayout()
+        act_box.setSpacing(6)
+        self._lbl_model = CaptionLabel("未选择模型", self)
+        self._lbl_model.setStyleSheet("color:%s;" % TH.t("text_dim"))
+        act_box.addWidget(self._lbl_model)
+
+        act_hdr = QHBoxLayout()
+        act_hdr.addWidget(BodyLabel("动作", self))
+        self._lbl_act_n = CaptionLabel("", self)
+        self._lbl_act_n.setStyleSheet("color:%s;" % TH.t("text_dim"))
+        act_hdr.addWidget(self._lbl_act_n)
+        act_hdr.addStretch(1)
+        self._btn_stop = PushButton("停止动作", self)
+        self._btn_stop.clicked.connect(self._on_stop_motion)
+        act_hdr.addWidget(self._btn_stop)
+        act_box.addLayout(act_hdr)
+
+        self._act_scroll = QScrollArea(self)
+        self._act_scroll.setWidgetResizable(True)
+        self._act_scroll.setFrameShape(QFrame.NoFrame)
+        self._act_scroll.setMinimumWidth(210)
+        self._act_host = QWidget()
+        self._act_lay = QVBoxLayout(self._act_host)
+        self._act_lay.setContentsMargins(0, 2, 0, 2)
+        self._act_lay.setSpacing(3)
+        self._act_lay.setAlignment(Qt.AlignTop)
+        self._act_scroll.setWidget(self._act_host)
+        act_box.addWidget(self._act_scroll, 3)
+
+        ex_hdr = QHBoxLayout()
+        ex_hdr.addWidget(BodyLabel("表情", self))
+        self._lbl_ex_n = CaptionLabel("", self)
+        self._lbl_ex_n.setStyleSheet("color:%s;" % TH.t("text_dim"))
+        ex_hdr.addWidget(self._lbl_ex_n)
+        ex_hdr.addStretch(1)
+        act_box.addLayout(ex_hdr)
+
+        self._ex_scroll = QScrollArea(self)
+        self._ex_scroll.setWidgetResizable(True)
+        self._ex_scroll.setFrameShape(QFrame.NoFrame)
+        self._ex_host = QWidget()
+        self._ex_lay = QVBoxLayout(self._ex_host)
+        self._ex_lay.setContentsMargins(0, 2, 0, 2)
+        self._ex_lay.setSpacing(3)
+        self._ex_lay.setAlignment(Qt.AlignTop)
+        self._ex_scroll.setWidget(self._ex_host)
+        act_box.addWidget(self._ex_scroll, 2)
+
+        body.addLayout(act_box, 2)
+        root.addLayout(body, 1)
+
+        self._sel_model = None      # 当前选中的模型 entry
+        self._act_btns = {}         # 动作名 -> button（用于高亮当前）
+        self._ex_btns = {}
 
         self.reload_all()
 
@@ -457,6 +548,8 @@ class ModelEditorWindow(QWidget):
     def _card(self, m):
         c = CardWidget(self._host)
         c.setFixedSize(196, 216)
+        c.setCursor(Qt.PointingHandCursor)
+        c.setToolTip("点击选中 -> 中间舞台显示该模型，右侧列出它的动作")
         lay = QVBoxLayout(c)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(4)
@@ -494,7 +587,137 @@ class ModelEditorWindow(QWidget):
         sub = CaptionLabel(sub_txt[:22], c)
         sub.setStyleSheet("color:%s;" % TH.t("text_dim"))
         lay.addWidget(sub)
+
+        # v3.8.5：点击选中 -> 舞台加载 + 动作列表刷新
+        c.mousePressEvent = lambda ev, _m=m, _c=c: self._on_pick_model(
+            _m, _c, ev)
         return c
+
+    # ---- 模型选中 / 动作列表（v3.8.5）----
+    def _on_pick_model(self, m, card, ev=None):
+        """选中一个模型：舞台加载 + 右侧动作/表情列表刷新。"""
+        if ev is not None:
+            with contextlib.suppress(Exception):
+                CardWidget.mousePressEvent(card, ev)
+        self._sel_model = m
+        # 高亮：把选中卡片加个边框（其它恢复默认）
+        for c in self._host.findChildren(CardWidget):
+            with contextlib.suppress(Exception):
+                c.setStyleSheet("")
+        with contextlib.suppress(Exception):
+            card.setStyleSheet(
+                "CardWidget{border:2px solid %s;}" % TH.t("accent"))
+
+        path = ""
+        with contextlib.suppress(Exception):
+            path = CL.model_path(m) or ""
+        name = ""
+        with contextlib.suppress(Exception):
+            name = CL.display_name(m) or ""
+        self._lbl_model.setText(name or os.path.basename(path) or "?")
+
+        # 扫动作 + 表情
+        motions, exprs = [], []
+        with contextlib.suppress(Exception):
+            import model_motions as MM
+            motions = MM.list_motions(path)
+            exprs = MM.list_expressions(path)
+        self._reload_action_list(motions, exprs)
+        self._lbl_act_n.setText("(%d)" % len(motions))
+        self._lbl_ex_n.setText("(%d)" % len(exprs))
+
+        # 舞台加载
+        if self._stage is not None:
+            with contextlib.suppress(Exception):
+                self._stage.set_model(path)
+        if not motions:
+            self._lbl_act_n.setText("(无动作库)")
+
+    def _reload_action_list(self, motions, exprs):
+        """重建右侧动作/表情按钮列表。"""
+        for lay in (self._act_lay, self._ex_lay):
+            while lay.count():
+                it = lay.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.setParent(None)
+                    with contextlib.suppress(Exception):
+                        w.deleteLater()
+        self._act_btns = {}
+        self._ex_btns = {}
+
+        for label, ref in motions:
+            b = PushButton(label, self._act_host)
+            b.setToolTip(ref)
+            b.clicked.connect(lambda _c=False, _r=ref, _l=label:
+                              self._on_pick_motion(_r, _l))
+            self._act_lay.addWidget(b)
+            self._act_btns[ref] = b
+
+        for label, ref in exprs:
+            b = PushButton(label, self._ex_host)
+            b.setToolTip(ref)
+            b.clicked.connect(lambda _c=False, _r=ref:
+                              self._on_pick_expression(_r))
+            self._ex_lay.addWidget(b)
+            self._ex_btns[ref] = b
+
+    def _on_pick_motion(self, ref, label=""):
+        """选中动作 -> 自动应用到舞台。"""
+        if self._stage is None:
+            TOAST.toast_warn(self, "舞台不可用", "无法应用动作", duration=2500)
+            return
+        with contextlib.suppress(Exception):
+            self._stage.mark_ready()
+            self._stage.play_motion(ref)
+        for r, b in self._act_btns.items():
+            with contextlib.suppress(Exception):
+                b.setStyleSheet(
+                    "PushButton{border:1px solid %s;}" % TH.t("accent")
+                    if r == ref else "")
+        TOAST.toast_info(self, "已应用", label or ref, duration=1500)
+
+    def _on_pick_expression(self, ref):
+        if self._stage is None:
+            return
+        with contextlib.suppress(Exception):
+            self._stage.mark_ready()
+            self._stage.set_expression(ref)
+
+    def _on_stage_event(self, js):
+        """舞台页面事件 -> 模型进场判定（v3.8.5）。
+
+        页面 loadModel 成功会发 `{"evt":"ready","data":{"modelId":"stage"}}`。
+        拿到它就说明模型真的进 stage 了，可以让舞台冲刷排队的动作命令。
+        """
+        import json
+        try:
+            e = json.loads(js) if isinstance(js, str) else js
+        except Exception:
+            return
+        if not isinstance(e, dict):
+            return
+        if e.get("evt") == "ready":
+            mid = str((e.get("data") or {}).get("modelId") or "")
+            with contextlib.suppress(Exception):
+                self._stage.mark_ready(mid)
+        elif e.get("evt") == "error":
+            code = str((e.get("data") or {}).get("code") or "")
+            msg = str((e.get("data") or {}).get("msg") or "")
+            if code in ("boot_failed", "no_live2d_sdk", "cmd_failed",
+                        "no_runtime"):
+                TOAST.toast_warn(self, "舞台",
+                                 "%s：%s" % (code, msg[:120]), duration=5000)
+
+    def _on_stop_motion(self):
+        if self._stage is None:
+            return
+        with contextlib.suppress(Exception):
+            self._stage.play_motion("")
+        for b in self._act_btns.values():
+            with contextlib.suppress(Exception):
+                b.setStyleSheet("")
+        TOAST.toast_info(self, "已停止动作", "", duration=1500)
 
     # ---- 动作 ----
     def _on_import(self):
@@ -587,6 +810,18 @@ class ModelEditorWindow(QWidget):
             self._thumb_worker.stop()
             self._thumb_worker.requestInterruption()
             self._thumb_worker.wait(3000)
+        # v3.8.5：**必须释放舞台的 WebEngine**。
+        # 它内部有一个 QWebEngineView + 匿名 profile，占 GPU。
+        # 不释放的话，关掉编辑器后 GPU 上下文还挂着，后续导出会遇到
+        # 资源争用（这正是渲染问题的一个已知来源）。
+        if self._stage is not None:
+            with contextlib.suppress(Exception):
+                self._stage.shutdown()
+            with contextlib.suppress(Exception):
+                self._stage.setParent(None)
+            with contextlib.suppress(Exception):
+                self._stage.deleteLater()
+            self._stage = None
         # 通知外部「这个窗口关了」，让 l2d_rig_qt 的单例引用及时失效。
         # 为什么不用 Qt 的 destroyed 信号：close() 只是隐藏，不销毁 C++ 对象，
         # destroyed 不会触发 —— 那样 l2d_rig_qt._MODEL_EDITOR_WIN 会一直挂着
