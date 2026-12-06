@@ -124,11 +124,16 @@ def _proj_display_name(d, fallback=""):
 
 
 class _TypeCard(QFrame):
-    """项目类型卡片：可选中（蓝框），disabled 卡片置灰不可选。"""
+    """项目类型卡片：可选中（蓝框），disabled 卡片置灰不可选。
+
+    v3.8.5：新增 `badge` 参数 —— 在标题右侧挂一个状态标记
+    （用户要求给「模型编辑」标注「测试功能」）。
+    """
 
     clicked = Signal(str)
 
-    def __init__(self, type_id, title, desc, enabled=True, parent=None):
+    def __init__(self, type_id, title, desc, enabled=True, parent=None,
+                 badge=""):
         super().__init__(parent)
         self.type_id = type_id
         self.enabled = enabled
@@ -138,10 +143,24 @@ class _TypeCard(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(2)
+
+        # 标题行：标题 +（可选）状态标记
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
         t = StrongBodyLabel(title if enabled else title + "（敬请期待）", self)
+        head.addWidget(t)
+        if badge:
+            b = CaptionLabel(badge, self)
+            b.setStyleSheet(
+                "color:%s;background:%s;border-radius:4px;"
+                "padding:1px 7px;" % (TH.t("accent"), TH.t("accent_soft")))
+            head.addWidget(b, 0, Qt.AlignVCenter)
+        head.addStretch(1)
+        lay.addLayout(head)
+
         dsc = CaptionLabel(desc, self)
         dsc.setWordWrap(True)
-        lay.addWidget(t)
         lay.addWidget(dsc)
         if not enabled:
             t.setEnabled(False)
@@ -174,11 +193,17 @@ class _TypeCard(QFrame):
 
 
 class _TypeDialog(MessageBoxBase):
-    """选择项目类型：模型编辑 / 视频编辑。
+    """选择项目类型：视频编辑 / 模型编辑。
 
     v3.8.3：第一张卡片由「图片编辑」（image_edit）改成「模型编辑」
     （model_edit）。旧卡片进去是劈图/绑骨骼工作台，与现在的 Live2D
     素材库是两套东西；模型管理原先只藏在视频工作台素材页里，入口太深。
+
+    v3.8.5（用户：「模型编辑可以放到视频编辑下面了,并标注测试功能」）：
+      · 顺序调换 —— 视频编辑在上（主力功能），模型编辑在下
+      · 模型编辑挂「测试功能」标记 —— 它的动作列表/中心舞台是新增的，
+        动作库目前只有 anon / tsugumi 两个角色有，还在打磨
+      · 默认选中改成 video_edit（主力功能放第一且默认选它更顺）
     """
 
     def __init__(self, parent=None):
@@ -186,13 +211,14 @@ class _TypeDialog(MessageBoxBase):
         self.title_lbl = StrongBodyLabel("选择项目类型", self)
         self.viewLayout.addWidget(self.title_lbl)
         self._cards = []
-        self.chosen = "model_edit"
-        c1 = _TypeCard("model_edit", "模型编辑",
-                       "Live2D 模型素材库：导入模型、管理角色分类、补渲染缩略图",
-                       enabled=True, parent=self)
-        c2 = _TypeCard("video_edit", "视频编辑",
+        self.chosen = "video_edit"
+        c1 = _TypeCard("video_edit", "视频编辑",
                        "多轨时间轴剪辑：图片/视频/音频/木偶动画合成导出",
                        enabled=True, parent=self)
+        c2 = _TypeCard("model_edit", "模型编辑",
+                       "Live2D 模型素材库：导入模型、管理角色分类、"
+                       "补渲染缩略图、动作预览",
+                       enabled=True, parent=self, badge="测试功能")
         for c in (c1, c2):
             c.clicked.connect(self._pick)
             self.viewLayout.addWidget(c)
