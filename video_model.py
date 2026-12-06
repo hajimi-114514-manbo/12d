@@ -87,10 +87,24 @@ MAX_OPTIONS_PER_CHOICE = 6
 LAYOUT_DEFAULT = {"x": 0.5, "y": 0.5, "scale": 1.0, "rot": 0.0}
 _SCALE_MIN, _SCALE_MAX = 0.1, 10.0
 
+# v3.8.3（用户：「建议立绘添加默认 0.85 大小」）：
+# **立绘**新 clip 的默认缩放。为什么不改 LAYOUT_DEFAULT：
+# 那个是图片/视频/背景共用的，改成 0.85 会让所有素材都缩小 15%，
+# 属于误伤。立绘单独给 0.85 是合理的 —— 实测现有片子里立绘全是
+# scale=0.85（3话/4话的全部 FIG clip 都是），说明这是实际使用值，
+# 直接作为新建立绘的默认更贴合手感。
+FIG_LAYOUT_SCALE = 0.85
 
-def default_layout():
-    """新 clip 用的默认 layout（每次新 dict，防共享可变）。"""
-    return dict(LAYOUT_DEFAULT)
+
+def default_layout(figure=False):
+    """新 clip 用的默认 layout（每次新 dict，防共享可变）。
+
+    v3.8.3：新增 `figure` 参数 —— 立绘用 0.85，其余（图片/视频/背景）保持 1.0。
+    """
+    d = dict(LAYOUT_DEFAULT)
+    if figure:
+        d["scale"] = FIG_LAYOUT_SCALE
+    return d
 
 
 def _sanitize_layout(raw):
@@ -544,10 +558,16 @@ def new_source(kind, path, w=0, h=0, fps=0.0, src_dur=0.0):
 
 
 def new_clip(source, start, dur, src_in=0.0, clip_id=None):
+    """新 clip。v3.8.3：**立绘源默认 scale=0.85**（用户要求），
+    图片/视频/背景仍 1.0（满幅）。"""
+    try:
+        kind = str((source or {}).get("kind") or "")
+    except Exception:
+        kind = ""
     return {"id": clip_id or "c1", "source": dict(source),
             "start": round(float(start), 3), "src_in": round(float(src_in), 3),
             "dur": round(float(dur), 3), "speed": 1.0,
-            "layout": default_layout()}
+            "layout": default_layout(figure=(kind == "puppet"))}
 
 
 def next_id(prefix, existing):

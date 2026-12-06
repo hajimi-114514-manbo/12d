@@ -40,8 +40,22 @@ import contextlib
 _V_DIR = os.path.dirname(os.path.abspath(__file__))
 if _V_DIR not in sys.path: sys.path.insert(0, _V_DIR)
 
-# 默认画布：导出侧 1080p 竖构图立绘（由调用方按需指定）
-DEFAULT_SIZE = (1080, 1920)
+# 默认画布：**必须与页面 STAGE_W×STAGE_H 同比例**
+#
+# v3.8.3（用户：「修一下立绘导出时会有边框截断问题」）：
+# 原来是 (1080, 1920) 竖构图，而页面 stage_preview.html 的
+# PIXI 缓冲是 STAGE_W×STAGE_H = 1280×720（16:9）。
+# 视口 9:16 vs 缓冲 16:9 相差 3.16 倍比例 —— WebGL 缓冲被非等比
+# 拉伸后再按容器尺寸 grab，立绘变形且**上下被切**。
+#
+# 实测证据（羽泽鸫 school_winter-2023，改前）：
+#   grab 出来 1024×1024
+#   立绘内容 y 83~1023 —— **距底边 0px**，下边缘 358 个像素非零
+#   -> 脚部被硬切一条
+#
+# 改成 16:9（1280×720 的 1.5 倍 = 1920×1080，保持 16:9 且够清晰）。
+# 舞台坐标仍按 STAGE_W/STAGE_H 归一化，比例一致就不会再变形。
+DEFAULT_SIZE = (1920, 1080)
 
 _RENDERER = None
 _RENDERER_LOCK = threading.Lock()

@@ -1016,6 +1016,22 @@ async function boot() {
       return false;
     }
     app = new window.PIXI.Application({
+      // v3.8.3（用户：「修一下立绘导出时会有边框截断问题」）：
+      //
+      // **这里必须保持 STAGE_W×STAGE_H（1280×720），不能改成容器尺寸。**
+      //
+      // 我一开始试过按容器 clientWidth/Height 建缓冲 —— 那是错的：
+      // 舞台内所有坐标都按 STAGE_W/STAGE_H 归一化
+      // （见 setTransform 里的 `model.x = x * STAGE_W`），
+      // 缓冲一改尺寸，模型就全跑到画面左侧偏外，等于引入了更严重的新 bug。
+      //
+      // 真正的问题在**导出侧的 QWebEngineView 尺寸**：
+      // 它是 DEFAULT_SIZE=(1080,1920) 竖构图，而这里是 16:9 ——
+      // 比例不一致导致 WebGL 缓冲被非等比拉伸，再由 grab 按容器尺寸取图，
+      // 立绘就变形 + 上下被切（实测源图 1024×1024，立绘距底边 0px）。
+      //
+      // 已改为在 l2d_renderer 里按 16:9 设视口（见那边的注释），
+      // 这里不动。
       width: STAGE_W, height: STAGE_H,
       backgroundAlpha: 0, antialias: true, autoStart: true,
       preserveDrawingBuffer: true,               // grab 截图需要
@@ -1070,7 +1086,19 @@ async function boot() {
 function fitOf(model) {
   const mw = model.internalModel && model.internalModel.width ? model.internalModel.width : model.width;
   const mh = model.internalModel && model.internalModel.height ? model.internalModel.height : model.height;
-  return Math.min(STAGE_W / mw, STAGE_H / mh);
+  // v3.8.3（用户：「修一下立绘导出时会有边框截断问题」）：
+  //
+  // 原来直接 `min(STAGE_W/mw, STAGE_H/mh)` —— 让模型**正好顶满**舞台。
+  // 后果：立绘的最低点（脚/裙摆）精确落在 STAGE_H 上，只要有任何
+  // 呼吸/眨眼/物理摆动的向下分量，就会越过底边被裁掉。
+  // 实测（羽泽鸫 school_winter-2023，1024×1024 源图）：
+  //   立绘内容 y 83~1023，**距底边 0 px**，下边缘 358 个像素非零
+  //   —— 导出时脚部被切掉一条。
+  //
+  // 留 4% 余量：模型顶满 96% 的舞台高，上下各留 2%。
+  // 视觉上几乎看不出变小，但脚部不会再被切。
+  const FIT_MARGIN = 0.96;
+  return Math.min(STAGE_W / mw, STAGE_H / mh) * FIT_MARGIN;
 }
 
 function slot(id) {

@@ -453,7 +453,11 @@ def _cmd_figure_add(wb, args):
             args["y"] = 0.7
     x = float(args.get("x"))
     y = float(args.get("y"))
-    scale = float(args.get("scale") if has_scale else 0.6)
+    # v3.8.3（用户：「建议立绘添加默认 0.85 大小」）：
+    # 原来是 0.6 —— 实测现有片子（3话/4话）里立绘全是 0.85，
+    # 说明 0.85 才是实际在用的手感值，0.6 明显偏小。
+    scale = float(args.get("scale") if has_scale else
+                  (V.FIG_LAYOUT_SCALE if kind == "puppet" else 1.0))
     _retire_overlapping(wb, tr, start, dur)
     src = _make_source(kind, path)
     clip = V.new_clip(src, start, dur)
