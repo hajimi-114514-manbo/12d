@@ -4772,7 +4772,7 @@ class VideoWorkbench(QWidget):
                 continue
             clip = V.new_clip(self._src_for(path), 0.0, 10.0)
             lay = clip["layout"]
-            lay["x"], lay["y"], lay["scale"] = x, 0.70, 0.6
+            lay["x"], lay["y"], lay["scale"] = x, 0.70, V.FIG_LAYOUT_SCALE
             V.add_clip(proj, tid, clip)
         proj["dialogue"] = [
             {"t": 0.5, "dur": 3.0, "who": "旁白",
@@ -4832,7 +4832,7 @@ class VideoWorkbench(QWidget):
                 continue
             clip = V.new_clip(self._src_for(os.path.join(fig_dir, fn)), 0.0, 10.0)
             lay = clip["layout"]
-            lay["x"], lay["y"], lay["scale"] = 0.5, 0.70, 0.6
+            lay["x"], lay["y"], lay["scale"] = 0.5, 0.70, V.FIG_LAYOUT_SCALE
             V.add_clip(proj, tid, clip)
             n += 1
             fig_idx += 1

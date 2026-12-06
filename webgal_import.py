@@ -763,7 +763,7 @@ class _Builder:
             lay = dict(self.VM.default_layout())
             lay["x"] = _SLOT_X.get(slot, 0.5) if slot else 0.5
             lay["y"] = 0.7
-            lay["scale"] = 0.6
+            lay["scale"] = self.VM.FIG_LAYOUT_SCALE
             # K1 平移反向：-transform position（中心原点绝对像素）→ x/y。
             # 画布维度优先取导出器侧键 muppet{w,h}（回环精确还原），
             # 无侧键退回本工程画布。

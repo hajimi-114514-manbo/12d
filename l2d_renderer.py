@@ -1160,11 +1160,24 @@ class L2DRenderer(object):
             self._last_ms = (time.time() - t0) * 1000.0
             if img is None or not getattr(img, "size", 0): return None, None
             if not first: return img, None
-            # k=0：把几何框收到立绘实际占用的紧框。余量取 4px：既给发丝/
-            # 呼吸留动量，又贴近定格路径的 2px —— 余量差太多会让两种模式
-            # 的人物尺寸差 1-2%（用户切开关会看到人物忽大忽小）。
+            # k=0：把几何框收到立绘实际占用的紧框。
+            #
+            # v3.8.4（用户 2026-12-06 报「左右手被切，预览正常导出才缺」）：
+            # 原来 margin=4 —— 只给发丝/呼吸留动量。但**手臂动作的摆幅远大于
+            # 4px**：叉腰/前伸时手掌可以外扩十几到几十像素，而 roi 是
+            # 「k=0 定框、整段沿用」，于是后续帧的手被这个框直接切掉，
+            # 边缘呈硬直切口（alpha 从 0 跳到实心值）。
+            #
+            # 改成 margin=24：与 model_box 的默认余量一致（两处对齐，
+            # 不再出现「几何框留 24、紧框留 4」的不一致）。
+            # 代价：立绘区四周多 20px 透明边，但 **_paste_prep 的缩放基准
+            # 来自整图尺寸**，多 20px 会让立绘被缩到 0.95 倍左右 —— 这点
+            # 误差比「手被切」可接受得多。
+            #
+            # 注：完整修法是「逐帧重算框」，但那会让导出不可复现
+            # （框随帧漂移，见 render_animated 的 docstring），所以不用。
             gx, gy, gw, gh = roi
-            box = self._autocrop_box(img, margin=4)
+            box = self._autocrop_box(img, margin=24)
             if box is None: return img, (gx, gy, gw, gh)
             y0, y1, x0, x1 = box
             tx, ty = gx + x0, gy + y0
