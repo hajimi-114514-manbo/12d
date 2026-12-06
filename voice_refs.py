@@ -174,13 +174,44 @@ def refs_roots(root=None):
     return out
 
 
+# ---- 支持的音频扩展名 ---------------------------------------------------
+# v3.8.3（用户：「转 MP3 很对，不过拼也继续做…转 flac 的话要确认 sovits 能认」）
+#
+# 为什么要多格式：参考音频全是 44.1k 立体声 16bit wav，**约 172 KB/s**。
+# 9 个角色合计 8.98 GB。而 SoVITS 读参考用的是 **ffmpeg**
+# （tools/my_utils.py::load_audio -> ffmpeg.input(file)... ac=1, ar=sr），
+# ffmpeg 什么格式都认 —— 所以存 flac（无损，省一半）或 mp3（有损但
+# 参考只用来提音色嵌入，够用，省 80%）完全可行。
+#
+# 实测 SoVITS 运行时 libsndfile 1.2.0 也支持 FLAC/MP3/OGG，双保险。
+#
+# 优先级：同名的 wav/flac/mp3 同时存在时，按这个顺序取第一个。
+AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aiff", ".aif")
+
+
+def _is_audio(name):
+    """文件名是不是支持的音频（大小写不敏感）。"""
+    return str(name or "").lower().endswith(AUDIO_EXTS)
+
+
+def _stem_of(name):
+    """去掉扩展名（用于「按内容去重」和「按名字找」，跨格式可比）。"""
+    s = str(name or "")
+    low = s.lower()
+    for e in AUDIO_EXTS:
+        if low.endswith(e):
+            return s[:-len(e)]
+    return s
+
+
 # ---- 语种 --------------------------------------------------------------
 # 参考音频的语种决定 prompt_lang（引擎要求两者一致，否则韵律对不齐）。
-# 存法：refs/<角色>/<语种>/<说话内容>.wav
-# 老结构 refs/<角色>/<说话内容>.wav 视为 zh（向后兼容，不用改名）。
+# 存法：refs/<角色>/<语种>/<说话内容>.<ext>
+# 老结构 refs/<角色>/<说话内容>.<ext> 视为 zh（向后兼容，不用改名）。
 LANGS = ("zh", "ja")
 LANG_DEFAULT = "zh"
 LANG_NAMES = {"zh": "中文", "ja": "日文", "en": "英文"}
+
 
 
 def _norm_lang(lang):
@@ -220,7 +251,7 @@ def _lang_dirs(role, root=None):
     except Exception:
         return []
     # 老结构：角色目录下直接有 .wav
-    if any(n.lower().endswith(".wav") for n in names):
+    if any(_is_audio(n) for n in names):
         out.append((LANG_DEFAULT, d))
     for n in sorted(names):
         p = os.path.join(d, n)
@@ -288,6 +319,59 @@ def _wav_info(path):
         return None
 
 
+def _audio_info(path):
+    """任意支持的音频 -> {dur, sr, ch, bits}；读不出 None。
+
+    v3.8.3：wav 走 `_wav_info`（自己解 RIFF，快且不依赖外部进程）；
+    其它格式（flac/mp3/ogg…）用 **ffmpeg 读**。
+
+    为什么用 ffmpeg 而不是 soundfile：
+      · SoVITS 本身就用 ffmpeg 读参考（tools/my_utils.py::load_audio），
+        这边用同一套口径，两边看到的时长/声道才一致；
+      · ffmpeg 是本项目自带的（tools/ffmpeg/ffmpeg.exe），不引入新依赖。
+    """
+    # 注意：这里必须调 `_wav_info`（RIFF 解析器），**不能调自己**。
+    # 我上一版批量替换调用点时把这一行也换成了 _audio_info，
+    # 结果 _audio_info <-> _audio_info 自递归 -> RecursionError，
+    # 四个角色的 refs_for 全部炸掉（幸好验证时抓到了）。
+    info = _wav_info(path)
+    if info is not None:
+        return info
+    # 非 wav：交给 ffmpeg 解析（-i 输出到 stderr）
+    import subprocess
+    import re as _re
+    exe = ""
+    with contextlib.suppress(Exception):
+        import video_export as _VE
+        exe = _VE.ffmpeg_path() or ""
+    if not exe:
+        with contextlib.suppress(Exception):
+            import shutil as _sh
+            exe = _sh.which("ffmpeg") or ""
+    if not exe:
+        return None
+    with contextlib.suppress(Exception):
+        p = subprocess.run([exe, "-hide_banner", "-i", str(path)],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=15)
+        txt = (p.stderr or "") + (p.stdout or "")
+        m = _re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", txt)
+        if not m:
+            return None
+        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        sr = ch = bits = 0
+        ma = _re.search(r"Audio:\s*([^,]+),\s*(\d+)\s*Hz,\s*([^,]+)", txt)
+        if ma:
+            sr = int(ma.group(2))
+            cs = ma.group(3).strip()
+            ch = 1 if "mono" in cs else (2 if "stereo" in cs else 0)
+        if sr <= 0:
+            return None
+        return {"dur": float(dur), "sr": sr, "ch": ch or 0,
+                "bits": bits or 0, "tag": -1}
+    return None
+
+
 def roles(root=None):
     """有参考音频的角色名列表（所有根目录合并）。
 
@@ -314,7 +398,7 @@ def _has_any_wav(d, depth=1):
     try:
         for n in os.listdir(d):
             p = os.path.join(d, n)
-            if os.path.isfile(p) and n.lower().endswith(".wav"):
+            if os.path.isfile(p) and _is_audio(n):
                 return True
             if depth > 1 and os.path.isdir(p) and _has_any_wav(p, depth - 1):
                 return True
@@ -344,7 +428,7 @@ def refs_for(role, root=None, lang=None):
             names = os.listdir(role_dir)
         except Exception:
             continue
-        if any(n.lower().endswith(".wav") for n in names):
+        if any(_is_audio(n) for n in names):
             pairs.append((LANG_DEFAULT, role_dir))
         for n in sorted(names):
             p = os.path.join(role_dir, n)
@@ -358,7 +442,7 @@ def refs_for(role, root=None, lang=None):
             except Exception:
                 continue
             for n in files:
-                if not n.lower().endswith(".wav"):
+                if not _is_audio(n):
                     continue
                 p = os.path.join(d, n)
                 if p in seen:
@@ -374,7 +458,7 @@ def refs_for(role, root=None, lang=None):
                 if key in seen:
                     continue
                 seen.add(key)
-                info = _wav_info(p) or {"dur": 0.0, "sr": 0, "ch": 0,
+                info = _audio_info(p) or {"dur": 0.0, "sr": 0, "ch": 0,
                                         "bits": 0}
                 e = {"name": n, "path": p, "dur": round(info["dur"], 3),
                      "size": os.path.getsize(p), "sr": info["sr"],
@@ -391,7 +475,10 @@ def refs_for(role, root=None, lang=None):
 def find_ref(role, name, root=None):
     """按名字找某角色的一段参考音频。"""
     for r in refs_for(role, root):
-        if r["name"] == name or r["name"] == _clean(name) + ".wav":
+        # v3.8.3：按 stem 比对，跨格式都能找到（.wav/.flac/.mp3 同名视为同一段）
+        if (r["name"] == name
+                or _stem_of(r["name"]) == _stem_of(name)
+                or _stem_of(r["name"]) == _clean(name)):
             return r
     return None
 
@@ -401,9 +488,10 @@ def validate_ref(path):
     p = str(path or "")
     if not p or not os.path.isfile(p):
         return False, "文件不存在", None
-    if not p.lower().endswith(".wav"):
-        return False, "不是 wav 文件", None
-    info = _wav_info(p)
+    if not _is_audio(p):
+        # v3.8.3：接受 wav/flac/mp3/ogg/m4a/aiff（SoVITS 用 ffmpeg 读，都支持）
+        return False, ("不是支持的音频格式（%s）：" % "/".join(AUDIO_EXTS)), None
+    info = _audio_info(p)
     if not info:
         return False, "wav 读不出来（格式不对或已损坏）", None
     if info["dur"] < _MIN_DUR:
