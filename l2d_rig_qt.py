@@ -1568,6 +1568,31 @@ _COMFY_PROBE_TTL = 20.0            # 探测结果缓存有效期（秒）
 _COMFY_PROBE_CACHE = {"ok": False, "ts": 0.0}
 
 
+# ---- 拆图功能是否已移除（v3.8.4）----------------------------------------
+# 用户 2026-12-06：「目前来说拆图功能已经没有再用了，可以删，但是还是先
+# 检查一下有没有牵一发动全身的地方」。
+#
+# 检查结论：**真正能安全删的只有 4 个独立文件 + 一个数据目录**
+#   seethrough_local.py(797) / sam_subsplit.py(186) /
+#   comfy_decompose.py(366) / l2d_export.py(644) / see-through/(283 文件)
+#
+# 但 `l2d_rig_core.py` **不能删** —— 名字像拆图，实际是木偶渲染核心：
+#   video_source.py:533  C.load_layers / C.build_rig     -> PuppetSource
+#   video_source.py:867  C.render_frame(rig, t)          -> 每帧渲染
+#   timeline_panel.py:484 C.animation_for                -> 时间轴打帧
+# 删了视频导出全废。这是最容易误伤的地方。
+#
+# 主程序里 67 处拆图代码也**保留未删**（动 6415 行主程序风险太大）。
+# 改为在这里做存在性探测，点了按钮给一句人话，而不是裸的 ModuleNotFoundError。
+def _decompose_removed():
+    """拆图模块是否已从仓库移除。"""
+    try:
+        import importlib.util as _ilu
+        return _ilu.find_spec("seethrough_local") is None
+    except Exception:
+        return False
+
+
 def _probe_comfy_parallel(timeout=1.0):
     """并行探测 3 个 localhost 端口，返回首个可用 base 或 None。
 
@@ -4792,6 +4817,23 @@ class Workbench(AssetMenuMixin, QWidget):
             self.start_decompose(p)
 
     def start_decompose(self, img_path):
+        # v3.8.4（用户：「目前来说拆图功能已经没有再用了，可以删」）：
+        # 拆图相关模块（seethrough_local / sam_subsplit / comfy_decompose /
+        # l2d_export）与 see-through 核心库已从仓库移除。
+        #
+        # 主程序里 67 处拆图代码**故意保留未删**（删除要动 6415 行主程序，
+        # 风险远大于收益）。所以这里加一道前置门：点了按钮给一句人话，
+        # 而不是让用户看到 ModuleNotFoundError 的裸堆栈。
+        #
+        # 注意：**不能整套删掉这段代码**。`_tracks`/图层右键/导出等地方
+        # 仍然引用 OUT_BASE 与相关常量，盲删会连累视频导出。
+        if _decompose_removed():
+            TOAST.toast_warn(
+                self, "拆图功能已移除",
+                "本版本已移除 AI 拆图（SeeThrough / SAM）与 Live2D 导出。\n"
+                "视频制作与立绘渲染不受影响。若仍需要这些功能，"
+                "可回退到 v3.8.3。", duration=6000)
+            return
         if self.busy:
             TOAST.toast_info(self, "正在拆分", "请等待当前任务", duration=1800)
             return
