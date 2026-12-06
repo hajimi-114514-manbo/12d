@@ -397,10 +397,17 @@ class WelcomeWindow(QWidget):
         h_lbl.setStyleSheet("color:%s;" % TH.t("text"))
         head.addWidget(h_lbl)
         head.addSpacing(16)
-        # 类型分段：全部 | 图片工程 | 视频工程
+        # 类型分段：全部 | 视频工程 | 其他
+        #
+        # v3.8.5（用户：「图片工程已经没了」）：原来的「图片工程」标签
+        # 改成「其他」。判定逻辑没变（`_is_video` = 有 video_project.json），
+        # 但**图片工程这个类型本身已经不存在了** —— 拆图/骨骼编辑那套
+        # 随 v3.8.4 移除后，剩余的非视频目录实测全是音频相关
+        # （vocal / vocal_bak_* / vocal_废弃备份_* 等），叫「图片工程」
+        # 会误导用户。
         self._tabs = {}
-        for key, text in (("all", "全部"), ("image", "图片工程"),
-                          ("video", "视频工程")):
+        for key, text in (("all", "全部"), ("video", "视频工程"),
+                          ("other", "其他")):
             tb = TogglePushButton(text, main)
             tb.setChecked(key == "all")
             tb.clicked.connect(lambda _c=False, k=key: self._set_tab(k))
@@ -506,7 +513,9 @@ class WelcomeWindow(QWidget):
         out = []
         for it, vid in self._typed_pool():
             if self._tab == "video" and not vid: continue
-            if self._tab == "image" and vid: continue
+            # v3.8.5：「图片工程」已不存在，非视频的一律归「其他」
+            # （实测那批目录是音频相关的 vocal / vocal_bak_*）。
+            if self._tab == "other" and vid: continue
             if t:
                 nm = _proj_display_name(
                     it["dir"], it.get("name") or "").casefold()
@@ -548,7 +557,9 @@ class WelcomeWindow(QWidget):
             name = _proj_display_name(d, it.get("name") or "")
             cells = [name, _rel_time(_proj_mtime(d)),
                      _human_size(_dir_size(d)),
-                     "视频工程" if vid else "图片工程"]
+                     # v3.8.5：非视频工程不再叫「图片工程」（该类型已移除），
+                     # 实测那批是音频相关的 vocal 目录，统一显示「其他」。
+                     "视频工程" if vid else "其他"]
             for c, txt in enumerate(cells):
                 wi = QTableWidgetItem(txt)
                 wi.setToolTip(d if c == 0 else "")
