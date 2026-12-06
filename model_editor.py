@@ -382,13 +382,16 @@ class ModelEditorWindow(QWidget):
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
-        self._scroll.setMinimumWidth(430)
+        self._scroll.setMinimumWidth(400)
         self._host = QWidget()
         self._grid = QGridLayout(self._host)
         self._grid.setContentsMargins(0, 4, 0, 4)
         self._grid.setSpacing(10)
         self._grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self._scroll.setWidget(self._host)
+        # v3.8.5（用户：「把舞台面板加宽，三栏比例 3:5:2 改成更宽」）：
+        # 3:5:2 -> 3:7:2。舞台内接 16:9 的宽度受**栏宽**限制，
+        # 加宽后内接区从 ~722 变 ~1000，模型能大一圈。
         body.addWidget(self._scroll, 3)
 
         # 中：舞台
@@ -415,7 +418,7 @@ class ModelEditorWindow(QWidget):
             ph = QLabel("舞台模块不可用（model_stage 导入失败）", self)
             ph.setAlignment(Qt.AlignCenter)
             stage_box.addWidget(ph, 1)
-        body.addLayout(stage_box, 5)
+        body.addLayout(stage_box, 7)
 
         # 右：动作 / 表情列表
         act_box = QVBoxLayout()

@@ -281,18 +281,6 @@ class WelcomeWindow(QWidget):
         self.btn_assets.setFixedHeight(38)
         self.btn_assets.clicked.connect(self._on_assets)
         sl.addWidget(self.btn_assets)
-        # v3.8.5（用户：「把外观设置放到欢迎页里」「应用于整个木偶」）：
-        # 欢迎页也要能进外观设置 —— 原来只有主窗口的「编辑 → 设置…」能进，
-        # 但用户开机先看到的是欢迎页，想换主题/自定义背景还得先进工程。
-        #
-        # 复用 `l2d_rig_qt._open_settings_panel`（同一个 SettingsDialog，
-        # 同一份偏好），所以改的东西对**整个木偶**生效，不是只影响欢迎页。
-        self.btn_appearance = PushButton("外观设置", side)
-        self.btn_appearance.setFixedHeight(38)
-        self.btn_appearance.setToolTip(
-            "主题 / 磨砂壁纸 / 自定义背景 —— 与主窗口「编辑 → 设置…」是同一份设置")
-        self.btn_appearance.clicked.connect(self._on_appearance)
-        sl.addWidget(self.btn_appearance)
         sl.addStretch(1)
         tip = CaptionLabel("每种工程最多保留 50 个", side)
         tip.setStyleSheet("color:%s;" % TH.t("text_dim"))
@@ -316,6 +304,26 @@ class WelcomeWindow(QWidget):
         self.btn_update.setToolTip("检查更新")
         self.btn_update.clicked.connect(self._on_check_update)
         upd_row.addWidget(self.btn_update)
+        # v3.8.5（用户：「外观设置可以换成icon放在更新按钮旁边」）：
+        # 从侧栏大按钮改成图标钮，和「检查更新」并排。
+        # 复用 settings_dialog.open_settings() —— 与主窗口「编辑 → 设置…」
+        # 同一个对话框、同一份偏好，改完经 ui_theme 的全局回调链
+        # 重刷所有已注册窗口，所以对**整个木偶**生效。
+        _th_icon = (getattr(FluentIcon, "PALETTE", None)
+                    or getattr(FluentIcon, "CONSTRACT", None)
+                    or getattr(FluentIcon, "SETTING", None))
+        self.btn_appearance = ToolButton(_th_icon, side)
+        self.btn_appearance.setObjectName("btnAppearance")
+        self.btn_appearance.setFixedSize(32, 32)
+        self.btn_appearance.setIconSize(QSize(18, 18))
+        if _th_icon is not None:
+            self.btn_appearance.setIcon(_th_icon)
+        self.btn_appearance.setCursor(Qt.PointingHandCursor)
+        self.btn_appearance.setToolTip(
+            "外观设置：主题 / 磨砂壁纸 / 自定义背景\n"
+            "（与主窗口「编辑 → 设置…」是同一份设置，改动对全程序生效）")
+        self.btn_appearance.clicked.connect(self._on_appearance)
+        upd_row.addWidget(self.btn_appearance)
         self.update_lbl = CaptionLabel("", side)
         self.update_lbl.setStyleSheet("color:%s;" % TH.t("text_dim"))
         self.update_lbl.setWordWrap(False)

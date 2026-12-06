@@ -42,6 +42,71 @@ import ui_theme as TH
 MODEL_ID = "stage"       # 舞台上唯一的槽位名
 
 
+class _AspectBox(QWidget):
+    """把子控件锁进固定宽高比的居中盒子（v3.8.5）。
+
+    **为什么需要**：页面里的舞台是 **1280x720（16:9）**，`fitOf` 按这个
+    比例算模型的 fit。但 QWebEngineView 会铺满父容器 —— 如果父容器是
+    竖高的（实测 1083x1286，比例 0.84），canvas 被非等比拉伸，模型就缩到
+    只占 40% 高度（第一次实机就是这个现象：胸前一块布料 / 人很小）。
+
+    这个盒子按 16:9 算出内接矩形，把 view 放进里面居中，
+    外面留深色底。这样 canvas 的比例与页面内的 STAGE 一致，fit 才对。
+    """
+
+    def __init__(self, ratio=16.0 / 9.0, parent=None):
+        super().__init__(parent)
+        self._ratio = float(ratio) if ratio > 0 else 16.0 / 9.0
+        self._child = None
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(0)
+        self.setStyleSheet("background:#0d0f13;")
+
+    def set_child(self, w):
+        self._child = w
+        self._lay.addWidget(w, 0, Qt.AlignCenter)
+        self._relayout()
+        # 尺寸可能还没落定（父容器刚布局），下一轮事件循环再算一次
+        from PySide6.QtCore import QTimer as _QT
+        _QT.singleShot(0, self._relayout)
+        _QT.singleShot(120, self._relayout)
+
+    def _relayout(self):
+        if self._child is None:
+            return
+        W, H = self.width(), self.height()
+        if W <= 0 or H <= 0:
+            # 还没拿到尺寸：用父容器推一个
+            p = self.parentWidget()
+            if p is not None:
+                W, H = p.width(), p.height()
+        if W <= 0 or H <= 0:
+            return
+        # 内接 16:9 矩形
+        if W / float(H) > self._ratio:
+            h = H
+            w = int(round(h * self._ratio))
+        else:
+            w = W
+            h = int(round(w / self._ratio))
+        self._child.setFixedSize(max(1, w), max(1, h))
+        # 盒子的**有效内容区**也按 16:9 收窄（否则黑边都算进控件里，
+        # 抓图时会被误判成"内容占满"）
+        self._inner = (max(0, (W - w) // 2), max(0, (H - h) // 2), w, h)
+
+    def inner_rect(self):
+        """居中的 16:9 内容矩形 (x, y, w, h)，相对本控件左上。"""
+        r = getattr(self, "_inner", None)
+        if r:
+            return r
+        return (0, 0, self.width(), self.height())
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._relayout()
+
+
 class ModelStage(QWidget):
     """中心舞台：显示 L2D 模型 + 实时应用动作/表情。"""
 
@@ -68,10 +133,12 @@ class ModelStage(QWidget):
             "color:%s;background:transparent;" % TH.t("text_dim"))
         lay.addWidget(self._hint)
 
-        self._host = QWidget(self)
-        self._host.setStyleSheet("background:transparent;")
-        lay.addWidget(self._host, 1)
-        self._host.hide()
+        # v3.8.5：16:9 锁定盒 —— 页面内 STAGE 是 1280x720，view 必须同比例，
+        # 否则 canvas 被非等比拉伸、`fitOf` 算出的模型只占 40% 高度
+        # （第一次实机就是这个现象：人物很小、胸前一块布料）。
+        self._box = _AspectBox(16.0 / 9.0, self)
+        lay.addWidget(self._box, 1)
+        self._box.hide()
 
     # ---------- 内部 ----------
     def _ensure_view(self):
@@ -89,16 +156,12 @@ class ModelStage(QWidget):
                 "模型浏览 / 导入 / 缩略图补全不受影响。")
             return False
         try:
-            v = WP.WebPreviewView(parent=self._host)
+            v = WP.WebPreviewView(parent=self._box)
         except Exception as e:
             self._hint.setText("舞台初始化失败：%r" % (e,))
             return False
-        lay = self._host.layout()
-        if lay is None:
-            lay = QVBoxLayout(self._host)
-            lay.setContentsMargins(0, 0, 0, 0)
-            lay.setSpacing(0)
-        lay.addWidget(v)
+        self._box.set_child(v)
+        self._box.show()
         self._view = v
         # 页面就绪 -> 冲刷排队命令
         with contextlib.suppress(Exception):
@@ -106,7 +169,7 @@ class ModelStage(QWidget):
         with contextlib.suppress(Exception):
             v.start()
         self._started = True
-        self._host.show()
+        self._box.show()
         self._hint.setText("正在装载预览引擎…")
         # v3.8.5：视图是懒建的（第一次 set_model 才有），所以外部**不能**
         # 在 _build 里接 eventReceived —— 那时 view() 还是 None。
@@ -134,6 +197,12 @@ class ModelStage(QWidget):
                 "modelId": MODEL_ID,
                 "modelRef": ref,
                 "poseParams": [],
+            })
+            # 同 set_model：loadModel 后必须跟 setTransform，否则模型按
+            # 原始像素尺寸贴到 (0,0)，舞台只显示局部。
+            self._send("setTransform", {
+                "modelId": MODEL_ID,
+                "x": 0.5, "y": 0.5, "scale": 1.0, "rot": 0.0,
             })
             self._poll_ready(60)
 
@@ -225,6 +294,16 @@ class ModelStage(QWidget):
             "modelId": MODEL_ID,
             "modelRef": ref,
             "poseParams": [],
+        })
+        # v3.8.5 修正（第一次实机跑模型显示成"原始尺寸的局部"）：
+        # **loadModel 之后必须紧跟 setTransform**，否则页面按模型原始像素
+        # 尺寸放在 (0,0)，舞台上只能看到胸前一块布料。
+        # `l2d_renderer._apply_state` 的命令序列就是 loadModel -> setTransform，
+        # 这里对齐它：x/y = 0.5（舞台正中），scale = 1.0（fit 由 fitOf 在
+        # 页面里算，setTransform 的 scale 是**在 fit 之上的倍率**）。
+        self._send("setTransform", {
+            "modelId": MODEL_ID,
+            "x": 0.5, "y": 0.5, "scale": 1.0, "rot": 0.0,
         })
         self._poll_ready(60)
 
