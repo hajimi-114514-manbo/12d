@@ -651,7 +651,7 @@ class WelcomeWindow(QWidget):
                              duration=5000)
             return
         try:
-            SD.open_settings(self.window(), "rig")
+            SD.open_settings(self.window(), "all")      # v3.8.5: 展示全部 scope
         except Exception as e:
             TOAST.toast_warn(self, "外观设置", "打开失败: %s" % e,
                              duration=5000)

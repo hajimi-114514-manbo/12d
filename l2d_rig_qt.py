@@ -3466,7 +3466,8 @@ class Workbench(AssetMenuMixin, QWidget):
 
     def _open_settings_dialog(self):
         """「编辑 → 设置…」入口：快捷键 + 界面主题。"""
-        _open_settings_panel(self, "rig")
+        # v3.8.5：改成 "all" —— 在木偶编辑器里也能改视频工作台的快捷键
+        _open_settings_panel(self, "all")
 
     def _sync_edit_menu_state(self):
         """刷新「编辑」菜单里选区相关项的可用性（PS：没选区时复制/剪切/反选是灰的）。"""
@@ -5435,7 +5436,12 @@ class MainWindow(FluentWindow):
         if wb is not None and getattr(wb, "rig", None) is not None:
             if wb.history.changes != getattr(wb, "_saved_changes", 0):
                 import close_guard as CG
-                choice = CG.decide(self, lambda: True, self._wb_save_for_exit)
+                # v3.8.5：带上对象名（PS 显示文档名那样）
+                _nm = "木偶工程"
+                with contextlib.suppress(Exception):
+                    _nm = os.path.basename(wb.cur_dir or "") or _nm
+                choice = CG.decide(self, lambda: True,
+                                   self._wb_save_for_exit, what=_nm)
                 if choice == "cancel":
                     ev.ignore()
                     return
@@ -5666,9 +5672,12 @@ class FluentShellWindow(AssetMenuMixin, FluentWindow):
                 dirty = False
             if dirty:
                 import close_guard as CG
+                _nm = "视频工程"
+                with contextlib.suppress(Exception):
+                    _nm = os.path.basename(wb.proj_dir or "") or _nm
                 choice = CG.decide(
                     self, lambda: True,
-                    lambda: wb.save_project(ask=True))
+                    lambda: wb.save_project(ask=True), what=_nm)
                 if choice == "cancel":
                     ev.ignore()
                     return
@@ -6059,7 +6068,8 @@ def _build_video_menus(win, wb, set_proj):
     me.addAction(a_redo)
     me.addSeparator()
     me.addAction(Action(FluentIcon.SETTING, "设置…",
-                        triggered=lambda: _open_settings_panel(win, "video")))
+                        # v3.8.5："video" -> "all"（视频窗里也能改木偶的键位，两边不再割裂）
+                        triggered=lambda: _open_settings_panel(win, "all")))
     eb.setMenu(me)
     eb.setFixedHeight(28)
 

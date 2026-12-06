@@ -119,11 +119,23 @@ class _KeyButton(PushButton):
 
 
 class SettingsDialog(MessageBoxBase):
-    """设置面板：快捷键 / 外观。"""
+    """设置面板：快捷键 / 外观。
+
+    v3.8.5（用户：「设置只有完成没有返回，可以把视频编辑的设置整个搬过来，
+    允许在外面设置视频快捷键」）：
+
+      · 底部加「返回」按钮（原来只有「完成」，`hideCancelButton()` 把取消
+        藏了 —— 用户没法退出去，只能点遮罩）
+      · 快捷键页默认展示**所有窗口**的键位（scope=None），不再只显示当前
+        窗口那一套。这样在欢迎页/主窗口里就能改视频工作台的快捷键。
+        分 scope 分组显示（组标题用 `SP.SCOPE_LABELS`）。
+    """
 
     def __init__(self, parent, scope="rig"):
         super().__init__(parent)
+        # scope="all" 表示展示全部 scope；其它值只显示那一套（旧行为保留）
         self.scope = scope
+        self._all_scopes = (str(scope).strip().lower() in ("all", "", "none"))
         self._key_buttons = []        # [(ShortcutItem, _KeyButton)]
         self.widget.setMinimumWidth(680)
 
@@ -150,9 +162,13 @@ class SettingsDialog(MessageBoxBase):
         self.seg.setCurrentItem("keys")
         self.seg.currentItemChanged.connect(self._on_seg_changed)
 
-        # ---- 底部按钮：完成（取消按钮隐藏，点遮罩即关闭）----
+        # ---- 底部按钮：完成 + 返回 ----
+        # v3.8.5：原来只有「完成」且 `hideCancelButton()` 藏掉了取消，
+        # 用户唯一的退出方式点遮罩 —— 不好发现。现在显式给「返回」。
         self.yesButton.setText("完成")
-        self.hideCancelButton()
+        with contextlib.suppress(Exception):
+            self.cancelButton.setText("返回")
+            self.cancelButton.show()
 
     # ---------- 快捷键页 ----------
     def _build_keys_page(self):
@@ -171,14 +187,24 @@ class SettingsDialog(MessageBoxBase):
         ilay.setContentsMargins(2, 2, 10, 2)
         ilay.setSpacing(4)
 
-        items = SP.REGISTRY.items(self.scope)
+        # v3.8.5：scope="all" 时展示**所有窗口**的键位（按 scope 分组），
+        # 这样在欢迎页/主窗口里就能改视频工作台的快捷键。
+        items = (SP.REGISTRY.items(None) if self._all_scopes
+                 else SP.REGISTRY.items(self.scope))
         if not items:
             ilay.addWidget(CaptionLabel("当前窗口没有可改键位的快捷键。"))
-        last_group = None
+        last_key = None
         for it in items:
-            if it.group != last_group:
-                last_group = it.group
-                cap = CaptionLabel(last_group)
+            # 分组键：全部模式按 (scope, group) 分，单 scope 模式按 group 分
+            gkey = (it.scope, it.group) if self._all_scopes else it.group
+            if gkey != last_key:
+                last_key = gkey
+                if self._all_scopes:
+                    # scope 标题 + 该 scope 内的分组名
+                    scope_cn = SP.SCOPE_LABELS.get(it.scope, it.scope)
+                    cap = CaptionLabel("%s · %s" % (scope_cn, it.group))
+                else:
+                    cap = CaptionLabel(it.group)
                 cap.setStyleSheet(
                     "color:%s;font-size:11px;background:transparent;"
                     "padding-top:6px;" % TH.t("text_dim"))
@@ -188,7 +214,9 @@ class SettingsDialog(MessageBoxBase):
             rl.setContentsMargins(4, 2, 4, 2)
             rl.setSpacing(8)
             rl.addWidget(BodyLabel(it.label, row), 1)
-            btn = _KeyButton(SP.REGISTRY.key_of(self.scope, it.sid), row)
+            # **必须用 it.scope**：全部模式下每项属于各自 scope，
+            # 传 self.scope("all") 会让 key_of/set_key 找不到条目。
+            btn = _KeyButton(SP.REGISTRY.key_of(it.scope, it.sid), row)
             btn.captured.connect(
                 lambda seq, _it=it: self._on_key_captured(_it, seq))
             rl.addWidget(btn, 0, Qt.AlignRight)
@@ -214,7 +242,8 @@ class SettingsDialog(MessageBoxBase):
         return page
 
     def _on_key_captured(self, item, seq):
-        ok, msg = SP.REGISTRY.set_key(self.scope, item.sid, seq)
+        # v3.8.5：用 item 自己的 scope（全部模式下每项属于各自 scope）
+        ok, msg = SP.REGISTRY.set_key(item.scope, item.sid, seq)
         if not ok:
             InfoBar.warning(
                 "键位冲突",
@@ -230,12 +259,20 @@ class SettingsDialog(MessageBoxBase):
     def _sync_key_texts(self):
         for it, btn in self._key_buttons:
             if not getattr(btn, "_capturing", False):
-                btn.setText(SP.REGISTRY.key_of(self.scope, it.sid))
+                btn.setText(SP.REGISTRY.key_of(it.scope, it.sid))
 
     def _on_reset(self):
-        SP.REGISTRY.reset(self.scope)
+        # v3.8.5：全部模式下要恢复**所有** scope，单 scope 模式恢复那一个
+        if self._all_scopes:
+            scopes = sorted({it.scope for it, _b in self._key_buttons})
+            for sc in scopes:
+                SP.REGISTRY.reset(sc)
+            msg = "全部窗口的快捷键已回到默认值（%d 组）。" % len(scopes)
+        else:
+            SP.REGISTRY.reset(self.scope)
+            msg = "本窗口的快捷键已全部回到默认值。"
         self._sync_key_texts()
-        InfoBar.success("已恢复默认", "本窗口的快捷键已全部回到默认值。",
+        InfoBar.success("已恢复默认", msg,
                         parent=self, position=InfoBarPosition.TOP,
                         duration=2000)
 
