@@ -160,6 +160,28 @@ def clear_lip_readback():
 # 真正的提速点在别处：编码档可选（avc1 快 42%）与合成侧缓存。
 
 
+# v3.8.4（用户 2026-12-06：「立绘是会运动的,动起来就容易被裁」）：
+# 动图 roi 的留白。**必须覆盖整段动作的最大摆幅** —— 因为 roi 是
+# 「k=0 定框、整段沿用」（为保证导出逐位可复现，不能逐帧重算框）。
+#
+# 实测（grab 整张 canvas 逐帧量像素范围，对照 k=0 帧）：
+#   爱音   anon/nf01          左+0  右+6  上+1  下+0
+#   爱音   anon/surprised01   左+36 右+30 上+1  下+0
+#   爱音   anon/smile01       左+44 右+7  上+4  下+0
+#   爱音   anon/shame01       左+0  右+0  上+6  下+0
+#   羽泽  tsugumi/serious     左+16 右+15 上+2  下+0
+#   羽泽  tsugumi/surprised   左+38 右+15 上+14 下+0
+#   羽泽  tsugumi/smile       左+71 右+85 上+17 下+0
+#
+# 最大 85px。原来用 24（只够发丝/呼吸）-> 动作一展开就切。
+# 取 96：85 的上限 + 11 余量（覆盖未测过的模型/动作）。
+#
+# 代价：立绘区四周多 ~72px 透明边，成片里人物略小
+# （_paste_prep 的缩放基准来自整图尺寸，多 144px 见方约缩 3~4%）。
+# 若要补偿，把 FIG_LAYOUT_SCALE 从 0.85 往上调。
+ROI_MARGIN = 96
+
+
 class L2DRenderer(object):
     """离屏逐帧渲染 Carnism2 立绘。线程安全（内部串行化）。"""
 
@@ -1047,10 +1069,29 @@ class L2DRenderer(object):
                 # 两道框：几何框（与时序无关，用来抓 k=0）→ 从 k=0 的
                 # alpha 收出**紧框**（与定格模式的裁剪语义一致，人物不会
                 # 因为留白变多而缩水）。之后整段沿用这个紧框。
-                geo = self.model_box(mid)
+                #
+                # v3.8.4（用户 2026-12-06：「立绘是会运动的,动起来就容易被裁」）：
+                # margin 必须覆盖**整段动作的摆幅**，因为 roi 是
+                # 「k=0 定框、整段沿用」—— 后续帧的手臂/头发超出这个框
+                # 就被硬切。
+                #
+                # 实测（grab 整张 canvas 逐帧量像素范围，对照 k=0）：
+                #   爱音   anon/nf01         左+0  右+6  上+1  下+0
+                #   爱音   anon/surprised01  左+36 右+30 上+1  下+0
+                #   爱音   anon/smile01      左+44 右+7  上+4  下+0
+                #   羽泽  tsugumi/serious   左+16 右+15 上+2  下+0
+                #   羽泽  tsugumi/surprised 左+38 右+15 上+14 下+0
+                #   羽泽  tsugumi/smile     左+71 右+85 上+17 下+0
+                #   => 最大超 85px，而当时 margin 只有 24 -> 必切
+                #
+                # ROI_MARGIN = 96：留 11px 余量覆盖 85 的上限。
+                # 代价：立绘区四周多 ~72px 透明边，成片里人物略小
+                # （_paste_prep 的缩放基准来自整图尺寸）。这个代价
+                # 换「动作不被切」，值得。
+                geo = self.model_box(mid, margin=ROI_MARGIN)
                 if geo is None:
                     full = self._grab_ready(None)   # 老缓存页没这两个函数
-                    box = self._autocrop_box(full, margin=24) if full else None
+                    box = self._autocrop_box(full, margin=ROI_MARGIN) if full else None
                     if box is None: return None, None
                     y0, y1, x0, x1 = box
                     img = np.ascontiguousarray(full[y0:y1, x0:x1])
@@ -1177,7 +1218,7 @@ class L2DRenderer(object):
             # 注：完整修法是「逐帧重算框」，但那会让导出不可复现
             # （框随帧漂移，见 render_animated 的 docstring），所以不用。
             gx, gy, gw, gh = roi
-            box = self._autocrop_box(img, margin=24)
+            box = self._autocrop_box(img, margin=ROI_MARGIN)
             if box is None: return img, (gx, gy, gw, gh)
             y0, y1, x0, x1 = box
             tx, ty = gx + x0, gy + y0
