@@ -239,17 +239,44 @@ log 和 state，`last_id` 互相覆盖，日志里出现两套不同间隔的「
 
 ---
 
-## 八、当前遗留（截至 2026-12-03 23:30）
+## 八、当前遗留（截至 2026-12-06 11:00）
 
-**待办**
-- 213~267s（3:33~4:27）已有一条验收通过的成品 `s_3m33_4m27.mp4`（1620 帧 / 54.00s / 13.8fps / 多惠完整 / 0 定格）
-- 120~436s 那 316 秒**还没导成功过**（两次卡死，见 5.5）
+### 下一版要做：**产品改名为「木偶制作」**（用户 2026-12-06 明确）
+
+现在界面上到处是「木偶工作室」，要统一改成「木偶制作」。**22 处**：
+
+| 文件 | 行 | 内容 |
+|---|---|---|
+| `l2d_rig_qt.py` | 5129 | `setWindowTitle("木偶工作室 v" + VERSION)` |
+| `l2d_rig_qt.py` | 6199 | 视频窗标题 `"木偶工作室 v%s - %s%s"` |
+| `welcome_window.py` | 242 | 欢迎页窗口标题 |
+| `welcome_window.py` | 339 | 欢迎页大字 `"欢迎使用 木偶工作室"` |
+| `welcome_window.py` | 6 | docstring 里的 ASCII 示意图 |
+| `model_editor.py` | 336 | `setWindowTitle("模型编辑 - 木偶工作室")` |
+| `update_checker.py` | 756 | **exe 名 `木偶工作室.exe`** ← 最要紧，改错会让更新后找不到程序 |
+| `webgal_export.py` | 93/462/940/1014/1120/1231/2612 | 导出产物里的水印/注释/游戏名 |
+| `character_library.py` | 813 | 导入模型时写的 author 注释 |
+| `l2d_export.py` | 408 | 迁移指引标题 |
+| `app_control.py` / `remote_control.py` / `motion_table.py` / `webgal_import.py` | — | docstring 与说明文字 |
+
+**改名注意三件事**：
+
+1. **`update_checker.py` 的 exe 名要和实际构建产物一致**。现在的构建
+   （`dist/重新打包.bat` + `installer.cs`）产出的是 `MuppetStudio-Setup-vX.Y.Z.exe`
+   （英文名，没跟中文名走）。改名时要么只改显示名、保留 exe 英文名，
+   要么两边一起改并同步 `update_checker.py`。**建议前者**（改动面小、
+   不破坏既有更新链路）。
+2. **`version.json` 的 `patches` 中继条目不能删**（删了老客户端链断回落整包）。
+3. 只改**显示层**（窗口标题/欢迎页/水印）风险最低；改 exe 名、安装目录名、
+   AppUserModelID 属于**破坏性变更**，需要另开一版专门做，并考虑老用户升级路径。
+
+### 待办
+
 - 需求池「已知但未做」四项：`voice_synth` 的 cut5 硬编码、`lip.auto` 多句无告警、
   1%~20% 中度降级告警文案、`export.parallel` 的 stop 管不到
-
-**已完成待发版**（代码都在 HEAD，`VERSION` 仍是 3.8.0）
-- 缺陷 7 并发修复 `d2465c1`、`_pump_until` 回归修复 `db1a127`、
-  时间分段导出 + 不含音轨 `7082f12`、取帧预算 `7f793a8`、完成哨兵 `480de60`
+- 「爆脸」竞态已修（`SourceManager` 加锁 + `_FRAME_STATE_LOCK`），但只验证到
+  「workers=1 和 workers=4 结果逐点相同」，**没让剧本创作用他的工程实测确认**
+- 立绘 `FIT_MARGIN = 0.96` 只验证了羽泽鸫一个模型，没穷举 402 个
 
 **不要碰**
 - `templates/webgal/motion_table.json` 及其 `*.bak-*` —— 用户自己的改动，不要 commit
