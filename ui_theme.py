@@ -310,8 +310,13 @@ def _with_alpha(s, alpha):
 
 # 开了磨砂后要跟着变半透明的键（都是"大块面"的底色；
 # 卡片/按钮/文字颜色**不动**，否则可读性会崩）
+# v3.8.5（用户：「桌面背景效果和拖动效果没有应用到欢迎页面」）：
+# 加上欢迎页的两个大块面底色 —— 原来只有工作台/时间轴的键，欢迎页的
+# `#welcomeRoot` / `QFrame#sideBar` 用的是 wel_bg / wel_side，
+# 不在这张表里 -> 开了磨砂它们仍是不透明 -> 壁纸被完全盖住。
 _GLASS_KEYS = ("panel_bg", "tl_bg", "tl_lane", "tl_head",
-               "tl_row_a", "tl_row_b", "card_bg", "row_bg", "canvas_bg")
+               "tl_row_a", "tl_row_b", "card_bg", "row_bg", "canvas_bg",
+               "wel_bg", "wel_side")
 
 
 def palette():

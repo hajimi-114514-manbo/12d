@@ -2557,7 +2557,8 @@ class Workbench(AssetMenuMixin, QWidget):
         pnt = QPainter(self)
         # 壁纸背景是否已安装（_GLASS_BD 在模块级，运行时必然已定义）
         try:
-            _glass = _GLASS_BD[0] is not None
+            # v3.8.5：多窗口 —— 只要**任一**窗口挂上了壁纸，就按磨砂模式画
+            _glass = bool(_GLASS_BD)
         except Exception:
             _glass = False
         # 壁纸可见时的叠加不透明度（越小壁纸越透）。
@@ -5128,7 +5129,9 @@ TH.register(_refresh_styles)
 #     偏好存 %APPDATA%\MuppetStudio\glass_backdrop.json。
 #     也可用 MUPPET_GLASS_BACKDROP=1 强制打开（调试/免配置场景）。
 #   · 拖动窗口时整体淡到 0.5（用户 2026-12-05 指定，0.2 太不明显）
-_GLASS_BD = [None]
+# v3.8.5：从「单槽 list」改成「窗口 id -> 背景层 dict」。
+# 原来只挂第一个窗口，欢迎页（后创建）永远拿不到壁纸。
+_GLASS_BD = {}
 
 
 def _glass_backdrop_enabled():
@@ -5146,20 +5149,44 @@ def _glass_backdrop_enabled():
 
 
 def _install_glass_backdrop(win):
-    """给窗口挂磨砂背景（幂等；失败静默，绝不影响启动）。"""
+    """给窗口挂磨砂背景（幂等；失败静默，绝不影响启动）。
+
+    v3.8.5（用户：「桌面背景效果和拖动效果没有应用到欢迎页面」）：
+
+    **原来的单例判断错了**。`_GLASS_BD[0] is not None` 就 return ——
+    那是「整个进程只挂一个壁纸层」的意思，但木偶里有**多个独立顶层窗口**
+    （欢迎页 / 主窗口 / 视频窗）。结果是：先创建的那个窗口挂上了，
+    后创建的（欢迎页）永远被跳过。
+
+    改法：`_GLASS_BD` 从「单槽」改成「窗口 -> 背景层」的字典，
+    每个窗口各挂一层。**不能用 set 或 list**：窗口关闭后 Qt 会销毁
+    C++ 对象，字典按 id 存会留下悬空引用 —— 所以要按窗口对象本身
+    做 key（Python 侧持有引用，窗口销毁时条目自然失效于下次查询）。
+    """
     if not _glass_backdrop_enabled():
         return None
-    if _GLASS_BD[0] is not None:
-        return _GLASS_BD[0]
     try:
         import glass_backdrop as _GB
     except Exception:
         return None
+    # 每个窗口一份（同一窗口重复调用幂等）
+    d = _GLASS_BD
+    if not isinstance(d, dict):
+        d = {}
+        globals()["_GLASS_BD"] = d
+    key = id(win)
+    had = d.get(key)
+    if had is not None:
+        with contextlib.suppress(Exception):
+            # 窗口可能已被销毁，重建 Python wrapper 后 id 复用 —— 校验一下
+            if had.parent() is win:
+                return had
+        d.pop(key, None)
     try:
         # attach 内部会做四件事：建层 / 压到底 / 延迟清遮挡层 / 挂拖动淡出
         bd = _GB.attach(win)
         _GB.attach_drag_opacity(win)
-        _GLASS_BD[0] = bd
+        d[key] = bd
         return bd
     except Exception:
         return None
@@ -6267,6 +6294,12 @@ def _welcome_gate():
     icon = ICON_ICO if os.path.exists(ICON_ICO) else (
         ICON_PNG if os.path.exists(ICON_PNG) else "")
     wel = WelcomeWindow(items=load_recent(), version=VERSION, icon_path=icon)
+    # v3.8.5（用户：「桌面背景效果和拖动效果没有应用到欢迎页面」）：
+    # 欢迎页原来**从来没挂过磨砂壁纸** —— `_install_glass_backdrop` 只在
+    # MainWindow / 视频窗里调。而它又是用户开机看到的第一个窗口，
+    # 结果就是"主题是深色磨砂、欢迎页却是纯色板"。
+    # 这里补上（函数内部失败静默，不影响启动）。
+    _install_glass_backdrop(wel)
     holder = {}
 
     def _enter(fn):

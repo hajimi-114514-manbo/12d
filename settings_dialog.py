@@ -377,7 +377,9 @@ class SettingsDialog(MessageBoxBase):
                 # 记住实例，切主题时要重刷
                 try:
                     import l2d_rig_qt as _LR
-                    _LR._GLASS_BD[0] = bd
+                    # v3.8.5：_GLASS_BD 改成 dict（窗口 -> 层），多窗口各一份
+                    if isinstance(_LR._GLASS_BD, dict):
+                        _LR._GLASS_BD[id(win)] = bd
                 except Exception:
                     pass
                 InfoBar.success(
@@ -387,8 +389,8 @@ class SettingsDialog(MessageBoxBase):
                 bd = getattr(win, "_glass_backdrop_obj", None)
                 try:
                     import l2d_rig_qt as _LR
-                    bd = _LR._GLASS_BD[0] or bd
-                    _LR._GLASS_BD[0] = None
+                    if isinstance(_LR._GLASS_BD, dict):
+                        bd = _LR._GLASS_BD.pop(id(win), None) or bd
                 except Exception:
                     pass
                 if bd is not None:
@@ -461,12 +463,16 @@ class SettingsDialog(MessageBoxBase):
         """让已挂的 backdrop 重新加载新图。"""
         try:
             import l2d_rig_qt as _LR
-            bd = _LR._GLASS_BD[0]
+            # v3.8.5：dict 里有多个窗口的层，全部重刷（换图后各窗口都要更新）
+            layers = (list(_LR._GLASS_BD.values())
+                      if isinstance(_LR._GLASS_BD, dict)
+                      else [])
         except Exception:
-            bd = None
-        if bd is not None:
-            with contextlib.suppress(Exception):
-                bd.rebuild(force=True)
+            layers = []
+        for bd in layers:
+            if bd is not None:
+                with contextlib.suppress(Exception):
+                    bd.rebuild(force=True)
 
     def _sync_glass_hint(self):
         """刷新那行说明：当前来源是什么、能挑到几张。"""
