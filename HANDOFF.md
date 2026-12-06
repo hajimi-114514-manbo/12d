@@ -241,9 +241,13 @@ log 和 state，`last_id` 互相覆盖，日志里出现两套不同间隔的「
 
 ## 八、当前遗留（截至 2026-12-06 11:00）
 
-### 下一版要做：**产品改名为「木偶制作」**（用户 2026-12-06 明确）
+### 下一版要做：**产品显示名改「木偶制作」**（用户 2026-12-06 明确）
 
-现在界面上到处是「木偶工作室」，要统一改成「木偶制作」。**22 处**：
+**只改显示层**。用户原话：「程序文件名不需要改,英文名没人在意」。
+所以 `MuppetStudio-Setup-vX.Y.Z.exe`、安装目录、AppUserModelID
+**全部保持英文原名不动**，只改用户能看到的界面文字。
+
+要改的 22 处：
 
 | 文件 | 行 | 内容 |
 |---|---|---|
@@ -253,22 +257,17 @@ log 和 state，`last_id` 互相覆盖，日志里出现两套不同间隔的「
 | `welcome_window.py` | 339 | 欢迎页大字 `"欢迎使用 木偶工作室"` |
 | `welcome_window.py` | 6 | docstring 里的 ASCII 示意图 |
 | `model_editor.py` | 336 | `setWindowTitle("模型编辑 - 木偶工作室")` |
-| `update_checker.py` | 756 | **exe 名 `木偶工作室.exe`** ← 最要紧，改错会让更新后找不到程序 |
 | `webgal_export.py` | 93/462/940/1014/1120/1231/2612 | 导出产物里的水印/注释/游戏名 |
 | `character_library.py` | 813 | 导入模型时写的 author 注释 |
 | `l2d_export.py` | 408 | 迁移指引标题 |
 | `app_control.py` / `remote_control.py` / `motion_table.py` / `webgal_import.py` | — | docstring 与说明文字 |
 
-**改名注意三件事**：
+**`update_checker.py:756` 的 `木偶工作室.exe` 不要动** —— 那是更新器找程序用的，
+而真实产物名是 `MuppetStudio-Setup-*.exe`（英文），两者本来就不一致。
+改它反而可能让更新链路找不到程序。
 
-1. **`update_checker.py` 的 exe 名要和实际构建产物一致**。现在的构建
-   （`dist/重新打包.bat` + `installer.cs`）产出的是 `MuppetStudio-Setup-vX.Y.Z.exe`
-   （英文名，没跟中文名走）。改名时要么只改显示名、保留 exe 英文名，
-   要么两边一起改并同步 `update_checker.py`。**建议前者**（改动面小、
-   不破坏既有更新链路）。
-2. **`version.json` 的 `patches` 中继条目不能删**（删了老客户端链断回落整包）。
-3. 只改**显示层**（窗口标题/欢迎页/水印）风险最低；改 exe 名、安装目录名、
-   AppUserModelID 属于**破坏性变更**，需要另开一版专门做，并考虑老用户升级路径。
+**唯一必须守的约束**：`version.json` 的 `patches` 中继条目不能删
+（删了老客户端链式更新会断，回落下载 420MB 整包）。
 
 ### 待办
 

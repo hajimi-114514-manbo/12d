@@ -174,12 +174,42 @@ def save_prefs(**kw):
 
 
 def get_pref_path():
-    """用户选的壁纸来源（图片文件或目录）；没设过返回 ""。"""
+    """用户选的背景图片/目录；没设过返回 ""。"""
     return str(load_prefs().get("path") or "").strip()
 
 
+def is_custom_background():
+    """当前用的是**自定义背景**（而不是桌面壁纸）。
+
+    v3.8.4（用户要求）：自定义背景**不走高斯模糊**，其余表现与桌面壁纸一致。
+
+    判定方式：用户在设置里显式选了图片/目录 -> 自定义；没选 -> 桌面壁纸。
+    这样不需要额外开关 —— 选图这个动作本身就是"我要用自定义背景"的表达。
+    """
+    return bool(get_pref_path())
+
+
+def use_blur():
+    """当前是否该走高斯模糊。
+
+    v3.8.4 规则（三条优先级）：
+      ① 没选自定义图       -> 用桌面壁纸 -> **模糊**（原行为）
+      ② 选了自定义图 + 勾「不使用高斯模糊」 -> **不模糊**（用户要的清晰效果）
+      ③ 选了自定义图 + 没勾             -> 模糊（用户想要"自定义图也走磨砂"）
+
+    偏好里的 noblur 默认 True —— 选了自定义背景就是想要清晰，这是主用途。
+    """
+    if not is_custom_background():
+        return True
+    prefs = load_prefs()
+    return not bool(prefs.get("noblur", True))
+
+
 def set_pref_path(p):
-    """设置壁纸来源并让缓存失效（下次 build 会重建）。"""
+    """设置背景来源并让缓存失效（下次 build 会重建）。
+
+    传空串 = 清除自定义背景，回到桌面壁纸模式。
+    """
     p = str(p or "").strip()
     save_prefs(path=p)
     # 删掉旧缓存，避免用到上一张的图
@@ -247,8 +277,13 @@ def list_images(directory):
         return []
 
 
-def _sig(wp):
-    """缓存签名。**必须含日期** —— Spotlight 复用同一路径换内容（Bonsai 第六节）。"""
+def _sig(wp, blur=True):
+    """缓存签名。**必须含日期** —— Spotlight 复用同一路径换内容（Bonsai 第六节）。
+
+    v3.8.4：加了 `blur` 字段。**必须加** —— 否则同一张图在「桌面壁纸（模糊）」
+    和「自定义背景（不模糊）」两个模式下会互相命中共用同一份缓存，
+    切换后看到的还是旧效果。
+    """
     import time
     try:
         st = os.stat(wp)
@@ -260,6 +295,7 @@ def _sig(wp):
         "date": time.strftime("%Y-%m-%d"),
         "w": TARGET_W, "h": TARGET_H, "sigma": SIGMA,
         "tint": list(TINT), "alpha": TINT_ALPHA, "scale": CAPTURE_SCALE,
+        "blur": bool(blur),
     }
 
 
@@ -270,8 +306,20 @@ def _sig_key(sig):
     return hashlib.sha1(raw.encode("utf8")).hexdigest()[:16]
 
 
-def _render(wp):
-    """壁纸 -> cover-fit -> 模糊 -> 烘 tint。返回 BGR uint8 数组或 None。"""
+def _render(wp, blur=True):
+    """壁纸 -> cover-fit -> [模糊] -> 烘 tint。返回 BGR uint8 数组或 None。
+
+    v3.8.4（用户：「外观设置里可以再给个自定义背景设置，这个自定义背景就不走
+    高斯模糊了，具体表现的话还是和走桌面背景的效果一样」）：
+
+    `blur=False` = 自定义背景模式 —— **跳过高斯模糊**，其余完全一致：
+      · 同样 cover-fit 到 1920x1080
+      · 同样烘 tint（否则亮色图片会盖住界面文字）
+      · 同样按窗口坐标裁剪（GlassBackdrop._source_rect）
+      · 同样走缓存、同样跟随窗口拖动
+
+    所以用户看到的差别只有「清不清楚」——这正是他要的。
+    """
     import cv2
     import numpy as np
     from PIL import Image
@@ -305,30 +353,47 @@ def _render(wp):
     if img.shape[0] != TARGET_H or img.shape[1] != TARGET_W:
         img = cv2.resize(img, (TARGET_W, TARGET_H), interpolation=interp)
 
-    # 先降采样再模糊（sigma 大时省很多时间，视觉等价）
-    small = cv2.resize(img, (max(1, TARGET_W // CAPTURE_SCALE),
-                             max(1, TARGET_H // CAPTURE_SCALE)),
-                       interpolation=cv2.INTER_AREA)
-    small = cv2.GaussianBlur(small, (0, 0), SIGMA / CAPTURE_SCALE)
+    if blur:
+        # 先降采样再模糊（sigma 大时省很多时间，视觉等价）
+        small = cv2.resize(img, (max(1, TARGET_W // CAPTURE_SCALE),
+                                 max(1, TARGET_H // CAPTURE_SCALE)),
+                           interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), SIGMA / CAPTURE_SCALE)
+    else:
+        # 自定义背景：保持全分辨率（清晰），不降采样
+        small = img
 
-    # 烘 tint
+    # 烘 tint（两种模式都要 —— 否则亮色图片会盖住界面文字）
     a = TINT_ALPHA / 255.0
     tint = np.array(TINT[::-1], np.float32)      # RGB -> BGR
     out = (small.astype(np.float32) * (1 - a) + tint * a).clip(0, 255)
     return out.astype(np.uint8)
 
 
-def build(force=False):
-    """构建/复用模糊壁纸。返回 (png_path, ok, msg)。"""
+def build(force=False, blur=None):
+    """构建/复用背景图。返回 (png_path, ok, msg)。
+
+    v3.8.4（用户：「外观里给个自定义背景设置，这个自定义背景就不走高斯模糊，
+    具体表现还是和走桌面背景的效果一样」）：
+
+    `blur=None`  -> 按用户偏好决定（自定义背景 = False，桌面壁纸 = True）
+    `blur=True`  -> 强制模糊（桌面壁纸模式）
+    `blur=False` -> 强制不模糊（自定义背景模式）
+
+    两种模式除了「清不清楚」以外**完全一致**：cover-fit 到 1920x1080、
+    烘同样的 tint、按窗口坐标裁剪、同样的缓存与拖动跟随。
+    """
     cd = _cache_dir()
     if not cd:
         return "", False, "拿不到缓存目录"
 
     wp = wallpaper_path()
     if not wp:
-        return "", False, "拿不到桌面壁纸（纯色桌面/无壁纸）"
+        return "", False, "拿不到背景图（无桌面壁纸且未设自定义背景）"
 
-    sig = _sig(wp)
+    if blur is None:
+        blur = use_blur()
+    sig = _sig(wp, blur)
     key = _sig_key(sig)
     png = os.path.join(cd, "backdrop-%s.png" % key)
     meta = os.path.join(cd, "backdrop-%s.json" % key)
@@ -336,9 +401,9 @@ def build(force=False):
     if not force and os.path.isfile(png) and os.path.isfile(meta):
         return png, True, "缓存命中"
 
-    arr = _render(wp)
+    arr = _render(wp, blur=blur)
     if arr is None:
-        return "", False, "壁纸解码失败: %s" % wp
+        return "", False, "背景图解码失败: %s" % wp
 
     import cv2
     import json

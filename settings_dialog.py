@@ -291,6 +291,24 @@ class SettingsDialog(MessageBoxBase):
         row.addWidget(self.btn_glass_file)
         lay.addLayout(row)
 
+        # ---- 自定义背景（v3.8.4）----
+        # 用户 2026-12-06：「外观设置里面可以再给个自定义背景设置，
+        # 这个自定义背景就不走高斯模糊了，具体表现的话还是和走桌面背景的
+        # 效果一样」
+        #
+        # 所以「选了图」本身就等于「用自定义背景」——不额外加开关。
+        # 区别只有一条：不模糊（保持原图清晰度）。其余（cover-fit、
+        # tint、按窗口坐标裁剪、拖动跟随、缓存）完全一致。
+        self.cb_noblur = CheckBox("自定义背景不使用高斯模糊（保持原图清晰）",
+                                  page)
+        self.cb_noblur.setMinimumHeight(30)
+        self.cb_noblur.setToolTip(
+            "勾选后：选定的图片按原样显示（仅做 cover-fit 与轻微压暗）。\n"
+            "不勾选：与桌面壁纸一致 —— 高斯模糊后再叠深色。")
+        self.cb_noblur.setChecked(bool(_prefs.get("noblur", True)))
+        self.cb_noblur.stateChanged.connect(self._on_glass_toggle)
+        lay.addWidget(self.cb_noblur)
+
         # 一行提示 + 「用默认地址」按钮
         row2 = QHBoxLayout()
         row2.setSpacing(8)
@@ -310,14 +328,37 @@ class SettingsDialog(MessageBoxBase):
 
     # ---------- 磨砂壁纸交互 ----------
     def _on_glass_toggle(self, _state):
-        """勾选/取消：写偏好并立即应用（不用重启）。"""
+        """勾选/取消：写偏好并立即应用（不用重启）。
+
+        v3.8.4：同一个回调也处理「自定义背景不模糊」勾选框。
+        两个勾选框变化都走这里，最后都调 `_apply_glass` 重刷背景图。
+        """
         on = bool(self.cb_glass.isChecked())
         mod = _gb()
         if mod is None:
             return
-        mod.save_prefs(enabled=on)
+        # v3.8.4：noblur 是「自定义背景不模糊」开关，写进偏好
+        noblur = bool(getattr(self, "cb_noblur", None)
+                      and self.cb_noblur.isChecked())
+        mod.save_prefs(enabled=on, noblur=noblur)
         self._apply_glass(on)
         self._sync_glass_hint()
+
+    def _current_blur(self):
+        """当前该不该模糊。
+
+        v3.8.4 规则：
+          · 用户勾了「自定义背景不模糊」**且**选了自定义图片 -> 不模糊
+          · 其余（没选图 = 用桌面壁纸 / 没勾不模糊）-> 走模糊
+        """
+        mod = _gb()
+        if mod is None:
+            return True
+        has_custom = bool((getattr(self, "lbl_glass_path", None)
+                           and self.lbl_glass_path.text().strip()))
+        noblur = bool(getattr(self, "cb_noblur", None)
+                      and self.cb_noblur.isChecked())
+        return not (has_custom and noblur)
 
     def _apply_glass(self, on):
         """运行时启用/禁用壁纸层。
