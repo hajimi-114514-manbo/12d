@@ -2638,18 +2638,57 @@ def _cmd_project_save(wb, args):
 
     v3.7.16：默认**不会**覆盖比内存新的磁盘文件（用户报「project.save 会把
     内存里的旧状态写回磁盘覆盖我的修改」）。要强存传 force=true。
+
+    v3.8.6（DSH 联动反馈的两个 bug）：
+
+    BUG ① `save_as()` 不收参数
+        原来这里写 `wb.save_as(str(args["path"]))`，但 `save_as(self)`
+        只弹对话框、不接受路径 -> `TypeError: save_as() takes 1
+        positional argument but 2 were given`。
+        `save_as` 已改成收 path（给了就不弹框）。
+
+    BUG ② 返回值回的是 `proj_dir` 而不是**实际写入的文件**
+        隔壁实测：`project.save` 返回 `{'dir': '.../projects/5'}`，
+        但真实工程在 `.../projects/5话`。静默写到别处比报错更危险 —
+        调用方无法核对，下次 load 会读到旧文件。
+        现在返回 `{'dir', 'file', 'existed'}`，`file` 是绝对路径，
+        调用方可以直接 `os.path.isfile` 验证。
+
+    BUG ③ `proj_dir` 为空时不该弹对话框
+        `save_project(force=...)` 在 `proj_dir` 为空时会 `getExistingDirectory`
+        —— 联动场景没有用户点框，那不是「保存成功」而是卡住或落到随机目录。
+        这里显式要求 path，缺失就明确报错。
     """
+    want_path = str(args.get("path") or "").strip()
     try:
-        if args.get("path"):
-            wb.save_as(str(args["path"]))
+        if want_path:
+            r = wb.save_as(want_path)
+            # save_as 返回 bool（save_project 的返回）或 None
+            if r is False:
+                return False, "保存失败：写入 %s 未成功" % want_path, None
         else:
+            if not getattr(wb, "proj_dir", None):
+                # 没有工程目录：不能靠弹框（联动场景没人点）
+                return False, ("当前工程还没有目录。请传 path 指定保存目录"
+                               "（例如 projects/5话）。"), None
             ok = wb.save_project(force=bool(args.get("force")))
             if not ok:
                 return False, "保存被拒绝：磁盘文件比内存新（已被外部修改）。" \
                               "确认要覆盖请传 force=true", None
     except Exception as e:
         return False, "保存失败: %s" % e, None
-    return True, "已保存", {"dir": getattr(wb, "proj_dir", None)}
+
+    # ---- 返回**实际落盘路径**，供调用方校验 ----
+    d = getattr(wb, "proj_dir", None) or ""
+    abs_dir = os.path.abspath(d) if d else ""
+    abs_file = os.path.join(abs_dir, "video_project.json") if abs_dir else ""
+    existed = bool(abs_file) and os.path.isfile(abs_file)
+    return True, "已保存", {
+        "dir": abs_dir.replace("\\", "/"),
+        "file": abs_file.replace("\\", "/"),
+        "existed": existed,
+        "size": (os.path.getsize(abs_file) if existed else 0),
+    }
 
 
 def _cmd_history(wb, args):
