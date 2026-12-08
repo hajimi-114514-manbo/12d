@@ -444,15 +444,36 @@ class L2DAnimPump(object):
                 if img is not None:
                     self._bump("ring_hit")
                     return img
-        # v3.8.7：把**请求时刻**的状态一并快照进 job（不能只传 ln + k）。
-        # 队列里可能积压 8 个未来帧，排队期间 lane 会被后续 clip 改写；
-        # 只按 lane 取状态就会用「新动作」渲染「旧 clip 的帧」——见 _Job 注释。
-        job = _Job(ln, k,
-                   motion=ln.motion, expression=ln.expression,
-                   lip=ln.lip, lip_gain=ln.lip_gain, lip_tag=ln.lip_tag)
-        job.dt = dt_ms
-        # 切换权随 job 走：只有这一个请求会让页面发起 FORCE playMotion。
-        job.wants_switch = wants_switch
+            # v3.9.0（GPT 源码审查指出 · 独立的并发正确性问题）：
+            # **_Job 必须在这把锁内构造**。
+            #
+            # 原来 450 行在 `with self._lock:` 块**之外**构造 _Job，逐个读
+            # ln.motion / ln.expression / ln.lip / ln.lip_gain / ln.lip_tag。
+            # 而 with 块一结束锁就释放了 —— 从解锁到读完这几个字段之间的
+            # 任意时刻，另一条工作线程可能正持锁改写 ln（换 clip 换动作），
+            # 于是 _Job 可能拿到**混合状态**：
+            #     motion 来自旧 clip（先读）、expression 来自新 clip（后读）
+            # 渲染出来就是一帧「动作 A + 表情 B」的错配画面。
+            #
+            # 这与 _Job 类注释承诺的「请求时刻状态快照」矛盾（注释说快照，
+            # 实现却是解锁后再读）。现在把这几个字段的读取移进同一把锁，
+            # 与产生它们的写入（上面 384~431 行）保持原子。
+            #
+            # **不改动的东西**（GPT 明确要求）：
+            #   · 请求的帧序（入队顺序仍是调用方到达顺序）
+            #   · 队列调度（仍是 FIFO，无优先级、无超时改写）
+            #   · 取消行为（job.done / _starved 语义不变）
+            # 只把「读 lane 可变字段」这一步挪进已有的锁，锁的持有范围因此
+            # 变长了几微秒（5 个属性读取），不影响并发度。
+            job = _Job(ln, k,
+                       motion=ln.motion, expression=ln.expression,
+                       lip=ln.lip, lip_gain=ln.lip_gain,
+                       lip_tag=ln.lip_tag)
+            job.dt = dt_ms
+            # 切换权随 job 走：只有这一个请求会让页面发起 FORCE playMotion。
+            # wants_switch 是上面锁内就取走的局部量，这里只是赋给 job。
+            job.wants_switch = wants_switch
+        # 入队放在锁外：queue.put 自身线程安全，没必要占着 lane 锁做 IO。
         self._bump("requests")
         self._q.put(job)
         # **饥饿检测**（真死锁场景）：导出 worker 若在 GUI 主线程里被同步

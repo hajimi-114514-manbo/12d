@@ -59,6 +59,189 @@ HOST_PAGE = "stage_preview.html"
 STAGE_BASE = "muppet://stage"
 STAGE_W, STAGE_H = 1280, 720          # 页面逻辑舞台（WebGAL 原生 16:9）
 
+
+# ======================= muppet:// 请求生命周期日志（诊断用）=======================
+#
+# v3.9.0：为排查「导出随机死锁」加的**纯插桩**（不改任何逻辑/时序/返回值）。
+#
+# 为什么需要它（GPT 源码审查的建议）：
+#   py-spy 抓到的栈顶是 `_SchemeHandler._on_request` 的 `job.reply()` 那一行，
+#   但**这只是采样瞬间**。要判定"是不是 reply 卡住"，必须知道：
+#       REPLY_ENTER 有没有配对的 REPLY_EXIT
+#   只有这样才能把问题收敛到 reply 内部、或其同步调用链。
+#
+# 三件事必须一起记（否则会误判）：
+#   ① request_id     —— 同一请求的多个事件要串起来
+#   ② threading.get_ident() —— Python 线程身份
+#   ③ QThread.currentThreadId() —— **Qt 线程身份**（OS TID）
+#   二者可能不一致（Python 线程是 Qt 线程的子集/代理），GPT 特别强调
+#   "不能仅凭 Python 线程名称判断 Qt 线程归属"。
+#
+# 性能纪律（导出逐帧调用，绝不能拖慢）：
+#   · 只往内存 deque 追加字典，**不做同步磁盘 IO**
+#   · 攒够 _SCHEME_LOG_FLUSH_EVERY 条才落盘一次
+#   · 默认**关闭**（环境变量 MUPPET_SCHEME_LOG 未设时 _scheme_log 立即 return）
+#     所以正常导出零开销：一次 env 查表 + 一次 bool 判断
+#
+# 开启方式：
+#     set MUPPET_SCHEME_LOG=1
+#     set MUPPET_SCHEME_LOG=D:\scripts\temp\scheme.log     （自定义路径）
+#   dump 时机：缓冲满 / 进程退出（atexit）/ 显式调 dump_scheme_log()
+SCHEME_LOG_PATH_DEFAULT = os.path.join(
+    os.environ.get("TEMP") or ".", "muppet_scheme_requests.log")
+_SCHEME_LOG_FLUSH_EVERY = 256
+_SCHEME_LOG_MAX = 50000               # deque 上限，防无限增长
+
+
+def _scheme_log_enabled():
+    """是否开启 scheme 日志（每次调用只查一次环境变量，很便宜）。"""
+    v = os.environ.get("MUPPET_SCHEME_LOG", "")
+    return bool(str(v).strip())
+
+
+def _scheme_log_path():
+    v = str(os.environ.get("MUPPET_SCHEME_LOG", "")).strip()
+    if v and v.lower() not in ("1", "true", "yes", "on"):
+        return v
+    return SCHEME_LOG_PATH_DEFAULT
+
+
+def _qt_thread_id():
+    """当前 Qt 线程的标识；取不到返回 -1（**不能抛**，它在请求热路径上）。
+
+    v3.9.0 实测修正：**PySide6 没有 `QThread.currentThreadId()`**（Qt C++ 有，
+    但 PySide6 未绑定该静态方法，调用会 AttributeError）。
+    改用两个更可靠的信息：
+
+      · `threading.get_native_id()` —— **OS 原生 TID**，这才是真正的线程身份
+        （`get_ident()` 是 Python 自己的编号，和 OS TID 不是一回事）
+      · `QThread.currentThread().isMainThread()` —— 是否 GUI 主线程
+
+    GPT 强调「不能仅凭 Python 线程名称判断 Qt 线程归属」，所以这两条都要。
+    """
+    try:
+        import threading
+        return int(threading.get_native_id())
+    except Exception:
+        return -1
+
+
+def _qt_is_main_thread():
+    """当前是否 Qt 的 GUI 主线程；取不到返回 None（未知）。"""
+    try:
+        from PySide6.QtCore import QThread
+        return bool(QThread.currentThread().isMainThread())
+    except Exception:
+        return None
+
+
+class _SchemeLog(object):
+    """按请求记录生命周期事件，攒批落盘。
+
+    **线程安全**：handler 可能在 Qt 的 IO 线程被调用，而 dump 可能来自主线程
+    或 atexit，所以内部用一把锁保护 deque 与写文件。
+    """
+
+    def __init__(self):
+        import threading
+        self._lock = threading.Lock()
+        self._buf = []                 # list[dict]
+        self._seq = 0
+        self._dropped = 0
+        self._flushes = 0
+        self._path = ""
+        self._fh = None
+
+    # ---- 记录一条 ----
+    def add(self, event, **fields):
+        if not _scheme_log_enabled():
+            return
+        try:
+            import threading
+            rec = {
+                "t": round(time.time(), 6),
+                "mono": round(time.monotonic(), 6),
+                "evt": event,
+                "pid": os.getpid(),
+                "py_tid": threading.get_ident(),
+                "os_tid": _qt_thread_id(),
+                "qt_main": _qt_is_main_thread(),
+            }
+            rec.update(fields)
+            with self._lock:
+                self._seq += 1
+                rec["seq"] = self._seq
+                if len(self._buf) >= _SCHEME_LOG_MAX:
+                    self._dropped += 1
+                    return
+                self._buf.append(rec)
+                need = len(self._buf) >= _SCHEME_LOG_FLUSH_EVERY
+            if need:
+                self.flush()
+        except Exception:
+            # 日志绝不能让请求失败
+            pass
+
+    # ---- 落盘 ----
+    def flush(self):
+        if not _scheme_log_enabled():
+            return 0
+        with self._lock:
+            if not self._buf:
+                return 0
+            rows, self._buf = self._buf, []
+            path = _scheme_log_path()
+        n = len(rows)
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "a", encoding="utf8") as f:
+                for r in rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with self._lock:
+                self._flushes += 1
+        except Exception:
+            # 写不进去就把数据放回去（尽量不丢），但不抛
+            with self._lock:
+                self._buf = rows + self._buf
+            return 0
+        return n
+
+    def stats(self):
+        with self._lock:
+            return {"pending": len(self._buf), "seq": self._seq,
+                    "dropped": self._dropped, "flushes": self._flushes,
+                    "path": _scheme_log_path()}
+
+
+_scheme_logger = _SchemeLog()
+
+
+def _scheme_log(event, **fields):
+    """模块级便捷入口（关掉时几乎零成本）。"""
+    _scheme_logger.add(event, **fields)
+
+
+def dump_scheme_log():
+    """显式落盘（诊断脚本/测试用）。返回写入条数。"""
+    return _scheme_logger.flush()
+
+
+def scheme_log_stats():
+    return _scheme_logger.stats()
+
+
+def _scheme_log_atexit():
+    """进程退出兜底落盘（死锁被 kill 时不会执行，但正常退出能保住尾巴）。"""
+    try:
+        if _scheme_log_enabled():
+            _scheme_logger.flush()
+    except Exception:
+        pass
+
+
+import atexit as _atexit                                    # noqa: E402
+_atexit.register(_scheme_log_atexit)
+
 _MIME = {
     ".html": b"text/html; charset=utf-8",
     ".js": b"application/javascript; charset=utf-8",
@@ -244,24 +427,86 @@ if HAS_WEBENGINE:
 
         def requestStarted(self, job):
             """PySide6 把 C++ 虚函数 requestReply 暴露为可重写的
-            requestStarted（实测：非信号，override 才生效）。"""
-            self._on_request(job)
+            requestStarted（实测：非信号，override 才生效）。
 
-        def _on_request(self, job):
+            v3.9.0：这里只记 REQUEST_START（含 PID / Python 线程 / **Qt 线程**）。
+            真正的 resolve/read/reply 计时在 _on_request 里，因为要带 request_id。
+            """
+            rid = None
+            if _scheme_log_enabled():
+                try:
+                    rid = "r%d" % id(job)
+                    _scheme_log(
+                        "REQUEST_START", rid=rid,
+                        url=str(job.requestUrl().toString()),
+                        method=bytes(job.requestMethod() or b"").decode(
+                            "ascii", "replace"))
+                except Exception:
+                    rid = None
+            self._on_request(job, rid)
+
+        def _on_request(self, job, rid=None):
+            """处理一个 muppet:// 请求。
+
+            v3.9.0 插桩点（GPT 建议的 6 个位置全都要，缺一个就无法定位）：
+                RESOLVE_BEGIN / RESOLVE_END   路径解析耗时
+                READ_BEGIN / READ_END         文件读取大小与耗时
+                REPLY_ENTER / REPLY_EXIT      **最关键**：有 ENTER 无 EXIT = 卡在 reply
+                JOB_DESTROYED                 请求生命周期真正结束
+                REQUEST_FAILED                走 fail() 的分支
+            每一条都带 py_tid + qt_tid，用于判断是否在 GUI 主线程。
+            """
+            log_on = _scheme_log_enabled() and rid is not None
+            t_req = time.monotonic() if log_on else 0.0
+
+            if log_on:
+                _scheme_log("RESOLVE_BEGIN", rid=rid)
+            t0 = time.monotonic() if log_on else 0.0
             path, ok = self._view.resolve(job.requestUrl())
+            if log_on:
+                _scheme_log("RESOLVE_END", rid=rid, ok=bool(ok), path=str(path),
+                            ms=round((time.monotonic() - t0) * 1000.0, 3))
             if not ok:
                 self._view.blocked_count += 1
+                if log_on:
+                    _scheme_log("REQUEST_FAILED", rid=rid, why="resolve")
                 job.fail(QWebEngineUrlRequestJob.Error.RequestFailed)
                 return
+
+            if log_on:
+                _scheme_log("READ_BEGIN", rid=rid)
+            t0 = time.monotonic() if log_on else 0.0
             data, mime = self._view.read_asset(path)
+            if log_on:
+                _scheme_log("READ_END", rid=rid,
+                            nbytes=(len(data) if data is not None else -1),
+                            mime=bytes(mime or b"").decode("ascii", "replace"),
+                            ms=round((time.monotonic() - t0) * 1000.0, 3))
             if data is None:
                 self._view.blocked_count += 1
+                if log_on:
+                    _scheme_log("REQUEST_FAILED", rid=rid, why="read_asset")
                 job.fail(QWebEngineUrlRequestJob.Error.RequestFailed)
                 return
+
             buf = QBuffer(job)
             buf.setData(QByteArray(data))
             buf.open(QIODevice.ReadOnly)
+            if log_on:
+                _scheme_log("REPLY_ENTER", rid=rid, nbytes=len(data))
+                t0 = time.monotonic()
             job.reply(mime, buf)
+            if log_on:
+                _scheme_log("REPLY_EXIT", rid=rid,
+                            ms=round((time.monotonic() - t0) * 1000.0, 3),
+                            total_ms=round((time.monotonic() - t_req) * 1000.0, 3))
+                # 生命周期终点：job 被销毁时再记一条（异步，可能晚于 Exit）
+                try:
+                    def _on_destroyed(_o=None, _rid=rid):
+                        _scheme_log("JOB_DESTROYED", rid=_rid)
+                    job.destroyed.connect(_on_destroyed)
+                except Exception:
+                    pass
 
     class _Page(QWebEnginePage):
         """内部页：转发 JS console（诊断链路；测试排障靠它）。"""
