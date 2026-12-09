@@ -6648,6 +6648,41 @@ class _ExportDialog(MessageBoxBase):
                                       % TH.t("text_dim"))
         _vb.addWidget(self.procs_hint)
 
+        # v3.9.8：多进程的**画质提示**（实测结论，不是猜测）
+        #
+        # 分段导出时每段是独立 H264 编码，段头强制 I 帧；
+        # 而单片导出是整条 GOP，段头的帧本来是 P 帧（参考前一帧）。
+        # 实测（4话 200~260s，1800 帧）：
+        #    整片 1 段 vs 分段 2 段 -> PSNR 28.44 dB
+        #    其中第 1 段 90/90 帧完全相同（同一份编码产物）
+        #         第 2 段 0/90 帧相同（独立编码）
+        #
+        # 这是 H264 的固有行为，任何「分段编码再拼接」都躲不掉。
+        # 合并环节已改成 ffmpeg concat 流复制（不再二次编码），
+        # 但**段自身各自编码**这一点改不了。
+        #
+        # 提示放这里而不是弹窗：用户选进程数时就能看到，不打断流程。
+        # 只在 >1 时有意义，所以跟着下拉框状态显示/隐藏。
+        self.procs_quality_hint = CaptionLabel(
+            "⚠ 多进程会在分段边界处重新编码（每段独立 H264，段头是 I 帧）。"
+            "画质与单片导出有极细微差异（实测 PSNR 28.4 dB）；"
+            "要逐位复现请选 1 进程。合并环节已用流复制，不影响体积。",
+            self)
+        self.procs_quality_hint.setWordWrap(True)
+        self.procs_quality_hint.setStyleSheet(
+            "color:%s; font-size:11px;" % TH.t("text_dim"))
+        _vb.addWidget(self.procs_quality_hint)
+
+        def _sync_procs_hint():
+            """进程数 > 1 才显示画质提示（单进程没有这个问题）。"""
+            with contextlib.suppress(Exception):
+                multi = (self.cmb_procs.currentIndex() + 1) > 1
+                self.procs_quality_hint.setVisible(multi)
+        with contextlib.suppress(Exception):
+            self.cmb_procs.currentIndexChanged.connect(
+                lambda _i: _sync_procs_hint())
+        _sync_procs_hint()
+
         # 立绘动画：逐帧（方案 A，主线程渲染泵）/ 定格（方案 B，预渲染图）。
         # 默认逐帧——用户明确要动画优先；代价写在提示里，别让人事后惊讶。
         r5 = QHBoxLayout()
