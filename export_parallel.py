@@ -88,6 +88,15 @@ import time
 
 import export_segments as SE
 
+# v3.9.7 编码前 RGB 哈希开关（GPT 验收实验用；未设则零开销）
+_RGBHASH_PATH = os.environ.get("MUPPET_SEG_RGBHASH") or ""
+_RGBHASH_ON = bool(_RGBHASH_PATH)
+try:
+    _RGBHASH_STEP = max(1, int(os.environ.get("MUPPET_SEG_RGBHASH_STEP")
+                               or 30))
+except (TypeError, ValueError):
+    _RGBHASH_STEP = 30
+
 # 子进程冷启动（QWebEngine + runtime boot）实测 1~3 秒。
 # 段太短会让启动开销占比过高，所以给个下限。
 MIN_SEG_SEC_PARALLEL = 60.0
@@ -115,6 +124,7 @@ _CHILD_SRC = r'''
     workers     合成线程数
     seg_dir     段目录（manifest 所在）
 """
+import hashlib
 import json
 import os
 import sys
@@ -137,6 +147,17 @@ app = QApplication.instance() or QApplication([])
 import video_export as VE
 import video_model as V
 import export_segments as SE
+
+# v3.9.7 编码前 RGB 哈希开关（GPT 验收实验用；未设则零开销）
+# 必须在**子进程源码内**定义 —— 子进程是独立解释器，
+# 看不到主模块的 _RGBHASH_*。
+_RGBHASH_PATH = os.environ.get("MUPPET_SEG_RGBHASH") or ""
+_RGBHASH_ON = bool(_RGBHASH_PATH)
+try:
+    _RGBHASH_STEP = max(1, int(os.environ.get("MUPPET_SEG_RGBHASH_STEP")
+                               or 30))
+except (TypeError, ValueError):
+    _RGBHASH_STEP = 30
 
 
 def load_proj():
@@ -278,6 +299,30 @@ def main():
                 img = np.zeros((H, W, 3), np.uint8)
             if img.shape[0] != H or img.shape[1] != W:
                 img = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+            # v3.9.7 **编码前 RGB 哈希**（GPT 审查要求的关键实验）：
+            #
+            # 之前的验收只比了**编码后的 mp4**，所以「PSNR 28.4 dB 是编码差异
+            # 还是渲染差异」根本没被证明 —— 相关性 0.988 只能说明「画面在
+            # 同样地动」，说明不了「同帧同像素」。
+            #
+            # 这里在 vw.write() **之前**把 RGB 帧哈希记下来，
+            # 就有了一条不经过 H264 的判据：
+            #     · 编码前逐位相同 + 编码后不同  -> 编码/合并链路造成
+            #     · 编码前就不同                  -> 渲染或时间状态问题
+            #
+            # 开关：MUPPET_SEG_RGBHASH=<jsonl 路径>
+            #   （未设则零开销：下面只是一次模块级 bool 判断）
+            # 只记选定帧，避免写盘过大（GPT 建议：段首/段尾/段中各取几帧）。
+            if _RGBHASH_ON and (k < 3 or k >= cnt - 3
+                                or (k % _RGBHASH_STEP == 0)):
+                with __import__("contextlib").suppress(Exception):
+                    _hh = hashlib.md5(
+                        np.ascontiguousarray(img).tobytes()).hexdigest()[:16]
+                    _rec = {"part": int(idx), "k": int(k), "f": int(f),
+                            "t": round(float(t), 6), "shape": list(img.shape),
+                            "md5": _hh}
+                    with open(_RGBHASH_PATH, "a", encoding="utf-8") as _hf:
+                        _hf.write(json.dumps(_rec) + "\n")
             vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
             written += 1
             # v3.8.5 进度上报：每 20 帧写一个小文件。
