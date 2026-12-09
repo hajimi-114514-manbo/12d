@@ -176,6 +176,29 @@ def main():
             LPM.pump().configure(True, fps, workers)
             if not LPM.pump().start():
                 err = "pump start failed"
+            else:
+                # v3.9.2（**分段拼接一致性修复**）：
+                #
+                # 子进程是新进程，页面的 s.k 从 0 起，而每帧传的 k 是
+                # 「片段内相对步号」（t_local*fps，可能几百）。
+                # 页面 seek(k) 的语义是「从当前 s.k 走到 k+1」，不是定位，
+                # 所以本段的物理状态与整片连续渲染到同一帧**必然不同**。
+                #
+                # 实测（test_planA_reload.py，roi 固定排除框抖动）：
+                #     整片连续到 t  -> 与「清模型重载 + 走 k 步」逐位相同
+                #     直接跳步到 t  -> 形状都不同（(884,746) vs (791,494)）
+                #
+                # 所以段起点做一次硬复位：清 lane + 清页面模型 + 作废
+                # 渲染器加载状态 -> 第一帧走全新 loadModel 路径，
+                # 物理状态（发丝/布料弹簧/眨眼）回到「首次」。
+                #
+                # 代价：每 slot 一次 loadModel（~0.7s），一次性。
+                # 收益：分段产物与整片逐位一致 —— 预渲染的前提。
+                with __import__("contextlib").suppress(Exception):
+                    _ri = LPM.pump().reset_for_segment(
+                        why="子进程段起点 part=%s" % argv.get("part_index"))
+                    print("[段复位] %s" % json.dumps(
+                        _ri, ensure_ascii=False))
 
         vw = cv2.VideoWriter(part_path,
                              cv2.VideoWriter_fourcc(*"mp4v"),
@@ -286,7 +309,7 @@ def _python_exe():
 def run_parallel(proj, out_path, fps, size, segment_frames,
                  proj_path=None, aid=None, animate=True, workers=4,
                  scale=1.0, parallel=2, on_progress=None,
-                 timeout_per_part=7200):
+                 timeout_per_part=7200, time_range=None):
     """多进程并行导出。**阻塞**直到完成（调用方应放在线程里）。
 
     参数：
@@ -303,13 +326,36 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
         parallel        并行进程数（1~4）
         on_progress     回调 (done_parts, total_parts, msg)
         timeout_per_part 单段超时秒
+        time_range      v3.9.2：只导 (start_sec, end_sec) 区间；None=全片。
+                        **帧号仍是工程绝对帧号**（子进程按 start/fps 算 t），
+                        只是段规划与合并范围被限制在区间内。
 
     返回 (ok, msg, info)。
+
+    v3.9.2 补 time_range 的原因：
+        原来这个函数**只导全片**（total = project_duration * fps），
+        而 video_workbench._start_export_parallel 里只把 time_range 拿去算
+        seg_sec，实际仍然导全片 —— 用户在对话框选「只导 10~20 秒」，
+        多进程路径会把整片重导一遍（实测 8 秒的测试区间被切成 128 段、
+        跑一整夜也跑不完）。
     """
     import video_model as V
 
     parallel = max(1, min(MAX_PARALLEL, int(parallel or 1)))
-    total = max(1, int(round(V.project_duration(proj, aid) * fps)))
+    full_total = max(1, int(round(V.project_duration(proj, aid) * fps)))
+    # ---- v3.9.2：区间裁到帧范围 ----
+    # _f0：本区间第一帧的**工程绝对帧号**（子进程用它算 t = f/fps）
+    # total：本区间的帧数（段规划与进度用）
+    _f0 = 0
+    total = full_total
+    if time_range is not None:
+        with contextlib.suppress(Exception):
+            a, b = float(time_range[0]), float(time_range[1])
+            if b > a:
+                _f0 = max(0, int(round(a * fps)))
+                _f1 = min(full_total, int(round(b * fps)))
+                if _f1 > _f0:
+                    total = _f1 - _f0
     segs = SE.plan_segments(total, segment_frames)
     if not segs:
         return False, "没有可导的帧", {}
@@ -396,7 +442,11 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
         payload = {
             "studio": os.path.dirname(os.path.abspath(__file__)),
             "proj_path": proj_path, "out_dir": seg_dir,
+            # v3.9.2：start 是**区间内**的相对帧号，frame_base 是区间的
+            # 工程绝对起始帧号。子进程用 (frame_base + start + k)/fps
+            # 算 t，保证区间导出也落在正确的时间线上。
             "part_index": idx, "start_frame": start, "frames": cnt,
+            "frame_base": int(_f0),
             "fps": fps, "scale": scale, "aid": aid,
             "animate": bool(animate), "workers": workers,
             "seg_dir": seg_dir,

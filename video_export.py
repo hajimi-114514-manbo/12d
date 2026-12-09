@@ -3840,6 +3840,35 @@ class SourceManager:
             return src.frame(t)
 
     def close_all(self):
+        # v3.9.2 P0 埋点：GPT 点名要看 VideoSource 的
+        # seek / seq_reads / cache_hits —— 判断「视频素材解码是否变慢」。
+        #
+        # VideoSource 早就维护了 self.stats（cache_hits/decodes/seeks/
+        # seq_reads 四个计数器，见 video_source.py:408/415/421/423/444），
+        # 只是一直没人读。这里在关闭前汇总一次灌进画像。
+        #
+        # 为什么在 close_all 里做：这是导出结束的**唯一必经点**
+        # （finally 里对所有 _TLS_SMS 逐个调用），
+        # 和 _emit_done 集中告警是同一个理由 —— 分散着写必然漏。
+        if _PROF_ON:
+            with contextlib.suppress(Exception):
+                agg = {"cache_hits": 0, "decodes": 0,
+                       "seeks": 0, "seq_reads": 0}
+                n_src = 0
+                with self._lock:
+                    _vals = list(self._cache.values())
+                for s in _vals:
+                    st = getattr(s, "stats", None)
+                    if not isinstance(st, dict):
+                        continue
+                    n_src += 1
+                    for k in agg:
+                        with contextlib.suppress(Exception):
+                            agg[k] += int(st.get(k) or 0)
+                if n_src:
+                    _EPF_MOD.count("vsrc.n", n_src)
+                    for k, v in agg.items():
+                        _EPF_MOD.count("vsrc." + k, v)
         with self._lock:
             items = list(self._cache.values())
             self._cache.clear()
@@ -4973,6 +5002,17 @@ try:
                                 _seg_manifest.mark_done(_seg_idx, _seg_written)
                             _seg_idx += 1
                             _seg_written = 0
+                            # v3.9.2（分段拼接一致性）：单进程切段时**故意不做**
+                            # reset_for_segment。
+                            #
+                            # 理由：单进程内 pump 状态本来就是连续的（同一
+                            # 页面、s.k 连续推进），第 2 段的第 0 帧等于整片
+                            # 的那个时刻，与「整片一次跑完」逐位一致。
+                            # 若在这里也复位，反而会**制造**跳变（清模型重载
+                            # 后物理状态回零，与整片不同）。
+                            #
+                            # 只有**子进程**（export_parallel）才需要复位 ——
+                            # 那是新进程，页面 s.k 从 0 起，物理历史断了。
                             vw = _open_segment(_seg_idx)
                             if vw is None:
                                 pool.shutdown(wait=False, cancel_futures=True)

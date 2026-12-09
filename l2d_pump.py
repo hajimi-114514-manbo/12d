@@ -787,6 +787,65 @@ class L2DAnimPump(object):
         with self._lock:
             self._lanes.clear()
 
+    def reset_for_segment(self, why=""):
+        """段起点硬复位：让本段第一帧与「整片从头渲染到该帧」逐位相同。
+
+        v3.9.2（分段拼接一致性修复）——这是本版最重要的修复。
+
+        == 问题 ==
+
+        页面 seek(k) 的语义是「从当前 s.k 走到 k+1」，**不是**「定位到第 k 步」。
+        s.k 是页面内本进程的累计步号，于是三条路径的物理历史不同：
+
+            连续渲染（整片）  s.k 已很大 -> seek(k) 判定回拖 -> _restartMotion
+            分段跳步（子进程）s.k=0      -> 直接走到 k+1
+            resetPhase       s.k=0，但 elapsedTime / vclock.t 没归零
+
+        实测（test_planA_reload.py，roi 固定以排除框抖动）：
+
+            A 首次加载 + seek(43)                    e8409ae5  (791,494)
+            B 走到343 + clearModel+重载 + seek(43)    e8409ae5  (791,494)  <- 与 A 逐位相同
+            C 走到343 + 直接回拖 seek(43)             23dbb802  (884,746)  <- 形状都不同
+
+        **clearModel + 重载 + 走 k 步 == 首次加载（最大差 0）。**
+
+        == 本函数做什么 ==
+
+        ① 清 Python 侧 lane 表（_lanes）—— 让下一帧重新 register / 建立 lane
+        ② 让渲染器作废「已加载」状态（hard_reset_for_segment）——
+           下一帧会重新 loadModel，物理状态（发丝/布料弹簧/眨眼调度）全新
+        ③ 逐 slot 发 clearModel 命令，把页面上的模型也移除
+
+        页面侧的 elapsedTime / vclock.t 会由重新 loadModel 自然归零
+        （_resetClock 在加载路径里跑），所以不需要单独发命令。
+
+        == 代价 ==
+
+        每个 slot 一次 loadModel，实测 ~0.7s。4 段 × 2 立绘 ≈ 5.6s 一次性开销。
+        换来的是分段与整片逐位一致 —— 预渲染的前提。
+
+        返回 {"slots": 清掉的 slot 数, "why": why}。
+        """
+        info = {"slots": 0, "why": str(why or "")}
+        # 先收集要清的 mid（清表之前，否则拿不到）
+        with self._lock:
+            mids = [ln.mid for ln in self._lanes.values() if ln.mid]
+            info["slots"] = len(mids)
+            # ① 清 lane 表
+            self._lanes.clear()
+        # ③ 逐 slot 清页面模型（失败不算错：下一帧 loadModel 会覆盖）
+        rd = self._renderer
+        if rd is not None:
+            for mid in mids:
+                with contextlib.suppress(Exception):
+                    rd._cmd({"cmd": "clearModel", "args": {"modelId": mid}})
+            # ② 作废渲染器的已加载状态表
+            with contextlib.suppress(Exception):
+                import l2d_renderer as _L2R
+                _L2R.hard_reset_for_segment(None)
+        # 顺带清 ring/roi：新段第一帧要重新定框
+        return info
+
 
 def _lane_path(key):
     """键里的路径是归一化小写形（只为去重）；真注册一律走 Lane.path 原样。

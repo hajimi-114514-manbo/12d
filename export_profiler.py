@@ -235,7 +235,8 @@ def finalize():
                   % (out_path(), _OUT_LINES))
             print("[profile] RSS %.1f MB" % rec.get("rss_mb", -1))
             for k in ("pump.wait", "pump.serve", "render.total",
-                      "render.grab", "compose.fig", "compose.fx",
+                      "render.seek", "render.grab", "compose.fig",
+                      "compose.bg", "compose.sub",
                       "frame.wait", "enc.wait"):
                 v = st.get(k)
                 if v:
@@ -243,6 +244,20 @@ def finalize():
                           "p95=%7.2f max=%8.2f ms"
                           % (k, v["n"], v["avg"], v["p50"],
                              v["p95"], v["max"]))
+            # v3.9.2：计数类指标（不是耗时，不能走上面那条格式）。
+            # vsrc.* 来自 VideoSource.stats（GPT 点名要的 seek/seq_reads/
+            # cache_hits），render.seek_calls 是每帧 seek 往返次数。
+            cnt = st.get("_counters") or {}
+            if cnt:
+                print("[profile] 计数指标:")
+                for k in sorted(cnt):
+                    print("[profile]   %-20s %d" % (k, cnt[k]))
+            # qdepth 这类 observe 出来的值也打一行（看队列是否越积越多）
+            qd = st.get("pump.qdepth")
+            if qd:
+                print("[profile]   %-14s n=%-5d avg=%7.2f p95=%7.2f max=%8.2f"
+                      % ("pump.qdepth", qd["n"], qd["avg"],
+                         qd["p95"], qd["max"]))
         except Exception:
             pass
 

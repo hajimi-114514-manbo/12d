@@ -34,6 +34,17 @@ import json
 import re
 import threading
 
+# v3.9.2 P0 埋点开关（模块级缓存，render_animated 每帧读这个 bool）。
+# 拆出 seek / grab 两段，配合 pump.serve 的 render.total 定位
+# 「WebEngine 是否随时间变慢」——GPT 要求的三段计时。
+# 与 video_export._PROF_ON 同一个环境变量控制（MUPPET_EXPORT_PROFILE）。
+try:
+    import export_profiler as _REPF
+    _RPROF_ON = bool(_REPF.enabled())
+except Exception:
+    _REPF = None
+    _RPROF_ON = False
+
 import numpy as np
 import contextlib
 
@@ -139,6 +150,57 @@ def lip_readback():
 def clear_lip_readback():
     with _LIP_READBACK_LOCK:
         _LIP_READBACK.clear()
+
+
+def hard_reset_for_segment(mid=None):
+    """把渲染器的「已加载状态」全部作废，让下一次 render_animated 走全新加载。
+
+    v3.9.2（分段拼接一致性修复）背景：
+
+        页面 seek(k) 的语义是「从当前 s.k 走到 k+1」，**不是**「定位到第 k 步」。
+        而 s.k 是页面内本进程的累计步号。于是三条路径的物理历史不同：
+
+            连续渲染  -> s.k 已很大 -> seek(k) 判定回拖 -> _restartMotion
+            分段跳步  -> s.k=0      -> 直接走到 k+1
+            resetPhase-> s.k=0 但 elapsedTime/vclock.t 没归零
+
+        实测（test_planA_reload.py，roi 固定排除框抖动）：
+            A 首次加载 + seek(43)              e8409ae58c698301  (791,494)
+            B 走到343 + clearModel+重载 + seek(43)  e8409ae58c698301  (791,494)  <- 与 A 逐位相同
+            C 走到343 + 直接回拖 seek(43)        23dbb8020c8116aa  (884,746)  <- 形状都不同
+
+        **结论：clearModel + 重载 + 走 k 步 == 首次加载（逐位相同）。**
+        所以每段起点做一次「硬复位」，分段产物就能与整片一致。
+
+    本函数只清 Python 侧的状态表（真正的 clearModel 命令由 pump 发）：
+        _sig_by_mid      -> 让 fresh 判定为真 -> 重新 loadModel
+        _lip_sig_by_mid  -> 让口型表重新下发（模型都重建了，旧表指纹无意义）
+        _manual_on 保持不动（段内仍需手动时钟）
+
+    mid=None 时清全部 slot。返回被清的 slot 数。
+    """
+    n = 0
+    try:
+        with _RENDERER_LOCK:
+            rd = _RENDERER
+            if rd is None:
+                return 0
+        with rd._lock:
+            if mid is None:
+                n = len(rd._sig_by_mid)
+                rd._sig_by_mid.clear()
+                rd._lip_sig_by_mid.clear()
+                with contextlib.suppress(Exception):
+                    rd._lip_pend.clear()
+            else:
+                if rd._sig_by_mid.pop(mid, None) is not None:
+                    n += 1
+                rd._lip_sig_by_mid.pop(mid, None)
+                with contextlib.suppress(Exception):
+                    rd._lip_pend.pop(mid, None)
+    except Exception:
+        return 0
+    return n
 
 
 # ---------------- v3.7.5 取像素通道的实测记录（**结论：保持同步 PNG**）----
@@ -1102,9 +1164,18 @@ class L2DRenderer(object):
             reached = False
             reloaded = False
             r = {}
+            # v3.9.2 P0 埋点：render.total 只给了总耗时，GPT 要求拆成
+            # JS/seek/grab 三段看「WebEngine 是否随时间变慢」。
+            # 这里累计本帧所有 seek 往返（含多次切片 + 重载）。
+            _seek_ms = 0.0
+            _n_seek = 0
             while time.time() < deadline:
+                _t_sk = time.perf_counter() if _RPROF_ON else None
                 r = self.seek(mid, k, dt_ms, max_steps,
                               allow_restart=not motion_switch)
+                if _t_sk is not None:
+                    _seek_ms += (time.perf_counter() - _t_sk) * 1000.0
+                    _n_seek += 1
                 if r.get("err"):
                     self._last_err = "seek: %s" % r["err"]
                     return None, None
@@ -1197,7 +1268,18 @@ class L2DRenderer(object):
                     except Exception:
                         pass
             self._renders += 1
+            _t_gr = time.perf_counter() if _RPROF_ON else None
             img = self._grab_ready(roi)
+            # v3.9.2 P0 埋点：grab 段（toDataURL + base64 + PNG 解码）。
+            # 与上面的 seek 段分开记，才能回答 GPT 的问题：
+            #   「PNG 编码时间是否随时间退化 / IPC 是否变慢」
+            if _t_gr is not None:
+                with contextlib.suppress(Exception):
+                    _REPF.record("render.grab",
+                                 (time.perf_counter() - _t_gr) * 1000.0)
+                    _REPF.record("render.seek", _seek_ms)
+                    if _n_seek:
+                        _REPF.observe("render.seek_calls", float(_n_seek))
             self._last_ms = (time.time() - t0) * 1000.0
             if img is None or not getattr(img, "size", 0): return None, None
             if not first: return img, None
