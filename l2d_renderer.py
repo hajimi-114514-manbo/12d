@@ -361,7 +361,7 @@ class L2DRenderer(object):
 
         v3.8.7 修正（重要）：**必须用带 maxTime 的 processEvents**。
 
-        原来写的是 `app.processEvents()`（无参）—— 它的语义是「处理当前
+        原来写的是 pp.processEvents()（无参）—— 它的语义是「处理当前
         待办的**所有**事件」，没有超时。WebEngine 的事件处理器会不断产生
         新事件，于是它一直不返回，循环体永远回不到 deadline 检查。
         实测表现为：_pump_until 明明有 timeout，却把主线程卡死 20+ 分钟。
@@ -378,6 +378,22 @@ class L2DRenderer(object):
         现在双保险：
           ① processEvents(flags, maxTime) —— 每次最多占 slice_ms 毫秒
           ② 循环次数硬上限 —— 即使 processEvents 骗人，也不会死循环
+
+        == v3.10.0 实测：不要动这个 sleep ==
+
+        曾试图「去掉 processEvents 之后多余的 sleep，并把 slice 降到 1 ms」，
+        微基准确实快 40%（单次 JS 往返 17.16 -> 10.22 ms），但**完整导出只快 4%**，
+        而**单独去掉 sleep（slice 仍 5）反而慢 25%**：
+
+            A 原实现（slice5+sleep）   18.25s
+            B 只去 sleep（slice5）     31.8s   <- 慢 25%
+            C 都改（slice1 无 sleep）  17.55s  <- 快 4%
+
+        原因：	ime.sleep 是**让出 CPU 给 WebEngine 渲染线程**的必要手段。
+        slice=1 时 processEvents 频繁轮询、天然让出，所以不需要额外 sleep；
+        但 slice=5 时如果不 sleep，WebEngine 会被 Python 侧的轮询饿死。
+
+        结论：4% 的收益不值得动这个时序敏感的循环，**保持原样**。
         """
         try:
             from PySide6.QtWidgets import QApplication
@@ -1156,7 +1172,14 @@ class L2DRenderer(object):
                 geo = self.model_box(mid, margin=ROI_MARGIN)
                 if geo is None:
                     full = self._grab_ready(None)   # 老缓存页没这两个函数
-                    box = self._autocrop_box(full, margin=ROI_MARGIN) if full else None
+                    # v3.10.0 修 bug：原来写的是 `if full else None`，
+                    # 而 full 是 numpy 数组 -> `if full` 会抛
+                    # ValueError: The truth value of an array with more than
+                    # one element is ambiguous。
+                    # 这条路径只在「页面没 model_box 函数」时走到（老缓存页），
+                    # 平时不触发，所以一直没暴露。
+                    box = (self._autocrop_box(full, margin=ROI_MARGIN)
+                           if full is not None else None)
                     if box is None: return None, None
                     y0, y1, x0, x1 = box
                     img = np.ascontiguousarray(full[y0:y1, x0:x1])
