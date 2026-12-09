@@ -2479,6 +2479,8 @@ def _cmd_export_parallel(wb, args):
       animate      bool，默认 true（要口型必须有）
       scale        1.0 = 跟工程分辨率
       aid          多幕工程的幕 id
+      from_sec     只导该秒数之后（与 to_sec 配对，缺一忽略）
+      to_sec       只导到该秒数（须 > from_sec）
       wait         bool，默认 false（true 会阻塞直到导完，可能很久）
 
     注意：本命令**立刻返回**（async），进度用 export.progress 查。
@@ -2541,6 +2543,25 @@ def _cmd_export_parallel(wb, args):
         anim = True
     aid = args.get("aid", getattr(wb, "_cur_aid", None))
 
+    # v3.10.0：时间段导出（与 export.run 同口径：from_sec / to_sec）。
+    #
+    # 原来 export.parallel **完全不收时间段**，只导全片 ——
+    # 于是「只导 55 秒区间 + 2 进程」这种用法根本用不上，
+    # 调用方只能退回单进程的 export.run。
+    #
+    # 两者都给且 to > from 才生效，否则忽略（不让调用方猜错）。
+    _tr = None
+    try:
+        _f = args.get("from_sec")
+        _t = args.get("to_sec")
+        if _f is not None and _t is not None:
+            _fv, _tv = float(_f), float(_t)
+            if _fv >= 0 and _tv > _fv:
+                _tr = (_fv, _tv)
+    except (TypeError, ValueError):
+        return (False, "from_sec/to_sec 必须是数字（秒），"
+                       "且 to_sec > from_sec", None)
+
     fps = float(proj.get("fps") or 30)
     W = max(2, int(round(int(proj.get("width") or 1920) * scale)) & ~1)
     H = max(2, int(round(int(proj.get("height") or 1080) * scale)) & ~1)
@@ -2557,7 +2578,15 @@ def _cmd_export_parallel(wb, args):
     except Exception as e:
         return False, "工程快照写入失败：%s" % e, None
 
-    total = max(1, int(round(_V.project_duration(proj, aid) * fps)))
+    # v3.10.0：total 要按**实际导出区间**算，否则配 time_range 时
+    # 进度条分母、段数都按全片算 —— 显示「1/40 段」实际只导 2 段。
+    _full_total = max(1, int(round(_V.project_duration(proj, aid) * fps)))
+    if _tr is not None:
+        _f0 = max(0, int(round(_tr[0] * fps)))
+        _f1 = min(_full_total, int(round(_tr[1] * fps)))
+        total = max(1, _f1 - _f0)
+    else:
+        total = _full_total
     nparts = max(1, (total + seg_frames - 1) // seg_frames)
 
     box = {"done": None, "err": ""}
@@ -2605,7 +2634,8 @@ def _cmd_export_parallel(wb, args):
                 proj, path, fps, (W, H), seg_frames,
                 proj_path=proj_snapshot, aid=aid, animate=bool(anim),
                 workers=workers, scale=scale, parallel=parallel,
-                timeout_per_part=7200, on_progress=_on_prog)
+                timeout_per_part=7200, on_progress=_on_prog,
+                time_range=_tr)     # v3.10.0：只导指定秒数区间
             box["done"] = (ok, msg, info)
             with __import__("contextlib").suppress(Exception):
                 _VE.export_progress_set_stage("done" if ok else "failed")
@@ -2623,14 +2653,25 @@ def _cmd_export_parallel(wb, args):
     if wait_it:
         th.join()
         ok, msg, info = box["done"] or (False, "无结果", {})
+        # v3.10.0：wait 路径回的是 run_parallel 的 info，那里已经有
+        # time_range / frames_total / frames_full（见 export_parallel）。
+        # 这里补上本次调用的进程数与段时长，免得调用方只能看到 parts。
+        if isinstance(info, dict):
+            info.setdefault("parallel", parallel)
+            info.setdefault("segment_sec", seg_sec)
         return ok, msg, info
 
-    return True, ("已启动并行导出（%d 进程 × %d 段，每段 %.0f 秒）-> %s"
-                  % (parallel, nparts, seg_sec, path)), {
+    # v3.10.0：文案与 info 都带上区间信息，否则配 from_sec/to_sec 时
+    # 调用方看到「%d 段」不知道那是区间内的段数还是全片的。
+    _rng_txt = ("，区间 %.1f~%.1fs" % _tr) if _tr else ""
+    return True, ("已启动并行导出（%d 进程 × %d 段，每段 %.0f 秒%s）-> %s"
+                  % (parallel, nparts, seg_sec, _rng_txt, path)), {
         "path": path, "async": True, "parallel": parallel,
         "parts": nparts, "segment_sec": seg_sec,
         "workers": workers, "animate": bool(anim),
-        "frames_total": total}
+        "frames_total": total,
+        "time_range": list(_tr) if _tr else None,
+        "frames_full": _full_total}
 
 
 def _cmd_project_save(wb, args):

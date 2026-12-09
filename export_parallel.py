@@ -723,8 +723,16 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
         return False, "合并失败：%s" % msg_m, {"done_parts": done_n,
                                               "total_parts": all_n}
     mf.set_merged(True)
-    return True, ("已导出（%d 进程并行，%d 段，%s）"
-                  % (parallel, all_n, msg_m)), {
+    # v3.10.0：info 带上区间信息。配 time_range 时，调用方看 parts/frames
+    # 才知道那是区间内的量还是全片的。
+    return True, ("已导出（%d 进程并行，%d 段，%s%s）"
+                  % (parallel, all_n, msg_m,
+                     ("，区间 %.1f~%.1fs" % (time_range[0], time_range[1]))
+                     if time_range else "")), {
         "parallel": parallel, "parts": all_n,
         "elapsed": round(all_sec, 1),
-        "path": out_path}
+        "path": out_path,
+        "time_range": [float(time_range[0]), float(time_range[1])]
+                      if time_range else None,
+        "frames_total": total,
+        "frames_full": full_total}
