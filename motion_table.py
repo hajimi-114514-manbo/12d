@@ -345,6 +345,17 @@ def _from_json(raw):
     if rec is not None and not isinstance(rec, list): return None
     if isinstance(rec, list):
         meta["recommended"] = [str(x) for x in rec if isinstance(x, str)]
+    # v3.10.0：导出默认值（export_defaults 节）
+    #
+    # 用户需求：「导出设置也要更新到联动表」「是导出时所有可以改动的值」。
+    # 放联动表而不是塞进代码，改 JSON 就能调默认值，不用改代码重打包。
+    #
+    # 这里**只做类型宽松收下**，非法值不整表回退 —— 导出默认值是
+    # 「可选便利设置」，它坏了不应该让整个动作表失效。
+    # 具体字段的合法性由 derive_export_defaults() 兜底。
+    ed = raw.get("export_defaults")
+    if isinstance(ed, dict):
+        meta["export_defaults"] = dict(ed)
     try:
         for m in mraw:
             if not isinstance(m, dict): return None
@@ -411,6 +422,9 @@ MOTIONS = []
 EXPRESSIONS = []
 NAMESPACES = {}
 RECOMMENDED = []
+# v3.10.0：导出对话框的默认值（来自 motion_table.json 的 export_defaults 节）。
+# 空 dict = 表里没写这一节，调用方应走自己的内置默认。
+EXPORT_DEFAULTS = {}
 _MIDX = {}
 _EIDX = {}
 _MTIME = 0.0
@@ -448,15 +462,111 @@ def _write_seed():
 
 def _apply(parsed, fallback):
     """_from_json 结果落全局；None 走回退。"""
-    global MOTIONS, EXPRESSIONS, NAMESPACES, RECOMMENDED
+    global MOTIONS, EXPRESSIONS, NAMESPACES, RECOMMENDED, EXPORT_DEFAULTS
     if parsed is None:
         MOTIONS, EXPRESSIONS = fallback
         NAMESPACES, RECOMMENDED = {}, []
+        EXPORT_DEFAULTS = {}
     else:
         MOTIONS, EXPRESSIONS, meta = parsed
         NAMESPACES = meta.get("namespaces") or {}
         RECOMMENDED = meta.get("recommended") or []
+        EXPORT_DEFAULTS = meta.get("export_defaults") or {}
     _rebuild_index()
+
+
+# ---------------- 导出默认值（v3.10.0） ----------------
+
+# 这些值必须是「内置默认」，和 export_defaults 里字段缺失/非法时的兜底一致。
+#
+# 为什么兜底放在这里而不是 JSON 里：JSON 是用户可编辑的，
+# 手滑写成 "procs": "四" 不应该让导出对话框打不开。
+_EXPORT_FALLBACK = {
+    "kind": "video",
+    "scale": 1.0,
+    "fps": None,
+    "workers": None,
+    "procs": 4,
+    "animate": True,
+    "codec": None,
+    "range_enabled": False,
+    "range": None,
+    "with_audio": True,
+}
+
+_KIND_CHOICES = ("video", "audio", "srt")
+_SCALE_CHOICES = (1.0, 0.6667, 0.5, 0.4444)
+_FPS_CHOICES = (None, 60, 30, 24, 15)
+_CODEC_CHOICES = (None, "avc1")
+
+
+def export_defaults():
+    """导出对话框的默认值（合法化后的 dict）。
+
+    读 motion_table.json 的 export_defaults 节；每个字段独立校验，
+    非法/缺失就退回内置默认 —— 一个字段写坏不影响其他字段。
+
+    返回的 dict 一定含 _EXPORT_FALLBACK 的全部键，值一定合法。
+    调用方（video_workbench._ExportDialog）直接按 key 取用。
+    """
+    _load()          # 确保读到最新的表（有 mtime 缓存，开销可忽略）
+    raw = EXPORT_DEFAULTS if isinstance(EXPORT_DEFAULTS, dict) else {}
+    out = dict(_EXPORT_FALLBACK)
+
+    # kind：枚举
+    v = raw.get("kind")
+    if isinstance(v, str) and v in _KIND_CHOICES:
+        out["kind"] = v
+    # scale：必须精确匹配四个档位（浮点比较用容差）
+    v = raw.get("scale")
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        for s in _SCALE_CHOICES:
+            if abs(float(v) - s) < 1e-6:
+                out["scale"] = s
+                break
+    # fps：None 或 1~120
+    v = raw.get("fps")
+    if v is None:
+        out["fps"] = None
+    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = float(v)
+        if 1.0 <= f <= 120.0:
+            out["fps"] = f
+    # workers：None（自动）或 1~64 整数
+    v = raw.get("workers")
+    if v is None:
+        out["workers"] = None
+    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        n = int(v)
+        if 1 <= n <= 64:
+            out["workers"] = n
+    # procs：1~4
+    v = raw.get("procs")
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        n = int(v)
+        if 1 <= n <= 4:
+            out["procs"] = n
+    # animate / range_enabled / with_audio：布尔
+    for k in ("animate", "range_enabled", "with_audio"):
+        v = raw.get(k)
+        if isinstance(v, bool):
+            out[k] = v
+    # codec：None 或 "avc1"
+    v = raw.get("codec")
+    if v is None:
+        out["codec"] = None
+    elif isinstance(v, str) and v.lower() in _CODEC_CHOICES:
+        out["codec"] = v.lower() if v else None
+    # range：(t0, t1) 或 [t0, t1]，0 <= t0 < t1
+    v = raw.get("range")
+    if isinstance(v, (list, tuple)) and len(v) == 2:
+        try:
+            a, b = float(v[0]), float(v[1])
+            if 0.0 <= a < b:
+                out["range"] = (a, b)
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def _load(force=False):

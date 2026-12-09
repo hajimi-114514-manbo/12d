@@ -6502,6 +6502,18 @@ class _ExportDialog(MessageBoxBase):
     def __init__(self, parent, proj):
         super().__init__(parent)
         self.proj = proj
+        # v3.10.0：导出默认值来自联动表（templates/webgal/motion_table.json
+        # 的 export_defaults 节）。用户需求：「导出设置也要更新到联动表」。
+        #
+        # 好处：改 JSON 就能调默认值（分辨率/帧率/进程数/线程/编码/动画/
+        # 时间段/音轨/导出内容），不用改代码重打包。
+        # 读不到或字段非法时全部退回内置默认（见 motion_table.export_defaults）
+        try:
+            import motion_table as _MT
+            _ed = _MT.export_defaults()
+        except Exception:
+            _ed = {}
+        self._export_defaults = _ed
         self.viewLayout.addWidget(StrongBodyLabel("导出"))
 
         # v3.6.2：导出内容（视频 / 仅音轨 / SRT 字幕）。
@@ -6511,6 +6523,10 @@ class _ExportDialog(MessageBoxBase):
         self.cmb_kind = ComboBox()
         self.cmb_kind.addItems(["视频（MP4）", "仅音轨（WAV/M4A）",
                                 "字幕（SRT）"])
+        # 默认值来自联动表：kind -> 索引 0/1/2
+        _ki = {"video": 0, "audio": 1, "srt": 2}.get(
+            str(_ed.get("kind") or "video"), 0)
+        self.cmb_kind.setCurrentIndex(_ki)
         rk.addWidget(self.cmb_kind, 1)
         self.viewLayout.addLayout(rk)
 
@@ -6550,6 +6566,13 @@ class _ExportDialog(MessageBoxBase):
         r2.addWidget(CaptionLabel("分辨率"))
         self.cmb_out = ComboBox()
         self.cmb_out.addItems(res_labels)
+        # 默认值来自联动表：scale -> 档位索引
+        with contextlib.suppress(Exception):
+            _sc = float(_ed.get("scale") if _ed.get("scale") is not None else 1.0)
+            for _i, _s in enumerate(self._RES_SCALES):
+                if abs(_s - _sc) < 1e-6:
+                    self.cmb_out.setCurrentIndex(_i)
+                    break
         r2.addWidget(self.cmb_out, 1)
         _vb.addLayout(r2)
 
@@ -6562,6 +6585,22 @@ class _ExportDialog(MessageBoxBase):
         r3.addWidget(CaptionLabel("帧率"))
         self.cmb_fps = ComboBox()
         self.cmb_fps.addItems(fps_labels)
+        # 默认值来自联动表：fps（None=跟工程；否则匹配档位或填充自定义框）
+        with contextlib.suppress(Exception):
+            _fv = _ed.get("fps")
+            if _fv is None:
+                self.cmb_fps.setCurrentIndex(0)          # 跟工程
+            else:
+                _hit = False
+                for _i, _v in enumerate(self._FPS_VALS):
+                    if _v is not None and abs(float(_v) - float(_fv)) < 1e-6:
+                        self.cmb_fps.setCurrentIndex(_i)
+                        _hit = True
+                        break
+                if not _hit:
+                    # 不在预设档位 -> 选「自定义…」并填值
+                    self.cmb_fps.setCurrentIndex(len(fps_labels) - 1)
+                    self.ed_fps.setText(str(int(round(float(_fv)))))
         r3.addWidget(self.cmb_fps, 1)
         self.ed_fps = LineEdit(self)
         self.ed_fps.setPlaceholderText("1-120")
@@ -6591,7 +6630,13 @@ class _ExportDialog(MessageBoxBase):
         r4.addWidget(CaptionLabel("并行线程"))
         self.cmb_workers = ComboBox()
         self.cmb_workers.addItems(w_labels)
-        self.cmb_workers.setCurrentIndex(max(0, dw - 1))
+        # 默认值来自联动表：workers（None=自动用推荐值 dw）
+        _wsel = dw
+        with contextlib.suppress(Exception):
+            _wv = _ed.get("workers")
+            if _wv is not None:
+                _wsel = max(1, min(uw, int(_wv)))
+        self.cmb_workers.setCurrentIndex(max(0, _wsel - 1))
         r4.addWidget(self.cmb_workers, 1)
         _vb.addLayout(r4)
         cpu = max(1, int(os.cpu_count() or 1))
@@ -6635,7 +6680,13 @@ class _ExportDialog(MessageBoxBase):
                 tag = "（推荐，最快）"
             _p_opts.append("%d 进程%s" % (n, tag))
         self.cmb_procs.addItems(_p_opts)
-        self.cmb_procs.setCurrentIndex(len(_p_opts) - 1)      # 默认最快
+        # 默认值来自联动表：procs（1.._pmax）；非法时退回「最快」（最大进程）
+        _psel = len(_p_opts) - 1
+        with contextlib.suppress(Exception):
+            _pv = _ed.get("procs")
+            if _pv is not None:
+                _psel = max(0, min(_pmax, int(_pv)) - 1)
+        self.cmb_procs.setCurrentIndex(_psel)
         r4b.addWidget(self.cmb_procs, 1)
         _vb.addLayout(r4b)
         self.procs_hint = CaptionLabel(
@@ -6690,7 +6741,8 @@ class _ExportDialog(MessageBoxBase):
         self.cmb_anim = ComboBox()
         self.cmb_anim.addItems(["逐帧动画（人物会呼吸眨眼，较慢）",
                                 "定格（快，人物不动）"])
-        self.cmb_anim.setCurrentIndex(0)
+        # 默认值来自联动表：animate（true=逐帧索引0 / false=定格索引1）
+        self.cmb_anim.setCurrentIndex(0 if _ed.get("animate", True) else 1)
         r5.addWidget(self.cmb_anim, 1)
         _vb.addLayout(r5)
         self.anim_hint = CaptionLabel(
@@ -6720,6 +6772,14 @@ class _ExportDialog(MessageBoxBase):
         if not self._enc_opts:
             self._enc_opts = [("mp4v", "兼容（小体积）")]
         self.cmb_enc.addItems([lbl for _cc, lbl in self._enc_opts])
+        # 默认值来自联动表：codec（None=兼容档 mp4v / "avc1"=快速档）
+        with contextlib.suppress(Exception):
+            _cv = _ed.get("codec")
+            _want = str(_cv).lower() if _cv else "mp4v"
+            for _i, (_cc, _lbl) in enumerate(self._enc_opts):
+                if str(_cc).lower() == _want:
+                    self.cmb_enc.setCurrentIndex(_i)
+                    break
         r6.addWidget(self.cmb_enc, 1)
         _vb.addLayout(r6)
         self.enc_hint = CaptionLabel(
@@ -6769,6 +6829,19 @@ class _ExportDialog(MessageBoxBase):
             self._refresh_estimate()
 
         self.chk_range.toggled.connect(_toggle_range)
+        # 默认值来自联动表：range_enabled + range（[t0, t1] 秒）
+        #
+        # 注意 setChecked 会触发上面的 _toggle_range：它只在输入框为空时
+        # 才填全片。所以这里先 setChecked、再覆盖成联动表里的区间。
+        with contextlib.suppress(Exception):
+            _rng = _ed.get("range")
+            if _ed.get("range_enabled") and isinstance(_rng, (list, tuple)) \
+                    and len(_rng) == 2:
+                self.chk_range.setChecked(True)
+                self.ed_t0.setText("%.2f" % float(_rng[0]))
+                self.ed_t1.setText("%.2f" % float(_rng[1]))
+            elif _ed.get("range_enabled"):
+                self.chk_range.setChecked(True)
         r7.addWidget(self.chk_range)
         r7.addWidget(QLabel("从", self))
         r7.addWidget(self.ed_t0)
@@ -6789,6 +6862,9 @@ class _ExportDialog(MessageBoxBase):
         self.chk_noaudio = QCheckBox("不含音轨（只导画面）", self)
         self.chk_noaudio.setToolTip(
             "跳过混音与合流。适合另配 BGM、导出无声素材、或只想快速看画面。")
+        # 默认值来自联动表：with_audio（true=带音轨 -> 不勾「不含音轨」）
+        with contextlib.suppress(Exception):
+            self.chk_noaudio.setChecked(not bool(_ed.get("with_audio", True)))
         r8.addWidget(self.chk_noaudio)
         r8.addStretch(1)
         _vb.addLayout(r8)
