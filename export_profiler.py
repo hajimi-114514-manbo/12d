@@ -160,6 +160,57 @@ def _rss_mb():
     return -1.0
 
 
+def uss_mb():
+    """当前进程 USS（MB）；取不到返回 -1。
+
+    v3.9.5（GPT 审查 `木偶-60秒复验推翻旧结论.md` 第四点要求）：
+
+        「如果 USS 也持续增长，且没有稳定平台，就应该作为内存泄漏或
+          缓存失控问题处理。如果 RSS 增长但 USS 稳定，则更可能是
+          共享内存或分配器保留。」
+
+    这就是 RSS 与 USS 的区别：
+        RSS  包含与其他进程共享的页（Chromium 多进程共享 DLL/资源）
+        USS  只算本进程独占的页 -> 真正反映「本进程自己占了多少」
+
+    取法：Windows 上 psutil 的 memory_full_info().uss 最准；
+    没 psutil 时用 GetProcessMemoryInfo 的 PrivateUsage（近似 USS）。
+    """
+    try:
+        try:
+            import psutil
+            mi = psutil.Process().memory_full_info()
+            _u = getattr(mi, "uss", None)
+            if _u:
+                return round(_u / 1048576.0, 1)
+        except Exception:
+            pass
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                        ("PrivateUsage", ctypes.c_size_t)]
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        h = k32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+            return round(pmc.PrivateUsage / 1048576.0, 1)
+    except Exception:
+        pass
+    return -1.0
+
+
 def snapshot():
     """当前累计的统计（不落盘，测试/调试用）。"""
     out = {}
@@ -179,10 +230,14 @@ def snapshot():
     return out
 
 
-def _format_line(tag, snap, rss):
-    """一行 JSON（jsonl 便于后期用 python/pandas 分析）。"""
+def _format_line(tag, snap, rss, uss=-1.0):
+    """一行 JSON（jsonl 便于后期用 python/pandas 分析）。
+
+    v3.9.5：加 uss_mb。GPT 要求同时看 RSS 与 USS ——
+    RSS 涨而 USS 稳 = 共享页/分配器保留；两者都涨 = 真正的本进程增长。
+    """
     import json
-    rec = {"tag": tag, "rss_mb": rss, "stats": snap}
+    rec = {"tag": tag, "rss_mb": rss, "uss_mb": uss, "stats": snap}
     return json.dumps(rec, ensure_ascii=False)
 
 
@@ -199,7 +254,8 @@ def flush(tag="", clear=True):
     try:
         snap = snapshot()
         rss = _rss_mb()
-        line = _format_line(tag or ("frames=%d" % _FRAME_IDX), snap, rss)
+        uss = uss_mb()
+        line = _format_line(tag or ("frames=%d" % _FRAME_IDX), snap, rss, uss)
     except Exception:
         return ""
     try:
@@ -233,7 +289,8 @@ def finalize():
             st = rec.get("stats") or {}
             print("[profile] 导出性能画像已写入 %s（共 %d 行）"
                   % (out_path(), _OUT_LINES))
-            print("[profile] RSS %.1f MB" % rec.get("rss_mb", -1))
+            print("[profile] RSS %.1f MB  USS %.1f MB"
+                  % (rec.get("rss_mb", -1), rec.get("uss_mb", -1)))
             # v3.9.3：指标名按 GPT 审查后的新口径重排。
             # A 段（取帧，含 L2D pump 等待）：render.src_fig / render.src_bg
             # B 段（贴图+滤镜，任务体内实测）：compose.fig_exec / compose.bg_exec

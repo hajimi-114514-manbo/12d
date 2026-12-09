@@ -1172,6 +1172,22 @@ class L2DRenderer(object):
             # 这里累计本帧所有 seek 往返（含多次切片 + 重载）。
             _seek_ms = 0.0
             _n_seek = 0
+            # v3.9.5（GPT 审查 `木偶-60秒复验推翻旧结论.md` 第三点）：
+            # **seek_calls 比 seek_ms 更有诊断价值** —— 实测 workers=4 时
+            # seek_calls 从 1.10 涨到 1.42，而 workers=1 恒为 1.00。
+            # 说明 4 线程下 42% 的帧需要**第二次 seek 才能到达目标**。
+            #
+            # 原因：seek 命令的 max_steps=64 是单次推进上限（页面侧按
+            # max 切片跨 tick 推进，防止长时间独占主线程）。落后超过
+            # 64 步时 reached=false，这里就要再调一次。
+            #
+            # 所以补 8 个诊断字段，分清「单次变慢」与「需要重试」：
+            _head_before = None      # 首次调用前页面的 head
+            _head_after = None       # 最后一次调用后的 head
+            _attempts = 0            # 实际调用次数（= _n_seek）
+            _restarts = 0            # 触发 _restartMotion 的次数
+            _reloads_n = 0           # 触发重载的次数
+            _reached_first = False   # 是否第一次就到达
             while time.time() < deadline:
                 _t_sk = time.perf_counter() if _RPROF_ON else None
                 r = self.seek(mid, k, dt_ms, max_steps,
@@ -1179,6 +1195,24 @@ class L2DRenderer(object):
                 if _t_sk is not None:
                     _seek_ms += (time.perf_counter() - _t_sk) * 1000.0
                     _n_seek += 1
+                if _RPROF_ON:
+                    with contextlib.suppress(Exception):
+                        if _head_before is None:
+                            # 页面回的 head 是本次调用**之后**的步号；
+                            # 用它反推调用前：head_after - steps
+                            _hb = int(r.get("head", -1))
+                            _st = int(r.get("steps", 0) or 0)
+                            if _hb >= 0:
+                                _head_before = max(0, _hb - _st)
+                        if int(r.get("head", -1)) >= 0:
+                            _head_after = int(r.get("head", -1))
+                        if r.get("restarted"):
+                            _restarts += 1
+                        _attempts = _n_seek
+                        if _n_seek == 1 and (
+                                r.get("reached")
+                                or int(r.get("head", -1)) >= int(k) + 1):
+                            _reached_first = True
                 if r.get("err"):
                     self._last_err = "seek: %s" % r["err"]
                     return None, None
@@ -1303,6 +1337,27 @@ class L2DRenderer(object):
                     _pg = self._last_png_bytes
                     if _pg:
                         _REPF.observe("render.png_bytes", float(_pg))
+                    # ---- v3.9.5：seek 重试原因诊断（GPT 第三点）----
+                    # 核心问题：workers=4 时 seek_calls 涨到 1.42，
+                    # 是「单次推进不够（要重试）」还是「请求顺序造成回拖」？
+                    # 这组字段能直接分辨：
+                    if _n_seek > 1:
+                        _REPF.count("seek.retried_frames", 1)
+                    if _reached_first:
+                        _REPF.count("seek.first_hit", 1)
+                    if _restarts:
+                        _REPF.count("seek.restarts", _restarts)
+                    if _head_before is not None and _head_after is not None:
+                        # gap_before：首次调用前距离目标还差多少步
+                        # 若 > max_steps(64)，说明**单次上限**是被重试的
+                        # 结构性原因（与并发无关，workers=1 也该重试）
+                        _gap = int(k) + 1 - _head_before
+                        _REPF.observe("seek.gap_before", float(_gap))
+                        _REPF.observe("seek.steps_done",
+                                      float(_head_after - _head_before))
+                        if _gap > 64:
+                            _REPF.count("seek.gap_gt_maxsteps", 1)
+                    _REPF.observe("seek.target_k", float(int(k)))
             self._last_ms = (time.time() - t0) * 1000.0
             if img is None or not getattr(img, "size", 0): return None, None
             if not first: return img, None

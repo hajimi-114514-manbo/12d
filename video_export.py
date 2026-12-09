@@ -103,7 +103,7 @@ except Exception:
     _PROF_ON = False
 
 
-def _timed_pass(name, fn):
+def _timed_pass(name, fn, submit_at=None):
     """把计时包进任务**体内**执行（v3.9.3，GPT 审查要求的口径）。
 
     为什么必须在任务内部计时：
@@ -115,22 +115,38 @@ def _timed_pass(name, fn):
 
     上面这种「在调用方计时」的写法，测到的是「bg 完成后 fig 还剩多少」，
     不是 fig 的总执行时间 —— 如果 fig 比 bg 快，结果接近 0。
-    （我 v3.9.0 就是这么写的，据此算出的「非 L2D 197ms」是错的。）
 
-    本函数把 t0/t1 都放在任务体内，测的是**任务真实执行墙钟**，
-    并且因为 t0 在 submit 之后由工作线程取，天然包含了
-    「提交 → 真正开始执行」的线程池排队时间 —— 正是要观察的 D 项。
+    v3.9.5（GPT 审查 `木偶-60秒复验推翻旧结论.md` 第二点）修正一处表述错误：
+
+        旧注释说本函数「包含线程池排队时间」——**这是错的**。
+        `_timed_pass` 是在工作线程**真正开始执行后**才被调用的，
+        所以它只测「执行到结束」，**不含提交后的排队**。
+
+        要独立测排队，必须把 submit 时刻一起传进来：
+
+            submit_at = perf_counter()
+            fut = pool.submit(_timed_pass, name, fn, submit_at)
+
+        此时 queue_ms = 进入任务时刻 - submit 时刻。
+
+    GPT 给的实测证据：workers=1 差 0.2ms、workers=4 差 3.9ms
+    （wait_both - fig_exec）。所以排队**存在但很小**。
 
     关闭埋点时开销 = 一次 bool 判断 + 直接调用 fn()，无额外计时。
     """
     if not _PROF_ON:
         return fn()
-    t0 = time.perf_counter()
+    _t_start = time.perf_counter()
+    if submit_at is not None:
+        with contextlib.suppress(Exception):
+            _EPF_MOD.record(name + ".queue",
+                            (_t_start - float(submit_at)) * 1000.0)
     try:
         return fn()
     finally:
         with contextlib.suppress(Exception):
-            _EPF_MOD.record(name, (time.perf_counter() - t0) * 1000.0)
+            _EPF_MOD.record(name + ".exec",
+                            (time.perf_counter() - _t_start) * 1000.0)
 
 # 字幕描边宽度 = 字号 × 此比例（引擎原值 0.12em，#2e2312）。
 # v3.6.x 用户反馈「黑边太粗」，收到 0.075（55px 字 -> 7px 降到 4px）。
@@ -3661,7 +3677,27 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     # bbox，**只把该区域切出来过滤镜**，再按 alpha-over 叠回。
                     # padding 取 12px —— Sobel(ksize=3) + GaussianBlur 的
                     # 边缘效应实测需要 8px 左右，12 留了余量。
-                    _tmp = np.zeros((H, W, 4), np.uint8)
+                    # v3.9.5（GPT 第四点）：_tmp 是每帧每个带滤镜立绘
+                    # **新分配的整画布数组**（1920x1080 RGBA = 8.29 MB）。
+                    # RSS 线性增长（w1 614→1362MB，w4 1701→2464MB）的
+                    # 首要嫌疑就是它 —— 但 GPT 提醒：不能直接归因，
+                    # NumPy 大块内存走原生分配器，释放后可能不还给 OS。
+                    # 所以先**计量**，不急着改成 scratch buffer：
+                    #   tmp.alloc_ms     分配本身耗时（np.zeros 要清零）
+                    #   tmp.alloc_bytes  每次分配字节数
+                    #   tmp.alloc_count  累计分配次数
+                    if _PROF_ON:
+                        _t_alloc = time.perf_counter()
+                        _tmp = np.zeros((H, W, 4), np.uint8)
+                        with contextlib.suppress(Exception):
+                            _EPF_MOD.record(
+                                "fig.tmp_alloc",
+                                (time.perf_counter() - _t_alloc) * 1000.0)
+                            _EPF_MOD.count("fig.tmp_alloc_bytes",
+                                           int(H) * int(W) * 4)
+                            _EPF_MOD.count("fig.tmp_alloc_count", 1)
+                    else:
+                        _tmp = np.zeros((H, W, 4), np.uint8)
                     _paste_rgba(_tmp, img, lay, static=st)
                     _ta = _tmp[..., 3]
                     _rows = np.any(_ta > 0, axis=1)
@@ -3714,8 +3750,10 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             #     compose.bg_exec / compose.fig_exec  任务体内执行耗时（含排队）
             #     compose.fig_wait                    调用方等 Future 的时间
             # 二者之差 = 调用方已经等掉的部分，能区分「任务慢」与「排队慢」。
-            f1 = _fx_pool().submit(_timed_pass, "compose.bg_exec", _bg_pass)
-            f2 = _fx_pool().submit(_timed_pass, "compose.fig_exec", _fig_pass)
+            # v3.9.5：把 submit 时刻一起传进去，才能独立测排队
+            _t_sub = time.perf_counter()
+            f1 = _fx_pool().submit(_timed_pass, "compose.bg", _bg_pass, _t_sub)
+            f2 = _fx_pool().submit(_timed_pass, "compose.fig", _fig_pass, _t_sub)
             if _PROF_ON:
                 _t_w0 = time.perf_counter()
                 f1.result()               # 异常照常上抛（语义同串行）
@@ -3729,10 +3767,11 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         else:
             # 单层情况：也要测，且要区分是哪一层（原来完全没有埋点，
             # 导致「只有一层」的场景统计缺失 —— GPT 也指出了这点）
+            _t_sub1 = time.perf_counter()
             if bg_jobs:
-                _timed_pass("compose.bg_exec", _bg_pass)
+                _timed_pass("compose.bg", _bg_pass, _t_sub1)
             if fig_jobs:
-                _timed_pass("compose.fig_exec", _fig_pass)
+                _timed_pass("compose.fig", _fig_pass, _t_sub1)
         # canvas 已由 _bg_pass 填好（命中=缓存直写、非命中=转换拷贝）
         # v3.5.9：fig 层 alpha-over 先裁剪到 alpha 非零包围盒——立绘通常
         # 只占画面一块，bbox 外的 fig 全透明（混合恒等，canvas 不变），
