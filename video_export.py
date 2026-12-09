@@ -89,6 +89,19 @@ _SUB_LOCK = threading.RLock()
 _TYPEWRITER_MS = 60        # 打字机每字符毫秒
 _TYPEWRITER_FADE = 0.5     # 单字渐显秒数
 _TEXT_BASE_PX = 55         # 正文字号（1440 布局基准 px，从引擎截图实测）
+
+# v3.9.0 P0 性能埋点开关（模块级缓存，导出热路径只读这个 bool）。
+#
+# 为什么缓存：compose_frame 每帧调多次，每次都 os.environ.get() 会累积开销。
+# 副作用：进程中途改环境变量需重启导出才生效（可接受，埋点本就是开/关两态）。
+# 值由 export_profiler.enabled() 统一判定（它自己也会缓存）。
+try:
+    import export_profiler as _EPF_MOD
+    _PROF_ON = bool(_EPF_MOD.enabled())
+except Exception:
+    _EPF_MOD = None
+    _PROF_ON = False
+
 # 字幕描边宽度 = 字号 × 此比例（引擎原值 0.12em，#2e2312）。
 # v3.6.x 用户反馈「黑边太粗」，收到 0.075（55px 字 -> 7px 降到 4px）。
 # **预览 stage_view._SUB_OUTLINE 必须同步**，否则预览/导出两套观感。
@@ -3630,8 +3643,21 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         if bg_jobs and fig_jobs:
             f1 = _fx_pool().submit(_bg_pass)
             f2 = _fx_pool().submit(_fig_pass)
-            f1.result()               # 异常照常上抛（语义同串行）
-            f2.result()
+            # v3.9.0 P0 埋点：分开量 bg / fig 两层各自的耗时（含内层线程排队）。
+            # GPT 怀疑内层 _FX_POOL 只有 2 线程会成为瓶颈 —— 先量出来再决定。
+            if _PROF_ON:
+                _t_bg0 = time.perf_counter()
+                f1.result()               # 异常照常上抛（语义同串行）
+                _bg_ms = (time.perf_counter() - _t_bg0) * 1000.0
+                _t_fig0 = time.perf_counter()
+                f2.result()
+                _fig_ms = (time.perf_counter() - _t_fig0) * 1000.0
+                with contextlib.suppress(Exception):
+                    _EPF_MOD.record("compose.bg", _bg_ms)
+                    _EPF_MOD.record("compose.fig", _fig_ms)
+            else:
+                f1.result()               # 异常照常上抛（语义同串行）
+                f2.result()
         else:
             _bg_pass()
             _fig_pass()
@@ -3671,7 +3697,16 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 _pa = 1.0 - 0.85 * max(0.0, min(1.0, _k))   # 最低留 15%
             except Exception:
                 _pa = 1.0
-        _draw_dialogue(canvas, proj, t, aid, panel_alpha=_pa)
+        # v3.9.0 P0 埋点：字幕单独计时（用户问过"字幕慢"，实测只占 0.5~3.8ms，
+        # 这里持续记录，将来若变慢能立刻从画像里看出来）。
+        if _PROF_ON:
+            _t_sub0 = time.perf_counter()
+            _draw_dialogue(canvas, proj, t, aid, panel_alpha=_pa)
+            with contextlib.suppress(Exception):
+                _EPF_MOD.record("compose.sub",
+                                (time.perf_counter() - _t_sub0) * 1000.0)
+        else:
+            _draw_dialogue(canvas, proj, t, aid, panel_alpha=_pa)
     # v3.6.2：转场的视频侧近似——在背景轨（最底可见视频轨）的片段进出
     # 边界把整帧向黑场淡化（fade-through-black）。
     #
@@ -4540,6 +4575,12 @@ try:
                         msg = "%s｜⚠ %s" % (msg, _ph)
             with contextlib.suppress(Exception):
                 export_progress_done(ok, msg)
+            # v3.9.0 P0 埋点：把剩余统计刷盘并打印汇总（幂等，未开启时无操作）。
+            # 放这里而不是 run() 的各出口，理由同上面的进度快照：
+            # run() 有 8 个出口，集中到这里才不会漏。
+            if _PROF_ON:
+                with contextlib.suppress(Exception):
+                    _EPF_MOD.finalize()
             # v3.8.6：**完成哨兵文件**（剧本创作会话提的需求）。
             #
             # 它原来只能靠「文件不涨了 + CPU 还在烧」猜导出结束没有，
@@ -4646,12 +4687,25 @@ try:
                 enc_err = []
 
                 def _wait_one():
-                    """等最老的编码任务完成，并检查它是否失败。"""
+                    """等最老的编码任务完成，并检查它是否失败。
+
+                    v3.9.0 P0 埋点：enc.wait 统计「编码线程是否跟不上」。
+                    只有它持续增长，才说明背压（_PEND_MAX）在拖慢写循环。
+                    """
                     if not pending:
                         return
                     try:
                         fu = pending.popleft()
+                        _t_enc = time.perf_counter() if _PROF_ON else None
                         okw = fu.result()
+                        if _t_enc is not None:
+                            try:
+                                import export_profiler as _EP3
+                                _EP3.record("enc.wait",
+                                            (time.perf_counter() - _t_enc)
+                                            * 1000.0)
+                            except Exception:
+                                pass
                     except Exception as e:      # write 抛异常
                         enc_err.append(repr(e))
                         return
@@ -4831,7 +4885,20 @@ try:
                         window.append(pool.submit(self._compose_parallel,
                                                   _t0 + nxt / fps))
                         nxt += 1
-                    frame = window.popleft().result()
+                    # v3.9.0 P0 埋点：`window.popleft().result()` 是队头阻塞点。
+                    # GPT 指出：帧 0 用 300ms、帧 1~7 已完成，写循环仍要等帧 0。
+                    # 只有量出这个等待，才知道外层并行到底有没有被队头拖住。
+                    # （popleft 本身是 O(1)，真正的等待在 .result()）
+                    _fu = window.popleft()
+                    _t_wait0 = time.perf_counter() if _PROF_ON else None
+                    frame = _fu.result()
+                    if _t_wait0 is not None:
+                        try:
+                            import export_profiler as _EP2
+                            _EP2.record("frame.wait",
+                                        (time.perf_counter() - _t_wait0) * 1000.0)
+                        except Exception:
+                            pass
                     if frame.shape[0] != H or frame.shape[1] != W:
                         frame = cv2.resize(frame, (W, H),
                                            interpolation=cv2.INTER_AREA)
@@ -4853,6 +4920,11 @@ try:
                     while len(pending) >= _PEND_MAX:
                         _wait_one()
                     written += 1
+                    # v3.9.0 P0 埋点：每帧记一次（满 300 帧自动 flush 一行）。
+                    # tick_frame 内部先判 enabled()，关闭时就是一次 bool 判断。
+                    if _PROF_ON:
+                        with contextlib.suppress(Exception):
+                            _EPF_MOD.tick_frame()
                     # v3.8.3 分段：当前段写满 -> 收尾本段、开下一段
                     if _seg_manifest is not None and _seg_target > 0:
                         _seg_written += 1

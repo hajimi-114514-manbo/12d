@@ -36,6 +36,67 @@ import numpy as np
 import contextlib
 
 _V_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+# ======================= 性能埋点（v3.9.0 P0，纯统计）=======================
+#
+# 只统计，不改任何时序/像素逻辑。默认关闭（MUPPET_EXPORT_PROFILE 未设时零开销）。
+#
+# 为什么要在这里埋：GPT 指出长片 2.6~4.3 fps 与短片 10~16 fps 差 6~9 倍，
+# 但现有源码里已经有多处防增长机制（帧窗口 nw*2、编码队列 nw*4、缓存字节预算），
+# 不能靠猜。必须先量出「请求入队到被服务」的等待是否随导出时间增长。
+#
+# 统计两项：
+#   pump.wait    入队 -> _serve 开始
+#   pump.qdepth  入队瞬间的队列深度（看是否越积越多）
+class _PumpProf(object):
+    __slots__ = ("on", "_lock", "_pending")
+
+    def __init__(self):
+        self.on = False          # 由 _probe() 在首次使用时探测
+        self._lock = threading.Lock()
+        self._pending = {}       # id(job) -> (t_enqueue, qsize)
+
+    def _probe(self):
+        try:
+            import export_profiler as _EP
+            self.on = bool(_EP.enabled())
+        except Exception:
+            self.on = False
+
+    def enqueue(self, jid, t0, qsize):
+        """记录入队时刻与队列深度。"""
+        try:
+            with self._lock:
+                self._pending[jid] = t0
+                # 字典上限保护：异常情况下未配对的条目不会无限增长
+                if len(self._pending) > 4096:
+                    for k in list(self._pending)[:2048]:
+                        self._pending.pop(k, None)
+        except Exception:
+            pass
+        try:
+            import export_profiler as _EP
+            _EP.observe("pump.qdepth", qsize)
+        except Exception:
+            pass
+
+    def served(self, jid):
+        """_serve 开始时调用：算 pump.wait。"""
+        try:
+            with self._lock:
+                t0 = self._pending.pop(jid, None)
+            if t0 is None:
+                return
+            import export_profiler as _EP
+            _EP.record("pump.wait", (time.perf_counter() - t0) * 1000.0)
+        except Exception:
+            pass
+
+
+_PROF = _PumpProf()
+_PROF._probe()
+
 if _V_DIR not in sys.path:
     sys.path.insert(0, _V_DIR)
 
@@ -475,6 +536,12 @@ class L2DAnimPump(object):
             job.wants_switch = wants_switch
         # 入队放在锁外：queue.put 自身线程安全，没必要占着 lane 锁做 IO。
         self._bump("requests")
+        # v3.9.0 P0 埋点：记录入队时刻与队列深度。
+        # pump.wait 统计的是「入队到 _serve 开始」的等待，所以这里只打时间戳，
+        # _serve 里再算差值。_job 上没法加属性（__slots__），用模块级字典。
+        if _PROF.on:
+            import time as _t
+            _PROF.enqueue(id(job), _t.perf_counter(), self._q.qsize())
         self._q.put(job)
         # **饥饿检测**（真死锁场景）：导出 worker 若在 GUI 主线程里被同步
         # 调用（bench 脚本/单测常这么写 `w.run()`），占住主线程的就是发起
@@ -605,6 +672,25 @@ class L2DAnimPump(object):
         ln.lip —— 那三个字段是「当前时间线位置」的可变状态，而 job 是
         「已经排进队列的某一帧」。两者在并发导出下会错位（见 _Job 注释）。
         """
+        # v3.9.0 P0 埋点：算「入队 -> 开始服务」的等待（pump.wait），
+        # 并统计 _serve 自身耗时（pump.serve）。都只在开启时才算。
+        _t_serve0 = None
+        if _PROF.on:
+            _PROF.served(id(job))
+            _t_serve0 = time.perf_counter()
+        try:
+            self._serve_inner(job)
+        finally:
+            if _t_serve0 is not None:
+                try:
+                    import export_profiler as _EP
+                    _EP.record("pump.serve",
+                               (time.perf_counter() - _t_serve0) * 1000.0)
+                except Exception:
+                    pass
+
+    def _serve_inner(self, job):
+        """_serve 的实际实现（原逻辑原样搬入，便于外层统一计时）。"""
         ln = job.lane
         k = int(job.k)
         dt = float(job.dt)
@@ -630,6 +716,9 @@ class L2DAnimPump(object):
         if ln.grid != dt:
             ln.grid = dt
             ln.head = 0                         # 网格变了：页面从头走
+        # v3.9.0 P0 埋点：render_animated 是 _serve 里最大的一块，
+        # 单独统计它才能把「pump.serve 总耗时」拆成「渲染 vs 其他」。
+        _t_render0 = time.perf_counter() if _PROF.on else None
         img, new_roi = rd.render_animated({"ref": ref, "motion": motion,
                                            "expression": expression,
                                            "lip": lip,
@@ -642,6 +731,14 @@ class L2DAnimPump(object):
                                            "motion_switch": want_switch},
                                           model_id=ln.mid, k=k, dt_ms=dt,
                                           roi=ln.roi)
+        if _t_render0 is not None:
+            try:
+                import export_profiler as _EP
+                # 单位与 GPT 要求的 render.total 对齐
+                _EP.record("render.total",
+                           (time.perf_counter() - _t_render0) * 1000.0)
+            except Exception:
+                pass
         # 切换权在 request() 锁内已取走，这里不需要再改共享标志
         # （原来这里有 `ln.motion_changed = False`，是「谁最后跑谁清」的竞态源）。
         if new_roi:
