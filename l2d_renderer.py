@@ -257,6 +257,9 @@ class L2DRenderer(object):
         self._boot_wait = 0.0
         self._last_err = ""
         self._renders = 0
+        # v3.9.3 P0 埋点：最近一次抓图的 PNG 字节数（_decode_dataurl 写）。
+        # 用于判断「grab 变慢是 ROI 变大，还是同样面积下编码/传输退化」。
+        self._last_png_bytes = 0
         self._reloads = 0           # 重载+重走次数（ring 盖不住/回拖才触发）
         self._manual_on = None      # 页面手动时钟的本地镜像（幂等用）
         self._last_ms = 0.0
@@ -1273,6 +1276,15 @@ class L2DRenderer(object):
             # v3.9.2 P0 埋点：grab 段（toDataURL + base64 + PNG 解码）。
             # 与上面的 seek 段分开记，才能回答 GPT 的问题：
             #   「PNG 编码时间是否随时间退化 / IPC 是否变慢」
+            #
+            # v3.9.3 补充（GPT 审查 `木偶-v3.9.2-P0埋点审查.md` 第 3 点）：
+            # 只记 grab 总耗时**无法判断是不是 ROI 变大导致变慢**。
+            # 补三组统计：
+            #   render.roi_pixels  ROI 像素量（wg×ht）—— 看面积是否随时间增长
+            #   render.png_bytes   解码后的 PNG 字节数（页面压缩结果）
+            #   render.out_pixels  返回图的像素量（最终解码尺寸）
+            # 若 roi_pixels 稳定而 grab 涨 -> 是编码/传输/解码退化；
+            # 若 roi_pixels 也涨 -> 是 ROI 生命周期问题（lane 重建/换装/段复位）。
             if _t_gr is not None:
                 with contextlib.suppress(Exception):
                     _REPF.record("render.grab",
@@ -1280,6 +1292,17 @@ class L2DRenderer(object):
                     _REPF.record("render.seek", _seek_ms)
                     if _n_seek:
                         _REPF.observe("render.seek_calls", float(_n_seek))
+                    if roi is not None:
+                        with contextlib.suppress(Exception):
+                            _REPF.observe("render.roi_pixels",
+                                          float(int(roi[2]) * int(roi[3])))
+                    if img is not None and getattr(img, "size", 0):
+                        _REPF.observe("render.out_pixels",
+                                      float(img.shape[0] * img.shape[1]))
+                    # PNG 字节数由 _decode_dataurl 顺手记（那里才拿得到 raw）
+                    _pg = self._last_png_bytes
+                    if _pg:
+                        _REPF.observe("render.png_bytes", float(_pg))
             self._last_ms = (time.time() - t0) * 1000.0
             if img is None or not getattr(img, "size", 0): return None, None
             if not first: return img, None
@@ -1416,6 +1439,10 @@ class L2DRenderer(object):
         except Exception as e:
             self._last_err = "b64: %r" % (e,)
             return None
+        # v3.9.3 P0 埋点：记下本次 PNG 字节数（解码前），供 grab 侧统计。
+        # GPT 要求区分「同样面积下编码/传输退化」与「ROI 变大」，
+        # 这个值配合 render.roi_pixels 就能判断。
+        self._last_png_bytes = len(raw)
 
         # ① 首选 imagecodecs 的 spng（快 55%，逐像素等价）
         try:

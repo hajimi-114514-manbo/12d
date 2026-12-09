@@ -234,16 +234,31 @@ def finalize():
             print("[profile] 导出性能画像已写入 %s（共 %d 行）"
                   % (out_path(), _OUT_LINES))
             print("[profile] RSS %.1f MB" % rec.get("rss_mb", -1))
+            # v3.9.3：指标名按 GPT 审查后的新口径重排。
+            # A 段（取帧，含 L2D pump 等待）：render.src_fig / render.src_bg
+            # B 段（贴图+滤镜，任务体内实测）：compose.fig_exec / compose.bg_exec
+            # C 段（最终合成）：compose.sub + frame.wait 之外的合成
+            # 另附 grab 细项（seek/grab 是 A 段内部拆分）
             for k in ("pump.wait", "pump.serve", "render.total",
-                      "render.seek", "render.grab", "compose.fig",
-                      "compose.bg", "compose.sub",
+                      "render.seek", "render.grab",
+                      "render.src_fig", "render.src_bg",
+                      "compose.fig_exec", "compose.bg_exec",
+                      "compose.wait_both", "compose.sub",
                       "frame.wait", "enc.wait"):
                 v = st.get(k)
                 if v:
-                    print("[profile]   %-14s n=%-5d avg=%7.2f p50=%7.2f "
+                    print("[profile]   %-16s n=%-5d avg=%7.2f p50=%7.2f "
                           "p95=%7.2f max=%8.2f ms"
                           % (k, v["n"], v["avg"], v["p50"],
                              v["p95"], v["max"]))
+            # ROI / PNG 尺寸类（GPT 第 3 点要求：判断 grab 变慢是面积还是编码）
+            for k in ("render.roi_pixels", "render.png_bytes",
+                      "render.out_pixels", "render.seek_calls"):
+                v = st.get(k)
+                if v:
+                    print("[profile]   %-16s n=%-5d avg=%10.0f p95=%10.0f "
+                          "max=%10.0f  (像素/字节)"
+                          % (k, v["n"], v["avg"], v["p95"], v["max"]))
             # v3.9.2：计数类指标（不是耗时，不能走上面那条格式）。
             # vsrc.* 来自 VideoSource.stats（GPT 点名要的 seek/seq_reads/
             # cache_hits），render.seek_calls 是每帧 seek 往返次数。

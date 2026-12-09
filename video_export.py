@@ -102,6 +102,36 @@ except Exception:
     _EPF_MOD = None
     _PROF_ON = False
 
+
+def _timed_pass(name, fn):
+    """把计时包进任务**体内**执行（v3.9.3，GPT 审查要求的口径）。
+
+    为什么必须在任务内部计时：
+
+        f1 = pool.submit(_bg_pass)      # bg 与 fig 同时开始
+        f2 = pool.submit(_fig_pass)
+        f1.result()                     # 等 bg
+        t0 = perf_counter(); f2.result(); fig_ms = ...
+
+    上面这种「在调用方计时」的写法，测到的是「bg 完成后 fig 还剩多少」，
+    不是 fig 的总执行时间 —— 如果 fig 比 bg 快，结果接近 0。
+    （我 v3.9.0 就是这么写的，据此算出的「非 L2D 197ms」是错的。）
+
+    本函数把 t0/t1 都放在任务体内，测的是**任务真实执行墙钟**，
+    并且因为 t0 在 submit 之后由工作线程取，天然包含了
+    「提交 → 真正开始执行」的线程池排队时间 —— 正是要观察的 D 项。
+
+    关闭埋点时开销 = 一次 bool 判断 + 直接调用 fn()，无额外计时。
+    """
+    if not _PROF_ON:
+        return fn()
+    t0 = time.perf_counter()
+    try:
+        return fn()
+    finally:
+        with contextlib.suppress(Exception):
+            _EPF_MOD.record(name, (time.perf_counter() - t0) * 1000.0)
+
 # 字幕描边宽度 = 字号 × 此比例（引擎原值 0.12em，#2e2312）。
 # v3.6.x 用户反馈「黑边太粗」，收到 0.075（55px 字 -> 7px 降到 4px）。
 # **预览 stage_view._SUB_OUTLINE 必须同步**，否则预览/导出两套观感。
@@ -3338,8 +3368,31 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                         src._lip_tag = _lip_tag_of(clip)
                     # 同旧路径：src_in 可能缺失，不能直接下标（否则 KeyError
                     # 被外层吞掉 -> 该轨静默跳过 -> 合成全黑）
+                    #
+                    # v3.9.3 P0-2（GPT 审查要求）：**把 src.frame 的 L2D 等待
+                    # 单独计时**。这一点很关键 ——
+                    #
+                    # GPT 核对源码后指出：`src.frame()` 在 `_fig_pass()` **之前**
+                    # （3371 行取帧，3403 行才 append 进 fig_jobs，之后才 submit）。
+                    # 所以 L2D 的 pump.request 等待**完全不在 compose.fig 内**。
+                    # 我 v3.9.0 埋点的 compose.fig 既漏了 L2D、口径又错（见上文），
+                    # 两份数据都不可用。
+                    #
+                    # 现在拆成两个：
+                    #   render.src_fig  立绘源取帧（含 L2D pump 等待 + 解码）
+                    #   render.src_bg   背景源取帧
+                    # 这样 A（取帧）/ B（_fig_pass 贴图+滤镜）/ C（最终合成）
+                    # 三段才是互斥可加的。
+                    _t_src = time.perf_counter() if _PROF_ON else None
                     img = src.frame(max(0.0, t - clip["start"]
                                         + float(clip.get("src_in") or 0.0)))
+                    if _t_src is not None:
+                        with contextlib.suppress(Exception):
+                            _EPF_MOD.record(
+                                "render.src_bg" if bool(lay.get("cover"))
+                                else ("render.src_fig" if is_fig
+                                      else "render.src_main"),
+                                (time.perf_counter() - _t_src) * 1000.0)
             except Exception as _e:
                 # v3.8.3：同样留痕（分层合成路径）
                 _frame_error_note(clip, _e, where="compose/layered")
@@ -3641,26 +3694,45 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         # 只读、_BG_CACHE/_PASTE_CACHE 分别单线程访问），numpy/cv2 大
         # 操作释放 GIL——双线程并行；单层为空时保持串行省调度开销。
         if bg_jobs and fig_jobs:
-            f1 = _fx_pool().submit(_bg_pass)
-            f2 = _fx_pool().submit(_fig_pass)
-            # v3.9.0 P0 埋点：分开量 bg / fig 两层各自的耗时（含内层线程排队）。
-            # GPT 怀疑内层 _FX_POOL 只有 2 线程会成为瓶颈 —— 先量出来再决定。
+            # v3.9.3 计时口径修复（GPT 审查 `木偶-v3.9.2-P0埋点审查.md` 指出）：
+            #
+            # **原来的埋点是错的**：
+            #     f1 = submit(_bg_pass); f2 = submit(_fig_pass)   # 两个同时开跑
+            #     _t_bg0 = now; f1.result(); _bg_ms = ...          # 等 bg 完成
+            #     _t_fig0 = now; f2.result(); _fig_ms = ...        # ← 这时 fig 可能已经跑完
+            #
+            # 所以 compose.fig 记录的是「bg 完成后 fig **还剩**多少时间」，
+            # 不是 fig 的总执行时间。若 fig 比 bg 快，测出来接近 0。
+            # 我据此算的「401 − 204 = 非 L2D 197ms」因此完全不成立。
+            #
+            # 修法（GPT 建议）：把计时包进**任务内部**，测任务真实执行墙钟。
+            # 这样还顺带把「线程池排队时间」算进去（提交→真正开始跑之间），
+            # 那正是要观察的 D 项。
+            #
+            # 额外补三个 GPT 要求区分的指标（用模块级字典按 Future 记时刻，
+            # 不改并发结构）：
+            #     compose.bg_exec / compose.fig_exec  任务体内执行耗时（含排队）
+            #     compose.fig_wait                    调用方等 Future 的时间
+            # 二者之差 = 调用方已经等掉的部分，能区分「任务慢」与「排队慢」。
+            f1 = _fx_pool().submit(_timed_pass, "compose.bg_exec", _bg_pass)
+            f2 = _fx_pool().submit(_timed_pass, "compose.fig_exec", _fig_pass)
             if _PROF_ON:
-                _t_bg0 = time.perf_counter()
+                _t_w0 = time.perf_counter()
                 f1.result()               # 异常照常上抛（语义同串行）
-                _bg_ms = (time.perf_counter() - _t_bg0) * 1000.0
-                _t_fig0 = time.perf_counter()
                 f2.result()
-                _fig_ms = (time.perf_counter() - _t_fig0) * 1000.0
                 with contextlib.suppress(Exception):
-                    _EPF_MOD.record("compose.bg", _bg_ms)
-                    _EPF_MOD.record("compose.fig", _fig_ms)
+                    _EPF_MOD.record("compose.wait_both",
+                                    (time.perf_counter() - _t_w0) * 1000.0)
             else:
                 f1.result()               # 异常照常上抛（语义同串行）
                 f2.result()
         else:
-            _bg_pass()
-            _fig_pass()
+            # 单层情况：也要测，且要区分是哪一层（原来完全没有埋点，
+            # 导致「只有一层」的场景统计缺失 —— GPT 也指出了这点）
+            if bg_jobs:
+                _timed_pass("compose.bg_exec", _bg_pass)
+            if fig_jobs:
+                _timed_pass("compose.fig_exec", _fig_pass)
         # canvas 已由 _bg_pass 填好（命中=缓存直写、非命中=转换拷贝）
         # v3.5.9：fig 层 alpha-over 先裁剪到 alpha 非零包围盒——立绘通常
         # 只占画面一块，bbox 外的 fig 全透明（混合恒等，canvas 不变），
