@@ -4971,17 +4971,27 @@ try:
                         if n // max(1, _seg_target) > _SEG.MAX_SEGMENTS:
                             _seg_target = max(15, n // _SEG.MAX_SEGMENTS + 1)
                         _seg_sig = _SEG.proj_hash(self.proj, self.aid)
+                        # v3.10.2：区间指纹（修复 P1-1：不同区间复用错误分段）
+                        #
+                        # 全片总帧数要现算 —— 上面那个 `n` 在有 time_range 时
+                        # 已经被改成**区间帧数**了（4849 行），不能当全片用。
+                        _seg_full = max(1, int(round(
+                            V.project_duration(self.proj, self.aid) * fps)))
+                        _seg_rsig = _SEG.range_sig(
+                            self.time_range, fps, _seg_full)
                         _seg_manifest = _SEG.SegmentManifest(
                             _seg_dir, total_frames=n, fps=fps,
                             segment_frames=_seg_target, out_path=self.path,
-                            proj_sig=_seg_sig)
+                            proj_sig=_seg_sig,
+                            range_sig=_seg_rsig)
                         # 断点续传：读旧 manifest，校验各段，跳过已完成的
                         _seg_manifest.load()
                         # v3.8.3：**先校验工程指纹，再决定能不能复用旧段**。
                         # 这一步必须在下面覆盖字段之前做 —— 否则旧指纹被
                         # 新的盖掉，就永远比不出来了（等于没防）。
+                        # v3.10.2：连区间一起校验（修复 P1-1）
                         _sig_ok, _sig_why = _seg_manifest.check_project(
-                            _seg_sig)
+                            _seg_sig, _seg_rsig)
                         if not _sig_ok:
                             # 工程变了：旧段不能用于合并（会音画错乱），
                             # 但**不要直接删**——v3.8.5 改为移到备份目录。
@@ -5022,7 +5032,8 @@ try:
                             _seg_manifest = _SEG.SegmentManifest(
                                 _seg_dir, total_frames=n, fps=fps,
                                 segment_frames=_seg_target,
-                                out_path=self.path, proj_sig=_seg_sig)
+                                out_path=self.path, proj_sig=_seg_sig,
+                                range_sig=_seg_rsig)
                         _seg_manifest.data["total_frames"] = n
                         _seg_manifest.data["fps"] = fps
                         _seg_manifest.data["segment_frames"] = _seg_target

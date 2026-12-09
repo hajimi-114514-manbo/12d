@@ -120,7 +120,69 @@ def _existing_muppet(port):
     return None
 
 
+def _parse_time_range(args, dur=None):
+    """解析 from_sec / to_sec -> (time_range|None, err)。
+
+    v3.10.2：**统一两处（export.run / export.parallel）的区间校验。**
+
+    ## 为什么必须收在这里
+
+    实测发现三个边界问题（2026-12-10）：
+
+      ① **起点 ≥ 片尾** -> total=1，但渲染第 18000 帧（工程只有 15331 帧）
+         -> 越界取帧，出黑帧或异常
+      ② **to_sec = Infinity** -> `int(round(inf * fps))` 抛
+         `OverflowError: cannot convert float infinity to integer`
+         -> **整个导出崩掉**
+      ③ **from_sec = Infinity** -> 区间被丢弃 -> 静默导全片
+         （用户以为只导一段，实际导了 511 秒）
+
+    返回 (time_range, err)：
+        两者都 None -> (None, "")        不指定，导全片
+        合法        -> ((a, b), "")      已裁到 [0, dur]
+        非法        -> (None, "原因")    调用方应 return False
+
+    参数：
+        dur  工程总时长（秒）；给了才会裁超界的 to_sec
+    """
+    import math
+
+    f = args.get("from_sec")
+    t = args.get("to_sec")
+    if f is None and t is None:
+        return None, ""
+    if f is None or t is None:
+        return None, ("from_sec 与 to_sec 必须同时给（缺一不能确定区间）；"
+                      "要导全片请两个都不传")
+    try:
+        fv, tv = float(f), float(t)
+    except (TypeError, ValueError):
+        return None, "from_sec / to_sec 必须是数字（秒）"
+
+    # ① 非有限数（NaN / ±Infinity）—— 必须显式拒，否则下面 int() 会崩
+    if not (math.isfinite(fv) and math.isfinite(tv)):
+        return None, ("from_sec / to_sec 必须是有限数字（不能是 NaN 或 Infinity）")
+
+    if fv < 0:
+        return None, "from_sec 不能为负（收到 %g）" % fv
+    if tv <= fv:
+        return None, "to_sec 必须大于 from_sec（收到 %g <= %g）" % (tv, fv)
+
+    # ② 裁到片尾；③ 起点越过片尾直接拒
+    if dur is not None and dur > 0:
+        if fv >= dur:
+            return None, ("from_sec=%.2fs 已超过工程总时长 %.2fs，"
+                          "该区间没有任何画面可导" % (fv, dur))
+        if tv > dur:
+            tv = float(dur)
+            if tv <= fv:
+                return None, ("裁剪到时长后区间为空（from=%.2f, dur=%.2f）"
+                              % (fv, dur))
+    return (fv, tv), ""
+
+
 def _read_version():
+    """读版本号（给 remote 的 state.get 用）。"""
     try:
         with open(os.path.join(_HERE, "version.json"), encoding="utf8") as f:
             return str(json.load(f).get("version", "?"))
@@ -1923,17 +1985,17 @@ def _cmd_export_run(wb, args):
             # v3.8.7：时间段导出（UI 同步支持）
             #   from_sec / to_sec  区间秒数；缺省 = 全片
             #   两者都给且 to>from 才生效，否则忽略（不让调用方猜错）
-            _tr = None
+            # v3.10.2：统一区间校验（非有限数 / 越界 / 缺一）
+            _tr_dur = None
             try:
-                _f = args.get("from_sec")
-                _t = args.get("to_sec")
-                if _f is not None and _t is not None:
-                    _fv, _tv = float(_f), float(_t)
-                    if _fv >= 0 and _tv > _fv:
-                        _tr = (_fv, _tv)
-            except (TypeError, ValueError):
-                return (False, "from_sec/to_sec 必须是数字（秒），"
-                               "且 to_sec > from_sec", None)
+                import video_model as _VM
+                _tr_dur = float(_VM.project_duration(
+                    getattr(wb, "proj", None) or {}, None))
+            except Exception:
+                _tr_dur = None
+            _tr, _tr_err = _parse_time_range(args, dur=_tr_dur)
+            if _tr_err:
+                return False, _tr_err, None
             # v3.8.7：是否带音轨。默认 True（老行为不变）
             _wa = args.get("with_audio")
             _wa = True if _wa is None else bool(_wa)
@@ -2334,11 +2396,13 @@ def _cmd_export_resume(wb, args):
     # ---- 复核各段状态 ----
     try:
         import export_segments as _SEG
+        # v3.10.2：续传时把区间指纹也带上，否则 resume 会跳过校验
         mf = _SEG.SegmentManifest(
             segdir, total_frames=int(meta.get("total_frames") or 0),
             fps=float(meta.get("fps") or 0),
             segment_frames=int(meta.get("segment_frames") or 0),
-            out_path=str(meta.get("out_path") or ""))
+            out_path=str(meta.get("out_path") or ""),
+            range_sig=str(meta.get("range_sig") or ""))
         mf.data.update(meta)
     except Exception as e:
         return False, "分段模块不可用：%r" % (e,), None
@@ -2550,17 +2614,18 @@ def _cmd_export_parallel(wb, args):
     # 调用方只能退回单进程的 export.run。
     #
     # 两者都给且 to > from 才生效，否则忽略（不让调用方猜错）。
-    _tr = None
+    #
+    # v3.10.2：统一区间校验（非有限数 / 越界 / 缺一）。
+    # 传 dur 进去，让 to_sec 超出片尾时自动裁掉，
+    # 起点越过片尾时明确报错 —— 而不是静默导 1 帧越界画面。
+    _tr_dur = None
     try:
-        _f = args.get("from_sec")
-        _t = args.get("to_sec")
-        if _f is not None and _t is not None:
-            _fv, _tv = float(_f), float(_t)
-            if _fv >= 0 and _tv > _fv:
-                _tr = (_fv, _tv)
-    except (TypeError, ValueError):
-        return (False, "from_sec/to_sec 必须是数字（秒），"
-                       "且 to_sec > from_sec", None)
+        _tr_dur = float(_V.project_duration(proj, aid))
+    except Exception:
+        _tr_dur = None
+    _tr, _tr_err = _parse_time_range(args, dur=_tr_dur)
+    if _tr_err:
+        return False, _tr_err, None
 
     fps = float(proj.get("fps") or 30)
     W = max(2, int(round(int(proj.get("width") or 1920) * scale)) & ~1)

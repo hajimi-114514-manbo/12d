@@ -174,6 +174,20 @@ def main():
     start = int(argv["start_frame"])
     cnt = int(argv["frames"])
     fps = float(argv["fps"])
+    # v3.10.2（**修复 P1-1 的根因**）：区间起点帧号。
+    #
+    # v3.9.2 就给 payload 加了 frame_base（主进程 522 行确实传了），
+    # 注释也写着「子进程用 (frame_base + start + k)/fps」——
+    # 但**子进程从来没读过这个字段**，一直在用 `f = start + k`。
+    #
+    # 后果（2026-12-10 实测复现）：
+    #   导出 100~101s（start_frame=0，应为绝对第 3000 帧）
+    #   -> t = 0/30 = 0.0  -> **渲染的是片头**
+    #   导出 200~201s 也一样 -> 两个区间的画面完全相同
+    #   而且耗时一样（3.7s），因为根本就是同一段
+    #
+    # 非区间导出时 frame_base=0，行为不变（老路径不受影响）。
+    frame_base = int(argv.get("frame_base") or 0)
     scale = float(argv.get("scale") or 1.0)
     aid = argv.get("aid")
     animate = bool(argv.get("animate", True))
@@ -275,7 +289,10 @@ def main():
             loop.exec()
 
         for k in range(cnt):
-            f = start + k
+            # v3.10.2：绝对帧号 = 区间起点 + 段内相对帧号（修复 P1-1 根因）
+            # 原来写的是 `f = start + k`，漏了 frame_base，
+            # 于是「导 100~101s」渲染的是片头第 0~30 帧。
+            f = frame_base + start + k
             t = f / fps
             # 先给事件循环一点时间（让上一帧的 QTimer 有机会触发）
             pump_events(3)
@@ -433,13 +450,16 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
     os.makedirs(seg_dir, exist_ok=True)
 
     sig = SE.proj_hash(proj, aid)
+    # v3.10.2：区间指纹（修复 P1-1：不同区间复用错误分段）
+    _rsig = SE.range_sig(time_range, fps, full_total)
     mf = SE.SegmentManifest(seg_dir, total_frames=total, fps=fps,
                             segment_frames=segment_frames,
-                            out_path=out_path, proj_sig=sig)
+                            out_path=out_path, proj_sig=sig,
+                            range_sig=_rsig)
     mf.load()
-    ok_sig, why = mf.check_project(sig)
+    ok_sig, why = mf.check_project(sig, _rsig)
     if not ok_sig:
-        # 工程变了：旧段作废
+        # 工程变了 / 区间变了：旧段作废
         with contextlib.suppress(Exception):
             for f in os.listdir(seg_dir):
                 if f.startswith("part") and f.endswith(".mp4"):
@@ -448,11 +468,13 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
             os.remove(mf.path)
         mf = SE.SegmentManifest(seg_dir, total_frames=total, fps=fps,
                                 segment_frames=segment_frames,
-                                out_path=out_path, proj_sig=sig)
+                                out_path=out_path, proj_sig=sig,
+                                range_sig=_rsig)
     mf.data["total_frames"] = total
     mf.data["fps"] = fps
     mf.data["segment_frames"] = segment_frames
     mf.data["proj_hash"] = sig
+    mf.data["range_sig"] = _rsig
     mf.plan()
     done_n, all_n = mf.verify()
 

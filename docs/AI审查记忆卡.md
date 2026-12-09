@@ -3,9 +3,9 @@
 > **用途**：给新会话 / 上下文被压缩的自己 / 失忆的审查者一次性建立上下文。一页读完。
 > 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
 >
-> **当前状态**：v3.10.1（2026-12-10），commit `543d2e5`，GitHub + Gitee 双源已同步。
-> **代码规模**：核心 11 个文件 28,682 行（`video_workbench.py` 7362、`video_export.py` 5454、
-> `remote_control.py` 3216、`l2d_rig_qt.py` 6500 最大）。
+> **当前状态**：v3.10.1（2026-12-10），commit `d6a2ff3`，GitHub + Gitee 双源已同步。
+> **代码规模**：核心 11 个文件 28,861 行（`video_workbench.py` 7362、`video_export.py` 5470、
+> `remote_control.py` 3300、`l2d_rig_qt.py` 6500 最大）。
 
 ---
 
@@ -165,6 +165,16 @@ fx_workers=4             60.1 ms/帧
 | 4 | `render_animated` 老缓存页 fallback 的 `if full` | `full` 是 numpy 数组 → `ValueError: truth value is ambiguous` | v3.9.7 改 `is not None` |
 | 5 | `export.parallel` 不收 `time_range` | 只能导全片，「只导一段 + 多进程」用不上 | v3.10.1 修 |
 | 6 | 合并分段用 cv2 逐帧重编码 | 二次编码；注释说「本机 ffmpeg 没编解码器」**已过时**（实测 ffmpeg 15.9.0 有 concat demuxer + 490 解码器 + 185 编码器） | v3.10.0 改 `-f concat -c copy` 流复制（speed=560x） |
+| **7** | **子进程不用 `frame_base`** | `f = start + k` 漏了区间起点 → **任何 `time_range` 导出渲染的都是片头**（v3.9.2~v3.10.1 一直坏）。实测：导 100~101s 与 200~201s 画面完全相同，都只花 3.7s | **v3.10.2 修**：`f = frame_base + start + k`。修后两区间画面不同、耗时 11.4s / 10.8s |
+| **8** | **manifest 不区分导出区间** | 只比对 `proj_hash`；两个不同区间的 `total_frames` 可能相同（55 秒区间都是 1650 帧）→ **复用另一时段的分段** | **v3.10.2 修**：加 `range_sig`（形如 `"6000:+1650"`），`check_project(sig, range_sig)` 一起校验 |
+| **9** | **`time_range` 边界不校验** | ① `from_sec ≥ 片尾` → total=1 但渲染越界帧 ② `to_sec=Infinity` → **`OverflowError` 直接崩** ③ `from_sec=Infinity` → 静默导全片 | **v3.10.2 修**：`_parse_time_range()` 统一校验（finite / 越界裁剪 / 缺一报错），13 个边界用例全过 |
+
+> **第 7 条值得记住的教训**：v3.9.2 就给 payload 加了 `frame_base`，
+> **注释也写着「子进程用 (frame_base + start + k)/fps」，但代码从来没读过这个字段**。
+> 我 v3.10.1「修了」参数传递，实际只是把它从「导全片」变成「导片头」——
+> 因为没有验证过**产物画面是否正确**，只验证了「调用不报错」。
+>
+> **验证区间导出必须比画面**，不能只看 `ok=True` 和帧数对不对。
 
 ---
 

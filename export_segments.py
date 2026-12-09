@@ -173,6 +173,54 @@ def part_name(index):
     return "part%04d.mp4" % int(index)
 
 
+def range_sig(time_range, fps, full_total):
+    """导出区间指纹（v3.10.2，修复 P1-1）。
+
+    参数：
+        time_range  (start_sec, end_sec)；None = 全片
+        fps         帧率
+        full_total  全片总帧数（用于算出绝对起始帧号）
+
+    返回 "起帧:+帧数"（如 "1200:+1650"）或 ""（全片 / 参数非法）。
+
+    ## 为什么必须有
+
+    实测 bug（2026-12-10）：同一成品目录、同一工程，
+    先导 200~201s 再导 100~101s —— 两个区间 total_frames 都是 30、
+    proj_hash 相同 -> check_project 判定可续传 -> **直接复用旧段**。
+    产物画面是错的，且第二轮只花 1.2s（没渲染）。
+
+    两个不同区间的帧数完全可能相同（55 秒区间都是 1650 帧），
+    所以 proj_hash + total_frames 不足以区分。
+
+    ## 为什么用帧号不用秒
+
+    帧号是整数，不受浮点误差影响（0.1+0.2 那类），
+    且与 manifest.parts 里的 start 语义一致，便于人工核对。
+
+    ## 全片为什么返回 ""
+
+    全片是默认语义，返回 "" 让老 manifest 也能匹配上
+    （它们本来就没有这个字段）。只有「明确指定了区间」才写指纹。
+    """
+    if time_range is None:
+        return ""
+    try:
+        a = float(time_range[0])
+        b = float(time_range[1])
+        f = float(fps or 0.0)
+        if f <= 0 or b <= a or a < 0:
+            return ""
+        f0 = max(0, int(round(a * f)))
+        f1 = int(round(b * f))
+        if full_total and full_total > 0:
+            f1 = min(int(full_total), f1)
+        n = max(1, f1 - f0)
+        return "%d:+%d" % (f0, n)
+    except (TypeError, ValueError, IndexError):
+        return ""
+
+
 def manifest_path(work_dir):
     return os.path.join(str(work_dir), MANIFEST_NAME)
 
@@ -233,7 +281,7 @@ class SegmentManifest(object):
     """分段导出的进度记录（原子写、可断点续传）。"""
 
     def __init__(self, work_dir, total_frames=0, fps=0.0, segment_frames=0,
-                 out_path="", proj_sig=""):
+                 out_path="", proj_sig="", range_sig=""):
         self.dir = str(work_dir)
         self.path = manifest_path(self.dir)
         self.data = {
@@ -245,6 +293,22 @@ class SegmentManifest(object):
             # v3.8.3：工程指纹。resume 时比对，不一致就拒绝续传 ——
             # 否则拿旧段拼新片，音画错乱且不报错。
             "proj_hash": str(proj_sig or ""),
+            # v3.10.2：**导出区间指纹**（修复 P1-1）。
+            #
+            # 实测 bug（2026-12-10 复现）：
+            #   同一成品目录、同一工程，先导 200~201s，再导 100~101s
+            #   -> 两个区间的 total_frames 都是 30、proj_hash 都是同一个
+            #   -> check_project 判定「可以续传」
+            #   -> **导 B 时直接复用了 A 的分段，成品画面是错的**
+            #   -> 而且 B 只花 1.2s（A 要 3.7s），因为压根没渲染
+            #
+            # 两个不同区间的帧数完全可能相同（55 秒区间都是 1650 帧），
+            # 所以只靠 proj_hash + total_frames 无法区分。
+            #
+            # 存什么：区间起点帧号 + 帧数，形如 "1200:+1650"（无区间则 ""）。
+            # 为什么不用浮点秒：帧号是整数，不受 0.1+0.2 这类浮点误差影响，
+            # 且与 parts 的 start 语义一致。
+            "range_sig": str(range_sig or ""),
             "parts": {},          # "1" -> {file, start, frames, done}
             "audio": "",          # 音频 wav 文件名（整条，不分段）
             "merged": False,
@@ -352,23 +416,40 @@ class SegmentManifest(object):
         return bool(parts) and all(p.get("done") for p in parts.values())
 
     # ---- 工程一致性（v3.8.3）----
-    def check_project(self, cur_sig):
+    def check_project(self, cur_sig, cur_range=""):
         """比对当前工程指纹与 manifest 里记录的。
 
         返回 (ok, reason)：
           ok=True  可以续传（或没有可比对的信息，不阻断）
-          ok=False 工程已变化，**必须重导**，不能拿旧段拼新片
+          ok=False 工程已变化 / 导出区间已变，**必须重导**，不能拿旧段拼新片
+
+        ## v3.10.2：加区间比对（修复 P1-1）
+
+        原来只比 proj_hash。但「同一工程的另一个时间段」proj_hash 相同、
+        total_frames 也可能相同（55 秒区间都是 1650 帧），
+        于是会**直接复用另一段时间的分段** —— 实测复现：
+        导 200~201s 后再导 100~101s，B 的中间帧与 A 完全相同，
+        且 B 只花 1.2s（没渲染）。
+
+        现在多比一个 range_sig（形如 "1200:+1650"）。
+        两者都为空时仍按老行为放行（兼容 v3.10.1 及更早的 manifest）——
+        但那种情况下 total_frames 不同就会走 plan() 重建，风险已大幅降低。
         """
         old = str(self.data.get("proj_hash") or "")
         cur = str(cur_sig or "")
-        if not old or not cur:
-            # 任一方没有指纹 -> 不阻断（老 manifest 兼容），但要能看见
-            return True, ""
-        if old == cur:
-            return True, ""
-        return False, ("工程已改动（指纹 %s -> %s），"
-                       "旧分段与新画面不一致，不能续传，需要重新导出"
-                       % (old, cur))
+        if old and cur and old != cur:
+            return False, ("工程已改动（指纹 %s -> %s），"
+                           "旧分段与新画面不一致，不能续传，需要重新导出"
+                           % (old, cur))
+        # ---- 区间比对 ----
+        old_r = str(self.data.get("range_sig") or "")
+        cur_r = str(cur_range or "")
+        if old_r and cur_r and old_r != cur_r:
+            return False, ("导出区间已改变（%s -> %s），"
+                           "旧分段是另一个时间段的画面，不能续传，需要重新导出"
+                           % (old_r, cur_r))
+        # 任一方没有信息 -> 不阻断（老 manifest 兼容），但要能看见
+        return True, ""
 
     def part_path(self, index):
         return os.path.join(self.dir, part_name(index))
