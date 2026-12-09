@@ -1,0 +1,288 @@
+# 木偶工作室 · AI 审查记忆卡
+
+> **用途**：给新会话 / 上下文被压缩的自己 / 失忆的审查者一次性建立上下文。一页读完。
+> 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
+>
+> **当前状态**：v3.10.1（2026-12-10），commit `543d2e5`，GitHub + Gitee 双源已同步。
+> **代码规模**：核心 11 个文件 28,682 行（`video_workbench.py` 7362、`video_export.py` 5454、
+> `remote_control.py` 3216、`l2d_rig_qt.py` 6500 最大）。
+
+---
+
+## 〇、怎么维护这份文档（**读之前先看这段**）
+
+这份文档的**核心价值在第三、六节**（已走死的路 / 会得到假数据的测法），
+不在性能数字 —— 数字会过时，证伪结论不会。
+
+**更新规矩：**
+
+| 什么时候改 | 改哪一节 |
+|---|---|
+| 实测出一个新方案更慢/无效 | **第三节「已走死的路」** 追加一行（带数字） |
+| 修了一个会影响正确性的 bug | 第四节加一行（标明版本） |
+| 发现一种测法会得假数据 | **第六节** 追加（这是最贵的一节） |
+| 性能基线变了 | 第二节整体替换 |
+| 版本/commit 变了 | 头部 + 第十一节 |
+
+**不要做的事：**
+
+- 不要把「待验证的猜想」写进第三节 —— 第三节只放**实测过**的
+- 不要只写结论不写数字（「WebP 更慢」没用，「慢 1.9 倍，73.0 vs 39.3 ms」才有用）
+- 不要在这份文档里记 TODO / 进度 —— 那是 `需求池.md` 的事
+
+**验证完一条新结论时，先问自己**：这个结论五年后还成立吗？
+成立 → 写进来；不成立（比如具体帧率）→ 只更新第二节的基线。
+
+**自动自检**（防止本文档悄悄过期）：
+
+```bat
+python tools\check_memory_card.py            :: 只核数字（秒级）
+python tools\check_memory_card.py --with-tests  :: 顺带跑回归（约 3 分钟）
+```
+
+它核对 5 项：VERSION / commit / version.json 的 version 与 patches / 核心行数（±5% 容差）。
+**已挂进回归**（`tests/test_memory_card.py`），改完代码跑一次就不会忘。
+
+数字过时的记忆卡比没有更危险 —— 它会让下一个会话基于错误基线做判断。
+
+---
+
+## 一、项目是什么
+
+**Muppet Studio（木偶工作室）** —— PySide6 + QtWebEngine 的 Live2D 木偶/视频工作台。
+
+- 位置：`D:\work\puppet\muppet_studio`
+- 核心链路：剧本 → 轨道/立绘/口型/特效 → 逐帧合成（Pillow+numpy+cv2）→ mp4
+- Live2D 渲染靠 QtWebEngine 装 PIXI + pixi-live2d-display，Python 侧通过 `runJavaScript(toDataURL)` 抓图
+- 用户主要在做一个 4 话 / 5 话的动画项目，导出速度是首要需求
+
+---
+
+## 二、当前性能数据（这是所有讨论的基线）
+
+**单帧合成 205.31 ms**（4话 单立绘 1080p，2026-12-09 实测）：
+
+```
+阶段                        每帧 ms   占比
+L2D 取帧                     113.84   55.4%    <- 最大
+  └ _grab_ready（抓图）        38.4    18.7%
+  └ seek 等非 grab             75.4    36.7%
+滤镜 _fx_chain_rgba           54.90   26.7%
+贴图 _paste_rgba               7.94    3.9%    <- 已优化到地板
+字幕 compose.sub               4.60    1.8%
+背景 compose.bg                1.60    0.6%
+未归因                        29.03   14.1%
+```
+
+**导出吞吐（多进程，55 秒区间 = 1650 帧，1080p，双人同框 + 字幕 + 滤镜）：**
+
+```
+单进程 workers=4    289.3s    5.70 fps   1.00x
+2 进程 × 4 线程     265.3s    6.22 fps   1.09x
+4 进程 × 4 线程     132.1s   12.49 fps   2.19x   <- 推荐
+```
+
+---
+
+## 三、⭐ 已经走死的路（**最重要的一节，别再建议这些**）
+
+历史上好几轮审查都提过这些方案，全部实测过并**证伪**。除非你有全新证据，不要再提。
+
+### 3.1 抓图通道 —— 试过四种，全更慢
+
+| 方案 | 实测结果 |
+|---|---|
+| WebP 编码 | **慢 1.9 倍**（73.0 vs 39.3 ms）；WebP-lossless 234 KB 比 PNG 220 KB 还大 |
+| Web Worker 里 deflate | Worker 内约 20 ms/帧（deflate 比 PNG 慢），整片从 116s 变 159s |
+| Worker + convertToBlob('image/png') | 约 15 ms/帧，且 OffscreenCanvas 颜色空间有损（3 像素差 1，破坏逐位复现） |
+| 原始 RGBA 字符串直传 | 20.6 ms（更慢） |
+| JPEG | 无 alpha（画面 70.2% 像素透明），不可用 |
+
+**结论：`toDataURL('image/png')` 放主线程已经是最快的。** 这条路的瓶颈是 QWebChannel 往返本身（空 JS 往返就要 10.56 ms），QtWebEngine 没有 SharedArrayBuffer 等价物。
+
+### 3.2 `_pump_until` 的 slice_ms —— 改过又回滚
+
+有人会想「5ms 切片太粗，改 1ms 快一点」。实测：
+
+```
+微基准（单次 JS 往返）  slice=5 17.16ms -> slice=1 10.22ms  (-40%)
+完整导出（75 帧）       18.25s -> 17.55s                     (只快 4%)
+单独去掉 sleep（slice=5）18.25s -> 31.80s                    (**慢 25%**)
+```
+
+**`time.sleep` 是让出 CPU 给 WebEngine 渲染线程的必要手段。** slice=5 时去掉就饿死 WebEngine。已回滚，`_pump_until` 的 docstring 里写了「不要动这里的 sleep」。
+
+### 3.3 `_tmp` 局部化 —— 零收益
+
+`_fig_pass` 里每帧 `np.zeros((1080,1920,4))`（7.91 MB），看着像浪费。实测：
+
+```
+np.zeros（分配+清零）    0.01 ms    <- 借操作系统零页，几乎免费
+np.empty（只分配）       0.01 ms
+np.full（分配+填充）     1.89 ms
+复用 buffer + fill(0)   0.17 ms    <- 反而更慢（真要写 8 MB）
+```
+
+占每帧 256 ms 的 **0.008%**。不做。
+
+### 3.4 内层 `_FX_POOL` 线程数 —— 不是瓶颈
+
+```
+fx_workers=1（完全串行）  62.0 ms/帧
+fx_workers=2（现状）      61.1 ms/帧
+fx_workers=4             60.1 ms/帧
+```
+
+2→4 只差 2%，噪声范围内。
+
+### 3.5 预渲染帧缓存 —— 前提不成立，**别再做**
+
+曾经很看好（4话 97.7% 的帧无口型、只有 25 种动作×表情组合、抓图占 L2D 的 56%），但编码前 RGB 哈希对比证明**做不了**：
+
+```
+同一 k + 同一动作 + 同一表情，在不同物理历史下画面不同
+连 ROI 尺寸都不一样（779x508 vs 773x494）
+```
+
+因为 Live2D 的呼吸/眨眼/发丝物理是**状态累积**的，而 ROI 是「k=0 定框、整段沿用」。缓存键必须是「动作+表情+k+物理状态」，而物理状态无法枚举。段内又每个 k 只出现一次，没有复用机会。
+
+### 3.6 Chromium 参数 —— 无效或更慢
+
+```
+--disable-gpu-vsync        1.04x（噪声）
+--disable-frame-rate-limit 慢一倍（47.0 vs 24.7 ms）
+```
+
+---
+
+## 四、已经修掉的真 bug（**别当新问题重新报告**）
+
+| # | bug | 后果 | 状态 |
+|---|---|---|---|
+| 1 | `stage_preview.html` 里 `motion(g, undefined, FORCE)` | 第二个参数是动作索引，undefined → `startRandomMotion` → **每次进程启动随机挑动作文件** → 同一工程导两次画面不同 | v3.9.6 修（传 0）。实测 0/150 → 150/150 帧一致 |
+| 2 | `export_parallel` 的 canvas 尺寸 | 用缩放后尺寸建 canvas，`compose_frame` 往里贴原始尺寸 → `scale<1` 时 `ValueError: could not broadcast (1080,1920,3) into (540,960,3)` | v3.9.6 修。**720p/540p/480p 三档原本全都产出 0 字节** |
+| 3 | `_paste_over` 的 `astype(uint8)` | 是**截断不是四舍五入**，穷举 9435 个组合有 534 个偏低 1 级（5.7%） | v3.9.9 改 `np.rint` |
+| 4 | `render_animated` 老缓存页 fallback 的 `if full` | `full` 是 numpy 数组 → `ValueError: truth value is ambiguous` | v3.9.7 改 `is not None` |
+| 5 | `export.parallel` 不收 `time_range` | 只能导全片，「只导一段 + 多进程」用不上 | v3.10.1 修 |
+| 6 | 合并分段用 cv2 逐帧重编码 | 二次编码；注释说「本机 ffmpeg 没编解码器」**已过时**（实测 ffmpeg 15.9.0 有 concat demuxer + 490 解码器 + 185 编码器） | v3.10.0 改 `-f concat -c copy` 流复制（speed=560x） |
+
+---
+
+## 五、不是 bug，是取舍（别当缺陷修）
+
+**分段导出的画质差异 PSNR 28.4 dB**：每段独立 H.264 编码，段头是 I 帧；整片的段头帧本来是 P 帧（参考前一帧）。**这是 GOP 结构的固有代价，任何「分段编码再拼接」都躲不掉。**
+
+- 第 1 段与整片**逐位相同**（同一份编码产物）
+- 第 2 段起与整片不同（独立编码）
+- 已核实：编码前 RGB 哈希一致 → 渲染层没问题，差异纯属编码
+- 要逐位复现就选 `parallel=1`
+
+---
+
+## 六、测过的错误方法（**照着做会得到假数据**）
+
+这些是我自己踩过的坑，如果新审查建议的测法命中这些特征，先质疑测法本身。
+
+| 错误测法 | 会得到什么假结果 |
+|---|---|
+| 只跑一次、不打乱顺序 | `_FX_POOL` 冷启动让 fx=2 偏慢 57%，误判「2 线程最差」 |
+| 在主线程调 `compose_frame` 测吞吐 | 泵饿死，343 ms vs 真实 93 ms（差 3.7 倍） |
+| 用 `while not all(done)` 阻塞主线程 | 泵饿死，得出假 19 倍加速 |
+| 手写"旧实现"做对照 | 默认值逻辑不同，报「最大差 64」，实际原版逐位相同。**正确做法：`git show HEAD:file` 取原版源码 exec 后对比** |
+| 只比编码后的 mp4 | 分不清编码差异 vs 渲染差异。**必须先比编码前 RGB**（`MUPPET_SEG_RGBHASH` 环境变量可开） |
+| 统计脚本除法写错 | `n/1800` 该是 `n/300`，得出「每帧 0.33 次」的荒谬结论 |
+
+**另一个反复踩的坑：计时口径。**
+
+- `compose.fig` 曾经测成「bg 完成后 fig 还剩多少」（在 `f1.result()` 之后才开始计时），据此算的「401−204=非 L2D 197ms」完全错误
+- 正确做法：计时包进**任务体内**（`_timed_pass`），并用 `wait_both - fig_exec` 看排队
+- `compose.fig` **不含 L2D 取帧** —— `src.frame()` 在 `_fig_pass()` 之前
+
+---
+
+## 七、当前可做的方向（按收益/风险）
+
+| 方向 | 预估 | 风险 | 说明 |
+|---|---|---|---|
+| 滤镜再优化（54.90 ms） | 中 | 中 | 已做 bbox 裁剪（10.12x），剩下在算子内部（Sobel/GaussianBlur/bloom） |
+| `seek` 反复调用（75.4 ms） | 中 | 中 | `seek_calls` 埋点已有：workers=4 时 1.10→1.42 次/帧，需分析重试原因 |
+| 抓图通道突破 | 大 | **很高** | 需要 SharedArrayBuffer 类方案，QtWebEngine 无等价物 |
+| 预渲染缓存 | — | — | **已证伪**，见 3.5 |
+| `_tmp` 局部化 | 0 | — | **已证伪**，见 3.3 |
+
+---
+
+## 八、性能诊断工具（已就绪）
+
+**`export_profiler.py`** —— 环境变量开启，默认关闭时零开销：
+
+```bat
+set MUPPET_EXPORT_PROFILE=1
+:: 或指定路径
+set MUPPET_EXPORT_PROFILE=D:\path\profile.jsonl
+```
+
+每 300 帧输出一行 JSONL（avg/p50/p95/max + RSS + USS），统计 20+ 项：
+
+```
+pump.wait / pump.serve / pump.qdepth      渲染泵队列
+render.seek / render.grab                 抓图链路分项
+render.src_fig / render.src_bg            源取帧（含 L2D 等待）
+compose.fig.exec / .queue / .wait_both    贴图+滤镜（含排队）
+compose.sub / compose.bg                  字幕 / 背景
+frame.wait / enc.wait                     编码等待
+fig.tmp_alloc / vsrc.*                    _tmp 分配 / VideoSource 统计
+seek.*（8 项）                             seek 重试诊断
+```
+
+**`MUPPET_SEG_RGBHASH=<jsonl>`** —— 编码前 RGB 哈希（判「渲染差异 vs 编码差异」的唯一可靠手段）。
+
+---
+
+## 九、硬性规则（违反了会出事）
+
+1. **版本号只在「决定发版」时一次性定档**，不在开发期 bump。跳号不影响用户更新（链式更新按 `version.json` 的 patches 走）。
+2. **`version.json` 里旧 patch 条目不能删** —— 删了老客户端链断，会回落整包。
+3. **杀进程一律按 `ExecutablePath` 精确匹配**。用 `CommandLine` 正则时必须加 `-and $_.ProcessId -ne $PID`，否则会杀掉执行命令的 shell 自己。
+4. **删除/移动前必须验证解析后的绝对路径**。
+5. **含引号的字符串替换不要过 pwsh here-string**（双引号会被吃），用 `edit` 工具。
+6. `git commit -m` 里的 `->` 会被 PowerShell 吃掉，**一律用 `git commit -F <file>`**。
+7. 回归基线：**26/26**，用 `tests\*.py` 逐个跑（跳过 `test_render_thumb.py`），**不要 `pytest tests`**。
+
+---
+
+## 十、发版流程
+
+```
+① 决定发版 → bump l2d_rig_qt.py VERSION + 写 CHANGELOG 新节
+② 构建增量包（from 上一版）+ 整包
+③ 上传：GitHub Release 附件 + Gitee 的 version.json（手动 API）
+④ 校验：四源（Gitee / GitHub / ghfast / jsdelivr）版本号一致
+```
+
+**整包结构特殊**（专用打包器不在项目里）：
+
+```
+MuppetStudio-Setup-vX.exe
+├─ [0 ~ 25340]           C# 启动器（launcher.cs / Uninstaller.cs）
+├─ [25340 ~ ...]         ZIP #1 = 项目源码
+└─ [ ... ~ 末尾]          ZIP #2 = Python 运行时（20093 条目）
+```
+
+重打用 `D:\scripts\temp\rebuild_setup_3100.py`（提取旧 exe 的源码 ZIP → 用工作区覆盖 → 重压 → 与原启动器和运行时拼接）。
+
+**增量包内 `version.json` 不含自身那条 patch 记录** —— 否则 sha 自指，迭代 7 轮都不收敛。自身记录只在仓库根的 `version.json` 里。
+
+---
+
+## 十一、当前状态摘要
+
+```
+VERSION         3.10.1
+commit          543d2e5
+回归            26/26
+更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.10.1, 24 patches)
+导出吞吐        4 进程 2.19x（55 秒区间实测）
+单帧合成        205.31 ms（4话 单立绘 1080p）
+活跃工程        4话（511s / 15331 帧）/ 5话（1198.2s）
+```
