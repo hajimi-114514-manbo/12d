@@ -1,6 +1,6 @@
 {
-  "version": "3.10.0",
-  "installer_sha256": "bd8819f4a4463b7a72aa54e4582865db048ed70c3d72b867fc074f711ee82650",
+  "version": "3.10.1",
+  "installer_sha256": "684b7920ccb0d52c30cbc4a4f9670bd5623d7ead63b69340af046045ec011305",
   "patches": [
     {
       "from": "3.5.7",
@@ -185,6 +185,14 @@
       "sha256": "d3a9604ed9a8d3ebdd4eba7f226413bbf95ff54bbee0d4ff5613deb477acf7e4",
       "size": 625865,
       "files": 13
+    },
+    {
+      "from": "3.10.0",
+      "to": "3.10.1",
+      "file": "MuppetStudio-Update-v3.10.1-from-v3.10.0.zip",
+      "sha256": "959d233dc2a30066d888bb9e88756b5904368a4c76c2c71e7065272aab0007d7",
+      "size": 351928,
+      "files": 5
     }
   ],
   "notes": "v3.5.3：更新按钮直接拉增量包——version.json 新增 patches 清单，有匹配条目时只下几十~几百 KB 的改动文件（sha256 + 换源交叉校验 + zip slip 防护），退出后自动备份/覆盖/回滚并重启程序；无匹配或校验不符自动回落 420MB 整包（老链路不变）。下完弹「立即重启更新 / 稍后」。"
