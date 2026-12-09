@@ -209,7 +209,30 @@ def main():
             return 1
 
         sm = VE.SourceManager()
-        canvas = np.zeros((H, W, 3), np.uint8)
+        # v3.9.5 修 bug：canvas 必须是**工程原始尺寸**，不能是缩放后的。
+        #
+        # 原来写的是 `canvas = np.zeros((H, W, 3))`，而 H/W 是缩放后的
+        # （W = proj_width * scale）。但 `compose_frame` 内部是：
+        #
+        #     H_p, W_p = int(proj["height"]), int(proj["width"])   # 原始尺寸
+        #     if canvas is None: canvas = np.zeros((H_p, W_p, 3))
+        #     else: canvas[...] = 0
+        #     ... 往 canvas 上贴**原始尺寸**的图层 ...
+        #
+        # 所以 scale<1 时，往 540x960 的 canvas 里贴 1080x1920 的图层
+        # -> ValueError: could not broadcast input array from shape
+        #                 (1080,1920,3) into shape (540,960,3)
+        #
+        # **实测**：手工 spawn 子进程跑 scale=0.5，30 帧里第一帧就抛这个错，
+        # `written=0`，产物 0 字节。也就是说**所有非「跟工程」档位的
+        # 多进程导出都是坏的**（720p/540p/480p 全套）。
+        #
+        # 修法：canvas 用原始尺寸接合成结果，再由下面既有的
+        # `if img.shape[0] != H or img.shape[1] != W: cv2.resize(...)`
+        # 缩到目标尺寸写盘。既有 resize 逻辑本来就在，只是 canvas 传错了。
+        _pw = int(proj["width"])
+        _ph = int(proj["height"])
+        canvas = np.zeros((_ph, _pw, 3), np.uint8)
 
         # ---------------- v3.8.5 关键修复：必须让 Qt 事件循环跑起来 ----------------
         #

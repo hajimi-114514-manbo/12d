@@ -1449,7 +1449,34 @@ const puppetAPI = {
     // 给每个旧动作设 fadeOut），新动作再进场，视觉上是平滑过渡。
     // fadeMs 给定时按毫秒换算成秒（库的优先级参数是枚举，不是毫秒）。
     const FORCE = 3;
-    const ok = s.model.motion(g, undefined, FORCE);
+    // v3.9.6 **可复现性修复（关键）**：
+    //
+    // 第二个参数是**动作索引**。原来传 undefined，而
+    // pixi-live2d-display 在 index 为空时走 startRandomMotion(group)
+    // —— **每次进程启动从该组里随机挑一个动作文件**。
+    //
+    // 实测命中的组（读 model.json 确认）：
+    //     tsugumi/idle   2 个动作   <- 4话 用 12 个 clip
+    //     tsugumi/nf     5 个动作   <- 4话 用 12 个 clip
+    //     tsugumi/cry    2 个 / tsugumi/nnf  5 个
+    //
+    // 后果（实测）：同一区间 230~235s 单独导两次，**0/150 帧相同**，
+    // 差异中位 2.95。也就是说分段导出的每一段都从随机动作开始，
+    // 段与段、段与整片之间必然不同 —— 这是「分段拼接不一致」的
+    // **根因之一**，且与 reset_for_segment 无关（reset 只能统一
+    // 物理起点，管不了随机挑哪个动作文件）。
+    //
+    // 修法：固定传 0（取该组第一个动作）。
+    //   · 组的排列顺序来自 model.json，是静态的 -> 跨进程稳定
+    //   · 取 index 0 与「人工只放一个动作文件」等价
+    //   · 只影响「多动作组」的选择；单动作组行为不变
+    //
+    // 注意：这**改变了**多动作组当前呈现的动作（原来随机）。
+    // 但随机本来就不是可复现的，固定到 0 是唯一能保证
+    // 「同输入同输出」的做法。若将来要按 clip 指定动作索引，
+    // 应走 clip.motion_index 显式传入，不要退回随机。
+    const _MOTION_INDEX = 0;
+    const ok = s.model.motion(g, _MOTION_INDEX, FORCE);
     if (!ok) { sendEvt("error", { code: "unknownMotion", name }); return; }
     last.motion[modelId] = g;
     s.k = 0;                            // 动作重播 = 相位归零（否则第 k 步不再是第 k 帧）

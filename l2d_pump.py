@@ -826,7 +826,7 @@ class L2DAnimPump(object):
 
         返回 {"slots": 清掉的 slot 数, "why": why}。
         """
-        info = {"slots": 0, "why": str(why or "")}
+        info = {"slots": 0, "why": str(why or ""), "renderer_mids": 0}
         # 先收集要清的 mid（清表之前，否则拿不到）
         with self._lock:
             mids = [ln.mid for ln in self._lanes.values() if ln.mid]
@@ -836,7 +836,20 @@ class L2DAnimPump(object):
         # ③ 逐 slot 清页面模型（失败不算错：下一帧 loadModel 会覆盖）
         rd = self._renderer
         if rd is not None:
-            for mid in mids:
+            # v3.9.5 补漏：**子进程刚启动时 _lanes 是空的**（还没 register），
+            # 所以上面的 mids 为空 -> 一条 clearModel 都不会发。
+            # 实测子进程段起点返回 {"slots": 0} —— 等于空操作。
+            #
+            # 但页面侧仍可能有残留模型（同一进程内多次导出、或
+            # renderer 复用同一页面时）。所以补一步：从 renderer 的
+            # _sig_by_mid 里取 mid（那是「已加载过」的权威记录）。
+            _extra = []
+            with contextlib.suppress(Exception):
+                with rd._lock:
+                    _extra = [m for m in (rd._sig_by_mid or {}).keys()
+                              if m and m not in mids]
+            info["renderer_mids"] = len(_extra)
+            for mid in (mids + _extra):
                 with contextlib.suppress(Exception):
                     rd._cmd({"cmd": "clearModel", "args": {"modelId": mid}})
             # ② 作废渲染器的已加载状态表
