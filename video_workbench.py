@@ -5451,9 +5451,15 @@ class VideoWorkbench(QWidget):
         with contextlib.suppress(Exception): v._aid = aid
         try:
             view = V.act_view(self.proj, aid)
-            v.apply_state(view, self._t, force=force)
+            # v3.9.1：seek 路径也要带 playing —— 拖动/定位时 _playing 是
+            # False，_do_apply 据此 set_manual(True) 冻结模型（否则拖到某帧
+            # 停下，人物还在原地呼吸眨眼，用户报「暂停也在动」）。
+            v.apply_state(view, self._t, force=force,
+                          playing=bool(getattr(self, "_playing", False)))
         except TypeError:
-            with contextlib.suppress(Exception): v.apply_state(self.proj, self._t, force=force)
+            with contextlib.suppress(Exception):
+                v.apply_state(self.proj, self._t, force=force,
+                              playing=bool(getattr(self, "_playing", False)))
         except Exception:
             pass
 
@@ -5639,6 +5645,20 @@ class VideoWorkbench(QWidget):
         self.timer.stop()
         self.btn_play.setIcon(FluentIcon.PLAY.icon())
         self._stop_mix()
+        # v3.9.1（用户需求「预览暂停人物也应不运动」）：
+        # 停播放后**立刻冻结模型**。原来只停定时器，画面停在那一帧，
+        # 但模型仍被 Ticker.shared 驱动 -> 呼吸/眨眼继续跑。
+        # 这里主动 set_manual(True)，把时间锁死；再次播放时 apply_state
+        # 会传 playing=True 把它解冻。
+        with contextlib.suppress(Exception):
+            import l2d_renderer as _L2R
+            _rd = _L2R.shared_renderer()
+            if _rd is not None:
+                _rd.set_manual(True)
+        # 补推一次当前状态（让 _do_apply 走 playing=False 分支，
+        # 顺便把 seek 到当前位置的画面定住）
+        with contextlib.suppress(Exception):
+            self._sync_real_preview(self._t)
 
     def _update_transport(self):
         dur = V.project_duration(self.proj, getattr(self, "_cur_aid", None))

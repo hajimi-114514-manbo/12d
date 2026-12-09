@@ -708,10 +708,10 @@ if HAS_WEBENGINE:
             if self._degraded: return
             if force:
                 self._deb.stop()
-                self._pending_apply = (proj, t)
+                self._pending_apply = (proj, t, playing)
                 self._flush_apply()
                 return
-            self._pending_apply = (proj, t)
+            self._pending_apply = (proj, t, playing)
             if playing:
                 # 播放中每帧都要跟手；scrub 才需要 80ms 节流
                 self._deb.stop()
@@ -728,13 +728,46 @@ if HAS_WEBENGINE:
             """把「最新」的待推状态落地一次（定时器尾沿与前沿共用）。"""
             self._deb.stop()
             if self._pending_apply:
-                proj, t = self._pending_apply
+                # v3.9.1：三元组，第三项 playing 供 _do_apply 决定是否冻结模型
+                proj, t, _pl = self._pending_apply
                 self._pending_apply = None
                 self._last_apply_ms = time.perf_counter()
-                self._do_apply(proj, t)
+                # **向后兼容**：_do_apply 可能被测试桩替换成只收 (proj, t)
+                # 的老签名（tests/test_preview_refresh.py 就是这样）。
+                # 生产实现收 playing=None，老桩不收 —— 这里按需降级，
+                # 不让「加了新参数」把既有调用方/桩打挂。
+                try:
+                    self._do_apply(proj, t, playing=_pl)
+                except TypeError:
+                    self._do_apply(proj, t)
 
-        def _do_apply(self, proj, t):
+        def _do_apply(self, proj, t, playing=None):
             import video_model as VM
+            # v3.9.1（用户需求）：「预览暂停人物也应不运动」。
+            #
+            # 原来的问题：暂停时画面确实停在那一帧（_advance 不再推进 self._t），
+            # 但**模型本身还在被 Ticker.shared 驱动** —— 呼吸、眨眼、待机动作
+            # 继续跑，所以视觉上「人物还在动」。
+            #
+            # 页面侧早就有正确的机制：set_manual(True) 会把所有模型
+            # autoUpdate=false + app.ticker 暂停，时间只能由 seek 推进
+            # （导出链一直用它）。预览路径从来没调过。
+            #
+            # 现在：暂停 -> set_manual(True)（冻结在 t）；
+            #       播放 -> set_manual(False)（交还墙上时钟，正常呼吸）。
+            #
+            # 注意 manual 与 seek 的配合：_manual_on 变化时 renderer 会重置
+            # 相位/head，所以这里只在**状态真的变了**时才调（set_manual 内部
+            # 有幂等保护，重复调用直接 return）。
+            #
+            # playing=None 表示调用方没给（老路径/内部调用），此时不动时钟，
+            # 保持既有行为不变。
+            if playing is not None:
+                with contextlib.suppress(Exception):
+                    import l2d_renderer as _L2R
+                    _rd = _L2R.shared_renderer()
+                    if _rd is not None:
+                        _rd.set_manual(not bool(playing))
             figs = VM.figure_clips_at(proj, t)
             target = {}
             # v3.6.9：**口型/动作连贯性**——slot 按「模型路径 + 轨道」派生，

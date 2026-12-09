@@ -4481,7 +4481,7 @@ try:
         def __init__(self, proj, out_path, preview_scale=1.0, fps=None,
                      quality=None, workers=None, l2d_animate=None, parent=None,
                      codec=None, aid=None, segment_sec=None,
-                     time_range=None, with_audio=True):
+                     time_range=None, with_audio=True, burn_subtitle=True):
             super().__init__(parent)
             self.proj = proj
             self.path = out_path
@@ -4538,6 +4538,19 @@ try:
             # False 时跳过混音 + ffmpeg 合流，省几秒到几十秒，
             # 且不受「无 ffmpeg 就没声音」影响（本来就没有）。
             self.with_audio = bool(with_audio)
+            # v3.9.1 字幕分离（用户需求）：
+            #   「字幕可以走另一套，毕竟字幕可以后面再烧上去」
+            #
+            # True（默认，老行为）= 把台词烧进画面；
+            # False = 出**干净画面**，字幕另存 SRT，后期用剪辑软件烧录。
+            #
+            # 为什么加这个：
+            #   · 预览用 HTML/CSS 画字幕、导出用 Pillow 画，两者字体/字号/
+            #     行高/字距/换行算法全不同，永远不可能完全一致。
+            #     不烧录就彻底绕开这个一致性问题。
+            #   · 烧录是不可逆的。改一句台词要重导整段；不烧录只要重出 SRT。
+            #   · SRT 可在任意播放器/剪辑软件里换字体换位置，比烧录灵活。
+            self.burn_subtitle = bool(burn_subtitle)
             self._cancel = False
             # v3.8.6：泵故障自动停止时给用户的说明（None = 不是泵故障）
             self._l2d_fatal_msg = ""
@@ -4573,6 +4586,26 @@ try:
                     _ph = placeholder_summary()
                     if _ph:
                         msg = "%s｜⚠ %s" % (msg, _ph)
+                # v3.9.1：字幕分离时出配套 SRT。
+                #
+                # **必须放这里**：run() 有 3 条成功出口
+                #   · with_audio=False -> 5122 行提前 return
+                #   · 无 ffmpeg        -> 5126 行提前 return
+                #   · 正常合流          -> 走到末尾
+                # 前两条都不经过末尾那段，只有 _emit_done 是共同必经点
+                # （与上面告警拼接同一个理由：集中才不会漏）。
+                if not self.burn_subtitle:
+                    with contextlib.suppress(Exception):
+                        _srt = os.path.splitext(self.path)[0] + ".srt"
+                        _ok_s, _msg_s, _n_s = export_srt(
+                            self.proj, _srt, aid=self.aid)
+                        if _ok_s:
+                            msg = "%s｜字幕另存 %s（%d 条）" % (
+                                msg, os.path.basename(_srt), _n_s)
+                        else:
+                            # 出不来 SRT 不算失败（画面是好的），
+                            # 但必须说清楚，否则用户以为「字幕丢了」。
+                            msg = "%s｜⚠ 字幕未生成：%s" % (msg, _msg_s)
             with contextlib.suppress(Exception):
                 export_progress_done(ok, msg)
             # v3.9.0 P0 埋点：把剩余统计刷盘并打印汇总（幂等，未开启时无操作）。
@@ -4604,7 +4637,11 @@ try:
                 sm = _TLS.sm = SourceManager()
                 with _TLS_LOCK:
                     _TLS_SMS.append(sm)
-            return compose_frame(self.proj, t, sm.get, aid=self.aid)
+            # v3.9.1：字幕分离。burn_subtitle=False 时出干净画面（字幕另存 SRT）。
+            # compose_frame 早就支持 subtitle=False（原为工作台预览路径），
+            # 这里只是把它接到导出参数上。
+            return compose_frame(self.proj, t, sm.get, aid=self.aid,
+                                 subtitle=bool(self.burn_subtitle))
 
         def run(self):
             import cv2
@@ -5169,6 +5206,14 @@ try:
                     with contextlib.suppress(OSError): os.remove(p)
                 # 告警拼接统一在 _emit_done 里做（见其 docstring）——
                 # 这里不能再拼一次，否则正常路径会重复两条
+                # v3.9.1：字幕分离时自动出配套 SRT（字幕不再烧进画面）。
+                # 放在 _emit_done **之前**，这样 msg 里能带上 SRT 结果。
+                #
+                # 注意：这里**不再是唯一出口**。run() 有 3 条成功路径
+                # （无音轨 / 无 ffmpeg / 正常合流），前两条会提前 return，
+                # 走不到这里 —— 所以真正的 SRT 生成挂在 _emit_done 里，
+                # 与告警拼接同一个理由（集中才不会漏）。这段保留只为
+                # 「正常合流」路径能提前拿到 SRT 摘要。
                 self._emit_done(True, "%s %s" % (self.path, msg))
             except Exception as e:
                 self._emit_done(False, "导出异常: %r" % e)
