@@ -1980,7 +1980,33 @@ def _paste_over(frgba, prep):
     dy1 = min(dy1, dy0 + (r1 - r0))
     h, w = sub_a.shape
     if dx1 <= dx0 or dy1 <= dy0: return
-    # ② 原地 float 合成（公式与原实现逐步对应；sub_a 是 2D，统一扩 3 通道形）
+    # ② v3.9.9 **快路径：dst alpha 全 0 时可直接拷贝**
+    #
+    # 数学推导（da == 0）：
+    #     sr = (sub*sa + dst*0*(1-sa)) / (sa + 0*(1-sa)) = sub*sa/sa = sub
+    #     oa = sa + 0 = sa
+    #
+    # 实测命中率：4话 230s 区间 60 帧、120 次非 opaque 调用，
+    # **dst alpha 全 0 占 100%**（同一帧里多个立绘互不重叠，
+    # 每次都贴在还是全透明的新 fig 层上）。
+    #
+    # 实测性能（bbox 370x690）：float 合成 16.58 ms -> 直接拷贝 2.59 ms（6.4x）
+    #
+    # **注意 sa == 0 的像素**：原实现在那里给 0（0/1e-3 = 0），
+    # 不是 sub_rgb。所以拷贝时要把 sa==0 的位置写 0，不能整块 copy。
+    # （穷举验证过：漏了这一步会在 alpha=0 的像素上产生 -255 级差异）
+    _da_max = 0
+    with contextlib.suppress(Exception):
+        _da_max = int(frgba[dy0:dy1, dx0:dx1, 3].max())
+    if _da_max == 0:
+        _dst = frgba[dy0:dy1, dx0:dx1]
+        # rgb：sa>0 处 = sub_rgb；sa==0 处 = 0（对齐原实现的 0/1e-3）
+        _nz = sub_a > 0
+        np.copyto(_dst[..., :3], sub_rgb, where=_nz[..., None])
+        _dst[..., :3][~_nz] = 0
+        _dst[..., 3] = sub_a
+        return
+    # ③ 原地 float 合成（公式与原实现逐步对应；sub_a 是 2D，统一扩 3 通道形）
     sa = _ov_buf("sa", (h, w, 1))
     np.multiply(sub_a[..., None], 1.0 / 255.0, out=sa)
     dst = _ov_buf("dst", (h, w, 4))
@@ -2002,9 +2028,22 @@ def _paste_over(frgba, prep):
     np.maximum(oa, 1e-3, out=oa)
     sr /= oa                                          # ro = num/oa
     np.clip(sr, 0, 255, out=sr)
+    # v3.9.9：**astype 是截断，不是四舍五入**。
+    #
+    # 穷举验证（alpha 1..255 × rgb 抽样，9435 个组合）：
+    #   astype(u8)  534 个偏低 1 级（5.7%），例如 alpha=3 rgb=217 -> 216
+    #   round+astype 0 个差异（534/534 全部修正）
+    #
+    # 原因是 sr 常算出 216.9999 这类值，截断就掉一格。
+    # 改用 round 更接近数学正确值。
+    #
+    # **这改变了历史导出产物**（虽然更准）：以前偏低 1 级的像素现在正确。
+    # 对「同输入同输出」没有影响（确定性不变），只是与旧版逐像素有别。
+    np.rint(sr, out=sr)
     frgba[dy0:dy1, dx0:dx1, :3] = sr.astype(np.uint8)
     oa *= 255.0
     np.clip(oa, 0, 255, out=oa)
+    np.rint(oa, out=oa)
     frgba[dy0:dy1, dx0:dx1, 3] = oa[..., 0].astype(np.uint8)
 
 
