@@ -120,7 +120,7 @@ def _existing_muppet(port):
     return None
 
 
-def _parse_time_range(args, dur=None):
+def _parse_time_range(args, dur=None, fps=None):
     """解析 from_sec / to_sec -> (time_range|None, err)。
 
     v3.10.2：**统一两处（export.run / export.parallel）的区间校验。**
@@ -178,6 +178,29 @@ def _parse_time_range(args, dur=None):
             if tv <= fv:
                 return None, ("裁剪到时长后区间为空（from=%.2f, dur=%.2f）"
                               % (fv, dur))
+
+    # ④ v3.10.3：**帧级校验**。
+    #
+    # 秒数合法不代表帧数合法：fps=30 时 0.01 秒 = 0.3 帧，
+    # 向下取整后 f1-f0 = 0，而 total 会被 max(1, ...) 夹成 1 ——
+    # 渲染一帧不属于该区间的画面（越界或错帧）。
+    #
+    # 2026-12-10 审查指出，实测确认：
+    #   100.00~100.01s -> f1-f0=0 -> total=1  （错）
+    #
+    # 这里在**有 fps 时**要求至少 1 帧。没给 fps 就跳过（调用方自己会算）。
+    if fps is not None and fps > 0:
+        try:
+            _f0 = max(0, int(round(fv * float(fps))))
+            _f1 = int(round(tv * float(fps)))
+            if dur is not None and dur > 0:
+                _f1 = min(int(round(float(dur) * float(fps))), _f1)
+            if _f1 - _f0 < 1:
+                return None, ("区间 %.3f~%.3fs 在 %.1ffps 下不足 1 帧"
+                              "（%.0f 帧），无法导出；请把区间加宽"
+                              % (fv, tv, float(fps), _f1 - _f0))
+        except (TypeError, ValueError):
+            pass
     return (fv, tv), ""
 
 
@@ -1993,7 +2016,12 @@ def _cmd_export_run(wb, args):
                     getattr(wb, "proj", None) or {}, None))
             except Exception:
                 _tr_dur = None
-            _tr, _tr_err = _parse_time_range(args, dur=_tr_dur)
+            # v3.10.3：fps 用于「不足 1 帧」校验
+            try:
+                _tr_fps = float((getattr(wb, "proj", None) or {}).get("fps") or 0) or None
+            except Exception:
+                _tr_fps = None
+            _tr, _tr_err = _parse_time_range(args, dur=_tr_dur, fps=_tr_fps)
             if _tr_err:
                 return False, _tr_err, None
             # v3.8.7：是否带音轨。默认 True（老行为不变）
@@ -2627,7 +2655,12 @@ def _cmd_export_parallel(wb, args):
         _tr_dur = float(_V.project_duration(proj, aid))
     except Exception:
         _tr_dur = None
-    _tr, _tr_err = _parse_time_range(args, dur=_tr_dur)
+    # v3.10.3：fps 用于「不足 1 帧」校验
+    try:
+        _tr_fps = float(proj.get("fps") or 0) or None
+    except Exception:
+        _tr_fps = None
+    _tr, _tr_err = _parse_time_range(args, dur=_tr_dur, fps=_tr_fps)
     if _tr_err:
         return False, _tr_err, None
 

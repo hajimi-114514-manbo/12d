@@ -46,6 +46,7 @@
 """
 import json
 import os
+import time
 
 MANIFEST_NAME = "export_manifest.json"
 
@@ -225,6 +226,152 @@ def manifest_path(work_dir):
     return os.path.join(str(work_dir), MANIFEST_NAME)
 
 
+# ---------------- 并发导出互斥（v3.10.3） ----------------
+#
+# ## 为什么需要
+#
+# `_segments` 目录名固定为 `<输出目录>/_segments`，manifest 与段文件都在这。
+# 两个导出任务（同目录 + 同区间，或同目录不同区间）同时跑时会：
+#   · 争抢同一个 part0001.mp4（后写的覆盖先写的）
+#   · 交替写 manifest（保存的状态是两者的混合，续传时全乱）
+# 原来没有任何防护（Lock/flock/msvcrt/O_EXCL/pid 全无）。
+#
+# ## 怎么做
+#
+# 独占创建一个 `.lock` 文件（O_CREAT|O_EXCL 是原子的），里面写 pid+时间。
+#   · 创建成功 -> 拿到租约，可以导出
+#   · 已存在 -> 读里面的 pid；进程还活着就拒绝；已死就抢过来（清掉重建）
+#
+# 为什么不用 msvcrt.locking：那是**文件区域锁**，进程崩溃后由 OS 释放，
+# 但我们还需要判断「是不是自己人」以及在持有期间持续心跳。pid + 存活检测
+# 更直白，也便于用户在任务管理器里对照。
+#
+# 局限（写清楚，别假装是完整的分布式锁）：
+#   · pid 复用可能误判（概率极低）
+#   · 跨机器共享目录不适用
+#   · 只在 Windows/Linux 本机单进程族内有效
+
+LOCK_NAME = ".export_lock"
+
+
+def lock_path(work_dir):
+    return os.path.join(str(work_dir), LOCK_NAME)
+
+
+def _pid_alive(pid):
+    """pid 是否还活着（只在本机有效）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        if os.name == "nt":
+            # Windows：OpenProcess 成功即活着（不发信号）
+            import ctypes
+            _PROCESS_QUERY_LIMITED = 0x1000
+            h = ctypes.windll.kernel32.OpenProcess(
+                _PROCESS_QUERY_LIMITED, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(
+                    h, ctypes.byref(code))
+                # STILL_ACTIVE = 259
+                return bool(ok) and code.value == 259
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        else:
+            os.kill(pid, 0)
+            return True
+    except (OSError, AttributeError, ValueError):
+        return False
+    except Exception:
+        return False
+
+
+def acquire_lock(work_dir, note=""):
+    """尝试拿到导出租约。返回 (ok, msg)。
+
+    成功时在 work_dir 下留一个 `.export_lock`，调用方**必须**在结束时
+    调 release_lock()（哪怕异常也要，用 try/finally）。
+    """
+    try:
+        os.makedirs(str(work_dir), exist_ok=True)
+    except OSError as e:
+        return False, "无法创建分段目录：%r" % (e,)
+    lp = lock_path(work_dir)
+
+    def _write():
+        payload = {
+            "pid": os.getpid(),
+            "since": time.time(),
+            "note": str(note or ""),
+            "host": os.environ.get("COMPUTERNAME") or "",
+        }
+        with open(lp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+
+    # 先试着独占创建
+    try:
+        fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.close(fd)
+        _write()
+        return True, ""
+    except FileExistsError:
+        pass
+    except OSError as e:
+        return False, "创建锁文件失败：%r" % (e,)
+
+    # 已存在 -> 看持有者是否还活着
+    try:
+        with open(lp, encoding="utf-8") as f:
+            info = json.load(f)
+        holder = int(info.get("pid") or 0)
+    except Exception:
+        holder = 0
+
+    if holder and _pid_alive(holder):
+        return False, ("另一个导出任务正在使用这个分段目录（PID %d）。"
+                       "请等它结束，或换一个输出目录。" % holder)
+
+    # 持有者已死（残留锁）-> 抢过来
+    try:
+        os.remove(lp)
+    except OSError:
+        pass
+    try:
+        fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.close(fd)
+        _write()
+        return True, ""
+    except FileExistsError:
+        return False, "抢锁失败：另一个进程刚拿到了锁"
+    except OSError as e:
+        return False, "抢锁时出错：%r" % (e,)
+
+
+def release_lock(work_dir):
+    """释放租约（不是自己持有的就不动）。"""
+    lp = lock_path(work_dir)
+    try:
+        with open(lp, encoding="utf-8") as f:
+            info = json.load(f)
+        if int(info.get("pid") or 0) != os.getpid():
+            return False
+    except Exception:
+        pass
+    try:
+        os.remove(lp)
+        return True
+    except OSError:
+        return False
+
+
 # ---------------- 分段目录的隔离边界（v3.10.2 记录） ----------------
 #
 # `_segments` 目录名是**固定的**（`<输出目录>/_segments`），不含输出文件名。
@@ -295,6 +442,57 @@ def plan_segments(total_frames, segment_frames):
         start += cnt
         idx += 1
     return out
+
+
+def fit_segment_frames(total_frames, segment_frames, parallel):
+    """把段长夹到「至少能切出 parallel 段」（v3.10.3）。
+
+    ## 为什么必须有
+
+    `plan_segments` 只看 segment_frames，**完全不知道有几个进程**。
+    而调用方（`run_parallel`）也不会拿 parallel 去修正它 ——
+    于是用户设「每段 60 秒」导 55 秒区间时，只切出 **1 段**，
+    4 个进程里 3 个起来就退出，一点并行都没有。
+
+    2026-12-10 实测踩到：三轮基准全部按「段长 60 秒 / 55 秒区间」跑，
+    结果是 1 段，据此得出的「多进程 0.67x 是负收益」结论**完全无效**。
+
+    ## 怎么夹
+
+    目标是 `ceil(total / parallel)`，但要保证：
+      · 不小于 MIN_SEG_FRAMES（否则会被 plan_segments 判成单段）
+      · 不小于用户给的 segment_frames 的一半（不无限切碎）
+      · 切完段数 >= parallel（否则继续缩）
+
+    只有当**用户给的段长会导致段数 < parallel** 时才缩，其余原样返回 ——
+    正常配置不受影响。
+
+    参数：
+        total_frames     区间总帧数
+        segment_frames   用户/调用方给的段长（帧）
+        parallel         并行进程数
+
+    返回：修正后的段长（帧）
+    """
+    total = max(0, int(total_frames or 0))
+    seg = int(segment_frames or 0)
+    par = max(1, int(parallel or 1))
+    if total <= 0 or par <= 1 or seg <= 0:
+        return seg
+    if seg >= total:
+        # 段长比整个区间还长：至少切成 par 段
+        return max(MIN_SEG_FRAMES, (total + par - 1) // par)
+    n = len(plan_segments(total, seg))
+    if n >= par:
+        return seg                      # 已经够并行，不动
+    # 缩到能切出 par 段；不低于用户段长的一半（避免无限切碎）
+    floor = max(MIN_SEG_FRAMES, seg // 2)
+    target = max(floor, (total + par - 1) // par)
+    for cand in range(target, max(MIN_SEG_FRAMES, seg // 2) - 1, -1):
+        if len(plan_segments(total, cand)) >= par:
+            return cand
+    return target
+
 
 
 class SegmentManifest(object):
@@ -452,8 +650,18 @@ class SegmentManifest(object):
         且 B 只花 1.2s（没渲染）。
 
         现在多比一个 range_sig（形如 "1200:+1650"）。
-        两者都为空时仍按老行为放行（兼容 v3.10.1 及更早的 manifest）——
-        但那种情况下 total_frames 不同就会走 plan() 重建，风险已大幅降低。
+
+        ## v3.10.3：**旧 manifest 不再放行**（修 v3.10.2 的漏洞）
+
+        v3.10.2 写的是 `if old_r and cur_r and old_r != cur_r` —— 老 manifest
+        没有 range_sig（空串是假值）就短路放行，于是升级用户**仍会复用
+        另一时段的分段**。2026-12-10 审查指出，属实。
+
+        现在改成：
+          · 本次有区间（cur_r 非空）而 manifest 没有（old_r 空）
+            -> **判否**（老 manifest 无法证明它属于这个区间，宁可不复用）
+          · 本次是全片（cur_r 空）-> 只比 proj_hash（老行为）
+          · 两者都有 -> 必须相同
         """
         old = str(self.data.get("proj_hash") or "")
         cur = str(cur_sig or "")
@@ -464,11 +672,21 @@ class SegmentManifest(object):
         # ---- 区间比对 ----
         old_r = str(self.data.get("range_sig") or "")
         cur_r = str(cur_range or "")
-        if old_r and cur_r and old_r != cur_r:
-            return False, ("导出区间已改变（%s -> %s），"
-                           "旧分段是另一个时间段的画面，不能续传，需要重新导出"
-                           % (old_r, cur_r))
-        # 任一方没有信息 -> 不阻断（老 manifest 兼容），但要能看见
+        if cur_r:
+            if not old_r:
+                # 老 manifest（v3.10.1 及更早）没有区间身份，无法证明匹配
+                return False, ("旧分段是 v3.10.2 之前产生的，没有记录导出区间，"
+                               "无法确认是否属于本次区间；为安全起见重导")
+            if old_r != cur_r:
+                return False, ("导出区间已改变（%s -> %s），"
+                               "旧分段是另一个时间段的画面，不能续传，需要重新导出"
+                               % (old_r, cur_r))
+        else:
+            # 本次是全片：老 manifest 若记录了区间，说明它是某个区间导出的
+            # 残留，不能当全片用
+            if old_r:
+                return False, ("旧分段属于区间 %s，不是全片；"
+                               "全片导出不能复用它" % old_r)
         return True, ""
 
     def part_path(self, index):

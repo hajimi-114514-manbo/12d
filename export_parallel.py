@@ -102,6 +102,11 @@ except (TypeError, ValueError):
 MIN_SEG_SEC_PARALLEL = 60.0
 MAX_PARALLEL = 4          # 实测 3 进程还有收益，4 未验证，上限先设 4
 
+# v3.10.3：本进程当前持有的分段目录租约（供 atexit 统一释放）。
+# 为什么不用 try/finally：run_parallel 有 8+ 个 return 出口，
+# 逐个加 finally 容易漏一个，漏了就永久占住锁、下次导出全被拒。
+_LOCK_DIRS = set()
+
 # 子进程脚本源码（写成临时文件后执行）。
 # 为什么用子进程而不是 multiprocessing：QWebEngine 在 fork 出来的进程里
 # 初始化 GPU 上下文会出问题（Windows 上 spawn 模式才安全），而且我们要
@@ -441,13 +446,48 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
                 _f1 = min(full_total, int(round(b * fps)))
                 if _f1 > _f0:
                     total = _f1 - _f0
+    # v3.10.3：**段长要跟着进程数走**。
+    #
+    # 原来直接 `plan_segments(total, segment_frames)`，而它不知道有几个进程 ——
+    # 用户设「每段 60 秒」导 55 秒区间时只切出 1 段，4 进程里 3 个白起停。
+    # 2026-12-10 实测踩到：三轮基准全部 1 段，据此得出的
+    # 「多进程负收益」结论完全无效。
+    _seg_before = int(segment_frames or 0)
+    segment_frames = SE.fit_segment_frames(total, segment_frames, parallel)
     segs = SE.plan_segments(total, segment_frames)
     if not segs:
         return False, "没有可导的帧", {}
+    if _seg_before and segment_frames != _seg_before:
+        with contextlib.suppress(Exception):
+            print("[并行] 段长按进程数修正：%d -> %d 帧（%d 秒，切出 %d 段供 %d 进程）"
+                  % (_seg_before, segment_frames,
+                     round(segment_frames / max(1e-9, fps)), len(segs), parallel))
 
     outdir = os.path.dirname(os.path.abspath(out_path)) or "."
     seg_dir = os.path.join(outdir, "_segments")
     os.makedirs(seg_dir, exist_ok=True)
+
+    # v3.10.3：**并发互斥**。
+    #
+    # `_segments` 目录名固定，两个导出任务同时跑会争抢 part0001.mp4 和
+    # manifest（原来无任何锁）。这里拿一个 pid 租约，拿不到就明确拒绝，
+    # 而不是让两个任务互相覆盖、产出一个「看起来正常但内容混乱」的成片。
+    #
+    # 释放走 atexit：run_parallel 有多个 return 出口，逐个加 finally 容易漏。
+    _got_lock, _lock_msg = SE.acquire_lock(seg_dir, note=out_path)
+    if not _got_lock:
+        return False, _lock_msg, {}
+    if seg_dir not in _LOCK_DIRS:
+        _LOCK_DIRS.add(seg_dir)
+
+        def _release_all():
+            for d in list(_LOCK_DIRS):
+                with contextlib.suppress(Exception):
+                    SE.release_lock(d)
+            _LOCK_DIRS.clear()
+
+        import atexit
+        atexit.register(_release_all)
 
     sig = SE.proj_hash(proj, aid)
     # v3.10.2：区间指纹（修复 P1-1：不同区间复用错误分段）

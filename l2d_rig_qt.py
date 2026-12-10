@@ -6382,6 +6382,112 @@ def _welcome_gate():
 
     wel.new_requested.connect(_on_new)
     wel.open_requested.connect(_on_open)
+
+    # v3.10.3（用户：「在欢迎页右下角做一个批量导出功能…先导出总时长短的」）
+    # 批量导出：欢迎页只负责「勾选 + 设置」，真正的导出发信号到这里 ——
+    # 必须进工作台（要渲染泵、工程上下文、进度条）。
+    #
+    # 流程：
+    #   ① 用第一个（最短的）工程进工作台
+    #   ② BatchExportRunner 依次调用 wb._start_export()
+    #   ③ 导完一个自动下一个，进度在 InfoBar + 标题栏
+    def _on_batch_export(dirs, opts):
+        """v3.10.3：批量导出（欢迎页右下角触发）。
+
+        用户原话：「点击按钮后，对保存的工程进行勾选，勾选完成后进行导出设置，
+        设置完成后进行排队导出，先导出总时长短的」。
+
+        ## 为什么必须先走 _enter_video
+
+        _start_export 是 **VideoWorkbench** 的方法，而 _enter() 建的是
+        木偶工作台（MainWindow.wb 是 Workbench，没有 _start_export）。
+        视频工程要走 _enter_video(dir) —— 它会 new 一个 VideoWindow 并
+        在里面 load 工程。
+
+        实测踩到：先在 _load_first 里用 wb.load_dir() 加载，结果 wb 是
+        Workbench，能 load 但**根本没有 _start_export**。
+
+        ## 顺序
+
+          ① 用最短的工程进视频窗
+          ② 拿到真正的 VideoWorkbench（win.wb）
+          ③ runner 依次 _start_export，导完一个自动下一个
+        """
+        try:
+            import batch_export as BE
+        except Exception as e:
+            TOAST.toast_warn(wel, "批量导出", "模块不可用: %r" % (e,),
+                             duration=5000)
+            return
+        dirs = [d for d in (dirs or []) if d and os.path.isdir(d)]
+        if not dirs:
+            TOAST.toast_warn(wel, "批量导出", "没有可导出的工程", duration=4000)
+            return
+
+        # 时长重新扫一遍（欢迎页算过，但以这里为准，保证升序稳定）
+        items = [p for p in BE.scan_projects(dirs) if p.get("ok")]
+        if not items:
+            TOAST.toast_warn(wel, "批量导出", "没有可导出的工程", duration=5000)
+            return
+
+        def _arm(wb, win):
+            """拿到真正的 VideoWorkbench 后，挂上排队执行器。"""
+            def _on_item(i, total, rec):
+                msg = "[%d/%d] %s %s（%.0f 秒）" % (
+                    i + 1, total, "完成" if rec["ok"] else "失败",
+                    rec["name"], rec["elapsed"])
+                try:
+                    if rec["ok"]:
+                        TOAST.toast_ok(win, "批量导出", msg, duration=3000)
+                    else:
+                        TOAST.toast_warn(win, "批量导出",
+                                         msg + " · " + (rec.get("msg") or ""),
+                                         duration=5000)
+                except Exception:
+                    pass
+
+            def _on_all(results):
+                ok_n = sum(1 for r in results if r["ok"])
+                bad = [r for r in results if not r["ok"]]
+                head = "批量导出完成：%d/%d 成功" % (ok_n, len(results))
+                if bad:
+                    head += "，失败 %d 个（%s）" % (
+                        len(bad), "、".join(r["name"] for r in bad[:3]))
+                try:
+                    (TOAST.toast_ok if not bad else TOAST.toast_warn)(
+                        win, "批量导出", head, duration=8000)
+                except Exception:
+                    pass
+
+            runner = BE.BatchExportRunner(
+                on_item_done=_on_item, on_all_done=_on_all, parent=win)
+            # 挂在窗口上防 GC（回调期间必须活着）
+            win._batch_runner = runner
+            # 注意：items 里第一个就是已加载的工程，runner 会重新导它一遍。
+            # 这是**故意的** —— 保持「所有工程走同一条链路」，避免
+            # 「第一个用当前状态、其余用 load 后的状态」这种不对称。
+            runner.start(wb, items, opts)
+
+        # 视频工程 -> _enter_video；它返回 (win, wb)
+        first = items[0]["dir"]
+        try:
+            r = _open_video_window(first)
+        except Exception as e:
+            TOAST.toast_warn(wel, "批量导出", "打开视频窗失败: %r" % (e,),
+                             duration=6000)
+            return
+        if r is None:
+            TOAST.toast_warn(wel, "批量导出",
+                             "打不开工程: %s" % os.path.basename(first),
+                             duration=5000)
+            return
+        win, wb = r
+        holder["main"] = win
+        _show_maximized(win)
+        wel.close()
+        _arm(wb, win)
+
+    wel.batch_export_requested.connect(_on_batch_export)
     # v2.12.1：「打开项目」改在欢迎页内选目录（_on_browse 选完发 open_requested），
     # 不再走 browse_requested -> 先建主窗再弹框 的旧路（流程 bug）
     return wel, holder

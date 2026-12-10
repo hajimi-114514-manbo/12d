@@ -27,7 +27,8 @@ from qfluentwidgets import (PrimaryPushButton, PushButton, LineEdit,
                             TableWidget, StrongBodyLabel, BodyLabel,
                             CaptionLabel, MessageBoxBase, InfoBar,
                             InfoBarPosition, TogglePushButton,
-                            ToolButton, FluentIcon, ProgressBar)
+                            ToolButton, FluentIcon, ProgressBar, CheckBox,
+                            SubtitleLabel)
 
 import ui_theme as TH
 
@@ -261,6 +262,12 @@ class WelcomeWindow(QWidget):
 
     new_requested = Signal(str)
     open_requested = Signal(str)
+    # v3.10.3（用户要求「在欢迎页右下角做批量导出」）：
+    # (工程目录列表, 导出设置 dict)
+    # 为什么发信号而不是在这里直接导出：导出必须进工作台（要渲染泵、
+    # 要工程上下文、要进度条），欢迎页没有这些。由主窗接信号后
+    # 切到工作台再排队。
+    batch_export_requested = Signal(list, dict)
 
     def __init__(self, items=None, version="", icon_path="", parent=None):
         super().__init__(parent)
@@ -455,6 +462,17 @@ class WelcomeWindow(QWidget):
 
         # ---------- 分页条 ----------
         pager = QHBoxLayout()
+        # v3.10.3（用户：「在欢迎页右下角做一个批量导出功能」）：
+        # 左侧放批量导出入口，右侧是原来的翻页。
+        # 放在分页条这一行而不是侧栏 —— 侧栏宽 260px 塞不下「批量导出」
+        # 这样带说明的按钮，且用户明确说的是「右下角」。
+        self.btn_batch = PushButton("批量导出…", main)
+        self.btn_batch.setFixedHeight(32)
+        self.btn_batch.setToolTip(
+            "勾选多个已保存的工程，统一设置后排队导出。\n"
+            "按**总时长从短到长**依次导出（短工程先完成）。")
+        self.btn_batch.clicked.connect(self._on_batch_export)
+        pager.addWidget(self.btn_batch)
         pager.addStretch(1)
         self.btn_prev = PushButton("‹ 上一页", main)
         self.page_lbl = CaptionLabel("第 1 / 1 页", main)
@@ -467,7 +485,6 @@ class WelcomeWindow(QWidget):
         pager.addWidget(self.page_lbl)
         pager.addSpacing(12)
         pager.addWidget(self.btn_next)
-        pager.addStretch(1)
         ml.addLayout(pager)
 
         root.addWidget(main, 1)
@@ -609,6 +626,78 @@ class WelcomeWindow(QWidget):
         self._filt = text or ""
         self._page = 0
         self._refresh_view()
+
+    def _on_batch_export(self):
+        """批量导出：① 勾选工程 -> ② 导出设置 -> ③ 发信号给主窗排队。
+
+        v3.10.3（用户：「在欢迎页右下角做一个批量导出功能，具体实现为点击
+        按钮后，对保存的工程进行勾选，勾选完成后进行导出设置，设置完成后
+        进行排队导出，先导出总时长短的」）。
+
+        三步拆成三个对话框而不是塞一个：
+          · 勾选时用户要看**时长/帧数/体积**才能判断选哪几个
+          · 设置与工程无关（分辨率/帧率/编码），复用在批量里更省事
+          · 排队要能看进度并随时取消，所以回到工作台显示
+
+        为什么不直接在这里导出：欢迎页没有渲染泵、没有工程上下文，
+        导出必须进工作台。所以只算好计划后 emit 信号。
+        """
+        try:
+            import batch_export as BE
+        except Exception as e:
+            InfoBar.error("批量导出不可用", repr(e), parent=self,
+                          position=InfoBarPosition.TOP, duration=5000)
+            return
+
+        # ---- ① 扫描可导出的工程（只收有 video_project.json 的）----
+        dirs = []
+        for it in self.items:
+            d = it.get("dir") or ""
+            if d and os.path.isdir(d):
+                dirs.append(d)
+        # 去重（同一个目录可能在最近列表里出现多次）
+        seen = set()
+        uniq = []
+        for d in dirs:
+            k = os.path.normcase(os.path.abspath(d))
+            if k in seen:
+                continue
+            seen.add(k)
+            uniq.append(d)
+        projs = BE.scan_projects(uniq)
+        if not projs:
+            InfoBar.warning(
+                "没有可导出的工程",
+                "最近列表里没有含 video_project.json 的工程目录。",
+                parent=self, position=InfoBarPosition.TOP, duration=5000)
+            return
+
+        # ---- ② 勾选 ----
+        dlg = BE._BatchPickDialog(projs, self)
+        try:
+            if not dlg.exec():
+                return
+        finally:
+            with contextlib.suppress(Exception):
+                dlg.deleteLater()
+        picked = dlg.selected()
+        if not picked:
+            return
+
+        # ---- ③ 设置 ----
+        dlg2 = BE._BatchExportDialog(picked, self)
+        try:
+            if not dlg2.exec():
+                return
+            opts = dlg2.values()
+        finally:
+            with contextlib.suppress(Exception):
+                dlg2.deleteLater()
+
+        # ---- ④ 交给主窗排队 ----
+        self.batch_export_requested.emit([p["dir"] for p in picked], opts)
+        with contextlib.suppress(Exception):
+            self.hide()
 
     def _on_assets(self):
         """「资产管理」：弹全量可下载包清单（惰性 import，未用时不拖启动）。
