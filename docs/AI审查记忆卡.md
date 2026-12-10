@@ -4,7 +4,7 @@
 > 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
 >
 > **当前状态**：代码 v3.10.2（VERSION 未 bump —— 按「只在决定发版时定档」的规矩）
-> \+ 未发版的批量导出等改动，commit `fc7f5bd`（后续 commit 见 git log）。
+> \+ 未发版的批量导出等改动，commit `884f523`（后续 commit 见 git log）。
 > **发版状态**：`version.json` 仍是 **v3.10.1**（24 条 patch）—— v3.10.2 只修了 bug，
 > 按「版本号只在决定发版时定档」的规矩，**尚未发版**，patches 里没有 3.10.1→3.10.2。
 > **代码规模**：核心 11 个文件 28,885 行（`video_workbench.py` 7362、`video_export.py` 5470、
@@ -308,6 +308,83 @@ Python 侧 `L2DRenderer.seek_and_grab()` 在 `render_animated` 首轮 seek
 ### ③ 顺手清的死代码
 
 `clockAPI.seek` 结尾两个连着的 `return`（第二个不可达），删掉。
+
+---
+
+## 六点七、三个 P1 + BGM 拖放（2026-12-10 深夜）
+
+### 用户报的 bug：BGM 过渡把所有曲目都应用了
+
+`proj["bgm_fade"]` 是**工程级**，设一次所有 BGM 曲目都吃它。
+4话实测 6 段 BGM 分属 3 首不同曲子，全被加同一个淡入。
+
+导出侧 `_fade_of`（video_export.py:4204）的取值链**早就支持三级**
+（clip → track → proj），只是**没有任何 UI 往 clip 级写**。
+
+修法：过渡卡片可拖拽，拖到某个 clip 上只作用于那一段。
+`_TemplateCard` 加 `drag_payload` + MIME `application/x-muppet-fx`；
+`ClipTimelinePanel` 加 `setAcceptDrops(True)` + `dragEnterEvent/dropEvent`，
+落点用已有的 `clip_at_point()`。点「应用」仍是工程级（老行为），拖才是精确控制。
+
+**验证 4/4**：拖入生效 / 拖淡出生效 / 非 BGM 轨被拒 / ms=0 删键。
+
+### P1-A：锁在 atexit 才释放（我写的，真 bug）
+
+初版把 `acquire_lock` 写在 `run_parallel` 主体里、释放只靠
+`atexit.register()`。理由当时写的是「6 个 return 出口，逐个加 finally
+容易漏」—— **那是偷懒，引入了真 bug**：
+
+同一应用连续导两次到同一目录时，第二次 `acquire_lock` 看到
+`.export_lock` 还在、pid 还是自己（活着）→ **拒绝**，报
+「另一个导出任务正在使用这个分段目录（PID = 自己）」。
+批量导出会立刻踩到。
+
+修法：主体改名 `_run_parallel_impl`，外面包一层 `run_parallel`，
+一处 `try/finally` 释放。同时删掉主体内的 acquire（否则自己和自己抢）。
+
+**教训**：「finally 容易漏」不是用 atexit 的理由 ——
+包一层 wrapper 只需一处 try/finally，且不动主体。
+
+### P1-B：抢锁的 TOCTOU 竞态
+
+旧代码 `os.remove(lp)` 后 `os.open(O_CREAT|O_EXCL)` ——
+`O_EXCL` 只保证「创建」原子，**不保证「删了再建」整体原子**。
+A/B 同时发现锁持有者已死时会：B 的 remove 删掉 A 刚建的新锁，
+然后 B 也建成功 → 两个都以为持有。
+
+修法：不 remove，改成 `os.replace(lp, lp + ".stale.<pid>")`（NTFS 原子），
+竞争失败方得 `FileNotFoundError` 后重试读取。
+
+### P1-C：manifest 缺渲染配置指纹
+
+原来只有 `proj_hash`（工程内容）+ `range_sig`（区间）+ `fps`。
+**没有 scale / animate / codec**，于是：
+先导 1080p，再导 720p 到同目录 → 放行 → **复用 1080p 的段**。
+
+修法：新增 `render_sig(scale, animate, codec, fps)` → `"s0.6667|a0|f30.0000"`，
+`check_project(sig, range, render)` 一起比。无 render_sig 的老 manifest
+在有 render 时**判否**。
+
+### 验证
+
+```
+[A] 连续两次同目录      OK   两次都成功（旧代码第 2 次被拒）
+[B] 换分辨率不复用       OK   480p 后再导 720p，产物 1280x720
+[C] 无锁残留            OK   无 .export_lock / .stale
+```
+
+### 一条通用的教训（值得记住）
+
+这三个 P1 全是**我在 v3.10.3 新加的代码**里的问题：
+- 锁定得太久（atexit）
+- 抢锁逻辑想当然（remove + O_EXCL 不是原子的）
+- 指纹漏了关键维度（只想到「工程变了」「区间变了」，忘了「配置变了」）
+
+都是「**新加的保护机制本身没被充分审视**」。
+以后加锁/加指纹这类基础设施，要专门问三句：
+① 谁释放、什么时候释放、异常时呢？
+② 我的「原子」假设真的原子吗？
+③ 这个指纹覆盖了所有会影响产物的输入吗？
 
 ---
 
