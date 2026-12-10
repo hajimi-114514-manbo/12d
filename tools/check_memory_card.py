@@ -80,19 +80,24 @@ def declared():
     """从记忆卡里抠出声明值。"""
     out = {}
     t = read(CARD) if os.path.isfile(CARD) else ""
-    m = re.search(r"当前状态\*\*：v([\d.]+)", t)
+    # 代码版本：头部「代码 vX.Y.Z」或「当前状态**：vX.Y.Z」
+    m = re.search(r"代码 v([\d.]+)", t) or re.search(
+        r"当前状态\*\*：v([\d.]+)", t)
     if m:
         out["version"] = m.group(1)
+    # 发版版本：「发版状态**：`version.json` 仍是 **vX.Y.Z**」
+    m = re.search(r"发版状态\*\*：[^\n]*?v([\d.]+)", t)
+    if m:
+        out["vj_version_doc"] = m.group(1)
     m = re.search(r"commit `([0-9a-f]{7,})`", t)
     if m:
         out["commit"] = m.group(1)
     m = re.search(r"(\d[\d,]+)\s*行", t)
     if m:
         out["lines_total"] = int(m.group(1).replace(",", ""))
-    # 记忆卡里是「(v3.10.1, 24 patches)」；也兼容「v3.10.1 / 24 patches」
+    # patches 条数：「24 patches」
     m = re.search(r"v([\d.]+)[\s,]+/?\s*(\d+)\s*patches", t)
     if m:
-        out["vj_version"] = m.group(1)
         out["vj_patches"] = int(m.group(2))
     return out
 
@@ -121,7 +126,8 @@ def main():
         "一致", "文档写 v%s，实际 v%s")
     add("commit", dec.get("commit"), act["commit"],
         "一致", "文档写 %s，实际 %s")
-    add("version.json version", dec.get("vj_version"), act["vj_version"],
+    add("version.json version",
+        dec.get("vj_version_doc") or dec.get("vj_version"), act["vj_version"],
         "一致", "文档写 v%s，实际 v%s")
     add("version.json patches", dec.get("vj_patches"), act["vj_patches"],
         "一致", "文档写 %s 条，实际 %s 条")

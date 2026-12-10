@@ -11,7 +11,8 @@
 
 ### 一、export.parallel 现在支持只导一段
 
-export.run 早就支持 rom_sec / 	o_sec，但 **export.parallel 完全没收** ——
+export.run 早就支持 
+`from_sec` / `to_sec`，但 **export.parallel 完全没收** ——
 于是「只导 55 秒区间 + 4 进程加速」这个组合根本用不上，
 调用方只能退回单进程慢慢导。
 
@@ -24,7 +25,9 @@ export.run 早就支持 rom_sec / 	o_sec，但 **export.parallel 完全没收**
 实测（4话 230~232.5s，parallel=2）：产物 75 帧 = 2.50 秒，正好是区间长度。
 （修复前同样的调用会导全片 511 秒。）
 
-返回 data 补 	ime_range / rames_total / rames_full，文案也带区间。
+返回 `data` 补 `time_range` / `frames_total` / `frames_full`。
+rames_total / 
+rames_full，文案也带区间。
 
 ### 二、文档：export.parallel 的「不要用」结论过时了
 
@@ -104,7 +107,7 @@ stage_preview.html 里切动作时写的是：
 第二个参数是**动作索引**，传 undefined 时 pixi-live2d-display 内部走
 startRandomMotion(group) —— **每次进程启动从该组里随机挑一个动作文件**。
 
-实测命中：	sugumi/idle 2 个动作、	sugumi/nf 5 个动作
+实测命中：tsugumi/idle 2 个动作、tsugumi/nf 5 个动作
 （anon 的 664 个动作组全部只有 1 个，不受影响）。
 
 后果（实测同一区间单独导两次）：
@@ -139,7 +142,8 @@ startRandomMotion(group) —— **每次进程启动从该组里随机挑一个�
 **这条已经过时了**。实测本机 ffmpeg 15.9.0 有 concat demuxer、
 490 个解码器、185 个编码器。
 
-改用 fmpeg -f concat -c copy（纯流复制）：
+改用 
+fmpeg -f concat -c copy（纯流复制）：
 
     实测两份 157.8 KB / 60 帧的段 -> 314.1 KB / 120 帧（比值 0.995）
     Stream mapping: copy / copy
@@ -168,8 +172,10 @@ ender_animated 的老缓存页 fallback 路径：
 
     box = self._autocrop_box(full, margin=ROI_MARGIN) if full else None
 
-ull 是 numpy 数组，if full 抛 ValueError: truth value is ambiguous。
-改成 ull is not None。这条路径只在页面缺 model_box 函数时走到，平时不暴露。
+
+ull 是 numpy 数组，if full 抛 ValueError: truth value is ambiguous。
+改成 
+ull is not None。这条路径只在页面缺 model_box 函数时走到，平时不暴露。
 
 ### 七、导出性能诊断：新增可选埋点（默认关闭）
 
@@ -219,7 +225,7 @@ p.zeros((1080,1920,4))（7.91 MB），
     完整导出（75 帧，多轮）   18.25 -> 17.55 s（只快 4%）
     但只去掉 sleep 不改 slice  18.25 -> 31.80 s（**慢 25%**）
 
-	ime.sleep 是**让出 CPU 给 WebEngine 渲染线程**的必要手段。
+	time.sleep 是**让出 CPU 给 WebEngine 渲染线程**的必要手段。
 slice=5 时如果去掉，WebEngine 会被 Python 轮询饿死。
 
 4% 收益换时序敏感循环被改，不值。已回滚，并把实测数据写进
@@ -5716,7 +5722,7 @@ update_checker 71 · **git_sync 46 + git_sync_ui 18** · runtime_e2e_smoke + E2E
 - **性能：隐藏/显示全部图层卡顿已修**（用户反馈「点击隐藏所有图层后画布要好久才能更新」）。三处根因与修法：① _toggle_all 原来调 
 eload_widgets() 重建全部 item（clear + 17 次新建 + 17 行重绘）→ 改成**只刷行**（viewport.update()）；② delegate 的 _thumb 返回原图尺寸 pixmap、paint 时每次都 scaled(SmoothTransformation) 重缩放（637x706→32x32，17 行 = 17 次缩放）→ 改为**直接缓存缩放后的小图**；③ paint 里 
 ext(l for l in wb.layers ...) 线性查找（17 行 × 17 层 = 289 次比较）→ 改为 wb.layer_by_name() 的 O(1) 字典索引。**实测真窗口：平均 64.6ms → 23.6ms，最大 97.8ms → 33.4ms**。
-- **修一个真 bug**：delegate 的眼睛点击调 wb.toggle_visible(name)，但 Workbench **根本没有这个方法** → 点眼睛会 AttributeError 崩溃。已补 	oggle_visible()（切 visible + 只刷行 + redraw）。
+- **修一个真 bug**：delegate 的眼睛点击调 wb.toggle_visible(name)，但 Workbench **根本没有这个方法** → 点眼睛会 AttributeError 崩溃。已补 `toggle_visible`()（切 visible + 只刷行 + redraw）。
 - **移动工具空白区可拖**：实测图层 bbox 内有 20%~71% 是透明像素（按 alpha 判定会大片拖不动），且画布上不在任何 bbox 内的空白处也应当能拖当前选中层（PS 拖已选对象的手感）。改为：**只要有选中层且它可见未锁定，画布任意位置按下都拖它**。
 - **锁定第二道防线**：之前只有画布 hit-test 拦锁定层，绕过 hit-test 直调 _on_move_grab/_on_move_drag 能拖锁定层（qa-runner 指出的边界）。现在两个槽函数内部也检查 locked。
 - **版本号机制**：单一版本源 = l2d_rig_qt.py 的 VERSION 常量（窗口标题 "木偶工作室 v" + VERSION 引用它），README 同步；此后每次小更新 patch+1，成体系大功能 minor+1。

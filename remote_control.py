@@ -2529,10 +2529,14 @@ def _cmd_export_parallel(wb, args):
       export.run       单进程，内部帧级并行（4 线程争一个渲染泵）
       export.parallel  多进程，每段一个独立进程（各自独立 GIL + 独立渲染泵）
 
-    实测加速比（2026-12-02，双人同框 + 字幕负载）：
-        1 进程 17.0 fps（基准）
-        2 进程 1.77x
-        3 进程 2.41x
+    ## 实测加速比（**2026-12-10 重测，v3.10.2**）
+
+    条件：4话 200~255s（55 秒 / 1650 帧），1080p，双人同框 + 字幕 + 滤镜，
+    两条路径**都烧录字幕**，多进程段长 60 秒，3 轮取中位。
+
+    详见 `docs/DSH联动命令参考.md` 的 export.parallel 一节。
+    历史数据（2026-12-02，只测了 2 进程、32270 帧切 5 段）显示 2 进程 1.09x，
+    那不代表 4 进程也没收益 —— 关键是「段长 × 进程数」要匹配。
 
     参数：
       path         成品路径；留空按工程目录推
@@ -2607,7 +2611,7 @@ def _cmd_export_parallel(wb, args):
         anim = True
     aid = args.get("aid", getattr(wb, "_cur_aid", None))
 
-    # v3.10.0：时间段导出（与 export.run 同口径：from_sec / to_sec）。
+    # v3.10.2：时间段导出（与 export.run 同口径：from_sec / to_sec）。
     #
     # 原来 export.parallel **完全不收时间段**，只导全片 ——
     # 于是「只导 55 秒区间 + 2 进程」这种用法根本用不上，
@@ -2643,7 +2647,7 @@ def _cmd_export_parallel(wb, args):
     except Exception as e:
         return False, "工程快照写入失败：%s" % e, None
 
-    # v3.10.0：total 要按**实际导出区间**算，否则配 time_range 时
+    # v3.10.2：total 要按**实际导出区间**算，否则配 time_range 时
     # 进度条分母、段数都按全片算 —— 显示「1/40 段」实际只导 2 段。
     _full_total = max(1, int(round(_V.project_duration(proj, aid) * fps)))
     if _tr is not None:
@@ -2700,7 +2704,7 @@ def _cmd_export_parallel(wb, args):
                 proj_path=proj_snapshot, aid=aid, animate=bool(anim),
                 workers=workers, scale=scale, parallel=parallel,
                 timeout_per_part=7200, on_progress=_on_prog,
-                time_range=_tr)     # v3.10.0：只导指定秒数区间
+                time_range=_tr)     # v3.10.2：只导指定秒数区间
             box["done"] = (ok, msg, info)
             with __import__("contextlib").suppress(Exception):
                 _VE.export_progress_set_stage("done" if ok else "failed")
@@ -2718,7 +2722,7 @@ def _cmd_export_parallel(wb, args):
     if wait_it:
         th.join()
         ok, msg, info = box["done"] or (False, "无结果", {})
-        # v3.10.0：wait 路径回的是 run_parallel 的 info，那里已经有
+        # v3.10.2：wait 路径回的是 run_parallel 的 info，那里已经有
         # time_range / frames_total / frames_full（见 export_parallel）。
         # 这里补上本次调用的进程数与段时长，免得调用方只能看到 parts。
         if isinstance(info, dict):
@@ -2726,7 +2730,7 @@ def _cmd_export_parallel(wb, args):
             info.setdefault("segment_sec", seg_sec)
         return ok, msg, info
 
-    # v3.10.0：文案与 info 都带上区间信息，否则配 from_sec/to_sec 时
+    # v3.10.2：文案与 info 都带上区间信息，否则配 from_sec/to_sec 时
     # 调用方看到「%d 段」不知道那是区间内的段数还是全片的。
     _rng_txt = ("，区间 %.1f~%.1fs" % _tr) if _tr else ""
     return True, ("已启动并行导出（%d 进程 × %d 段，每段 %.0f 秒%s）-> %s"

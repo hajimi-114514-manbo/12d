@@ -3,9 +3,11 @@
 > **用途**：给新会话 / 上下文被压缩的自己 / 失忆的审查者一次性建立上下文。一页读完。
 > 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
 >
-> **当前状态**：v3.10.1（2026-12-10），commit `d6a2ff3`，GitHub + Gitee 双源已同步。
-> **代码规模**：核心 11 个文件 28,861 行（`video_workbench.py` 7362、`video_export.py` 5470、
-> `remote_control.py` 3300、`l2d_rig_qt.py` 6500 最大）。
+> **当前状态**：代码 v3.10.2（2026-12-10），commit `9df29a5`（后续 commit 见 git log）。
+> **发版状态**：`version.json` 仍是 **v3.10.1**（24 条 patch）—— v3.10.2 只修了 bug，
+> 按「版本号只在决定发版时定档」的规矩，**尚未发版**，patches 里没有 3.10.1→3.10.2。
+> **代码规模**：核心 11 个文件 28,885 行（`video_workbench.py` 7362、`video_export.py` 5470、
+> `remote_control.py` 3324、`l2d_rig_qt.py` 6500 最大）。
 
 ---
 
@@ -163,15 +165,15 @@ fx_workers=4             60.1 ms/帧
 | 2 | `export_parallel` 的 canvas 尺寸 | 用缩放后尺寸建 canvas，`compose_frame` 往里贴原始尺寸 → `scale<1` 时 `ValueError: could not broadcast (1080,1920,3) into (540,960,3)` | v3.9.6 修。**720p/540p/480p 三档原本全都产出 0 字节** |
 | 3 | `_paste_over` 的 `astype(uint8)` | 是**截断不是四舍五入**，穷举 9435 个组合有 534 个偏低 1 级（5.7%） | v3.9.9 改 `np.rint` |
 | 4 | `render_animated` 老缓存页 fallback 的 `if full` | `full` 是 numpy 数组 → `ValueError: truth value is ambiguous` | v3.9.7 改 `is not None` |
-| 5 | `export.parallel` 不收 `time_range` | 只能导全片，「只导一段 + 多进程」用不上 | v3.10.1 修 |
+| 5 | `export.parallel` 不收 `time_range` | 只能导全片，「只导一段 + 多进程」用不上 | v3.10.2 修 |
 | 6 | 合并分段用 cv2 逐帧重编码 | 二次编码；注释说「本机 ffmpeg 没编解码器」**已过时**（实测 ffmpeg 15.9.0 有 concat demuxer + 490 解码器 + 185 编码器） | v3.10.0 改 `-f concat -c copy` 流复制（speed=560x） |
-| **7** | **子进程不用 `frame_base`** | `f = start + k` 漏了区间起点 → **任何 `time_range` 导出渲染的都是片头**（v3.9.2~v3.10.1 一直坏）。实测：导 100~101s 与 200~201s 画面完全相同，都只花 3.7s | **v3.10.2 修**：`f = frame_base + start + k`。修后两区间画面不同、耗时 11.4s / 10.8s |
+| **7** | **子进程不用 `frame_base`** | `f = start + k` 漏了区间起点 → **任何 `time_range` 导出渲染的都是片头**（v3.9.2~v3.10.2 一直坏）。实测：导 100~101s 与 200~201s 画面完全相同，都只花 3.7s | **v3.10.2 修**：`f = frame_base + start + k`。修后两区间画面不同、耗时 11.4s / 10.8s |
 | **8** | **manifest 不区分导出区间** | 只比对 `proj_hash`；两个不同区间的 `total_frames` 可能相同（55 秒区间都是 1650 帧）→ **复用另一时段的分段** | **v3.10.2 修**：加 `range_sig`（形如 `"6000:+1650"`），`check_project(sig, range_sig)` 一起校验 |
 | **9** | **`time_range` 边界不校验** | ① `from_sec ≥ 片尾` → total=1 但渲染越界帧 ② `to_sec=Infinity` → **`OverflowError` 直接崩** ③ `from_sec=Infinity` → 静默导全片 | **v3.10.2 修**：`_parse_time_range()` 统一校验（finite / 越界裁剪 / 缺一报错），13 个边界用例全过 |
 
 > **第 7 条值得记住的教训**：v3.9.2 就给 payload 加了 `frame_base`，
 > **注释也写着「子进程用 (frame_base + start + k)/fps」，但代码从来没读过这个字段**。
-> 我 v3.10.1「修了」参数传递，实际只是把它从「导全片」变成「导片头」——
+> 我 v3.10.2「修了」参数传递，实际只是把它从「导全片」变成「导片头」——
 > 因为没有验证过**产物画面是否正确**，只验证了「调用不报错」。
 >
 > **验证区间导出必须比画面**，不能只看 `ok=True` 和帧数对不对。
@@ -210,6 +212,64 @@ fx_workers=4             60.1 ms/帧
 
 ---
 
+## 六点五、⭐ 多进程导出是**负收益**（2026-12-10 三轮实测推翻）
+
+**不要再推荐 export.parallel，也不要把 parallel=4 当优化方向。**
+
+三轮基准（1650 帧 / 55 秒 / 1080p / 双人同框 / 都烧录字幕 / 段长 60s / 顺序随机）：
+
+`
+配置                 中位       fps      加速     范围
+单进程 workers=4     297.7s    5.54    1.00x    254.5~378.5
+2 进程              400.9s    4.12    0.74x    379.2~446.8
+4 进程              441.7s    3.74    0.67x    394.2~690.2   <- 最慢
+`
+
+### 根因（读代码确认，非推测）
+
+`
+单进程 (video_export.py:5112):
+    pool.submit(self._compose_parallel, t)  × nw(4) 线程并发
+    window 深度 nw*2，流水线
+
+子进程 (export_parallel.py:277~313):
+    for k in range(cnt):        ← **单线程串行**
+        pump_events(3)          ← 每帧还阻塞等 3ms
+        compose_frame(...)
+`
+
+**子进程完全没有帧级并行。**
+
+诊断证据（150 帧 / 5 秒）：
+
+`
+parallel=1 都慢 57%：  单进程 29.1s vs parallel=1 45.8s
+  -> 问题不在并行，在「分段导出」机制本身
+4 进程也 0.69x
+  -> 进程间争抢（GPU/内存带宽）吃掉并行收益
+子进程启动开销：4 个空进程只要 0.06s
+  -> 不是冷启动问题
+`
+
+### 历史上那些「加速比」全是假象
+
+| 数据 | 问题 |
+|---|---|
+| 2.41x（640×360） | 分辨率 1/9，GPU 没吃满 |
+| 1.09x（2 进程 32270 帧） | 只测 2 进程 |
+| 2.19x（2026-12-09） | **单轮**；字幕配置两条路径不一致；且当时 rame_base bug 还在（渲染的是片头） |
+
+### segment_sec 的陷阱
+
+segment_sec 是「每段秒数」，不是段数。55 秒区间配 60 秒段 = **只有 1 段**，多进程连并行前提都不满足。
+
+`
+segment_sec=60 -> 1 段     segment_sec=20 -> 3 段
+segment_sec=30 -> 2 段     segment_sec=10 -> 6 段
+`
+
+---
+
 ## 七、当前可做的方向（按收益/风险）
 
 | 方向 | 预估 | 风险 | 说明 |
@@ -219,6 +279,7 @@ fx_workers=4             60.1 ms/帧
 | 抓图通道突破 | 大 | **很高** | 需要 SharedArrayBuffer 类方案，QtWebEngine 无等价物 |
 | 预渲染缓存 | — | — | **已证伪**，见 3.5 |
 | `_tmp` 局部化 | 0 | — | **已证伪**，见 3.3 |
+| 多进程导出 | **负收益** | — | **实测 0.67x**，见第六点五节。要救它得先给子进程加帧级并行 |
 
 ---
 
@@ -291,7 +352,7 @@ MuppetStudio-Setup-vX.exe
 VERSION         3.10.1
 commit          543d2e5
 回归            26/26
-更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.10.1, 24 patches)
+更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.10.2, 24 patches)
 导出吞吐        4 进程 2.19x（55 秒区间实测）
 单帧合成        205.31 ms（4话 单立绘 1080p）
 活跃工程        4话（511s / 15331 帧）/ 5话（1198.2s）
