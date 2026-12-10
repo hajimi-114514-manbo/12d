@@ -466,6 +466,8 @@ class BatchExportRunner(object):
         self.results = []        # [{name, ok, path, msg, elapsed}]
         self.cancelled = False
         self._finished = False   # _finish 幂等标志
+        # v3.10.4：取消时等线程退出的结果 (stopped, waited)，供消息展示
+        self._cancel_note = None
         self._t0 = 0.0
         self._armed = False      # 是否已观察到**这一项**真的在产出/在跑
         self._sig0 = None        # 这一项开始时的产物指纹（(mtime,size) 或 None）
@@ -543,7 +545,50 @@ class BatchExportRunner(object):
         if w is not None:
             with __import__("contextlib").suppress(Exception):
                 w.cancel()          # 置 _cancel + abort 泵，立即生效
+        # v3.10.4（GPT 审查指出 P2-A）：**等线程真的退出再上报结束**。
+        #
+        # 初版只调 w.cancel() 就立刻 _finish() —— cancel() 只是置标志
+        # + abort 泵，线程要用几帧时间收尾（关 writer、存 manifest、
+        # 释放 cv2）。这期间：
+        #   · 界面已显示「全部结束」
+        #   · 用户可能立刻改工程/再点导出（两个导出撞同一目录）
+        #   · 程序退出会看到 QThread: Destroyed while thread is running
+        #
+        # 这里做「尽力等待」：主线程不能真的阻塞（否则界面冻住），
+        # 所以用一个**短超时的轮询**：最多等 CANCEL_WAIT 秒，每轮让出
+        # 事件循环。超时了也照常上报，但在消息里说明「仍在收尾」。
+        _waited = self._wait_worker_stop(w)
+        self._cancel_note = _waited
         self._finish()
+
+    # 取消时最多等多久（秒）。取 8 秒：正常收尾 < 1 秒，
+    # 8 秒足够覆盖最坏情况（大 manifest 写盘 + 释放大缓冲）。
+    CANCEL_WAIT = 8.0
+
+    def _wait_worker_stop(self, w, timeout=None):
+        """轮询等导出线程退出。返回 (stopped, waited_seconds)。
+
+        主线程**不能**用 QThread.wait() 长时间阻塞（界面会假死），
+        所以这里每 50ms 让出一次事件循环再检查。
+        """
+        if w is None:
+            return True, 0.0
+        timeout = self.CANCEL_WAIT if timeout is None else float(timeout)
+        t0 = time.time()
+        try:
+            from PySide6.QtWidgets import QApplication
+            app = QApplication.instance()
+        except Exception:
+            app = None
+        while time.time() - t0 < timeout:
+            with __import__("contextlib").suppress(Exception):
+                if not w.isRunning():
+                    return True, time.time() - t0
+            if app is not None:
+                with __import__("contextlib").suppress(Exception):
+                    app.processEvents()
+            time.sleep(0.05)
+        return False, time.time() - t0
 
     def _stop_timer(self):
         if self._timer is not None:
@@ -705,9 +750,65 @@ class BatchExportRunner(object):
             return
 
         # armed 且 worker 停了 -> 这一项结束
-        ok = sig is not None and sig[1] > 0
-        self._record(ok, "" if ok else "未产出文件")
+        ok, why = self._verify_media(path)
+        self._record(ok, why)
         self._next()
+
+    @staticmethod
+    def _verify_media(path):
+        """校验产物是**能解码的真视频**（v3.10.4，修 P2-B）。
+
+        ## 为什么不能只看「文件非空」
+
+        初版是 ok = sig[1] > 0 —— 只要文件有字节就算成功。
+        但导出中途崩溃/取消时写出的 mp4 **没有 moov atom**
+        （实测：p2_r1.mp4 32.69 MB，cv2.VideoCapture 报
+        moov atom not found，帧数 -1）。那种文件播放器打不开，
+        却被批量导出报成「成功」。
+
+        ## 校验什么
+
+        用 cv2.VideoCapture 打开并读帧数：
+          · 打不开 / 帧数 <= 0  -> 失败（moov 缺失或编码器没写头）
+          · 读第一帧失败         -> 失败（有头但数据坏）
+          · 都通过               -> 成功，返回真实帧数
+
+        代价：每个产物一次 open + 一帧解码（几十毫秒），
+        相对一个工程几分钟的导出可忽略。
+
+        返回 (ok, 说明)。
+        """
+        if not path or not os.path.isfile(path):
+            return False, "未产出文件"
+        try:
+            sz = os.path.getsize(path)
+        except OSError:
+            return False, "读不到文件大小"
+        if sz <= 0:
+            return False, "产物 0 字节"
+        try:
+            import cv2
+            cap = cv2.VideoCapture(str(path))
+            try:
+                if not cap.isOpened():
+                    return False, ("产物无法打开（%d 字节，可能是" 
+                                   "moov 缺失的未完成文件）" % sz)
+                n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if n <= 0:
+                    return False, ("产物帧数为 0（%d 字节，可能是" 
+                                   "moov 缺失的未完成文件）" % sz)
+                okf, _frame = cap.read()
+                if not okf:
+                    return False, "产物读不到首帧（数据损坏）"
+                return True, "%d 帧 / %.1f MB" % (n, sz / 1048576.0)
+            finally:
+                with __import__("contextlib").suppress(Exception):
+                    cap.release()
+        except ImportError:
+            # 没有 cv2 时退回「非空即成功」，但要在消息里说明降级
+            return True, "%d 字节（无法校验，cv2 不可用）" % sz
+        except Exception as e:
+            return False, "产物校验异常: %r" % (e,)
 
     @staticmethod
     def _file_sig(path):

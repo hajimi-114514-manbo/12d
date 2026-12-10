@@ -6453,6 +6453,17 @@ def _welcome_gate():
                 if bad:
                     head += "，失败 %d 个（%s）" % (
                         len(bad), "、".join(r["name"] for r in bad[:3]))
+                # v3.10.4（P2-A）：如果这次是取消触发的结束，说明收尾情况。
+                note = getattr(runner, "_cancel_note", None)
+                if note is not None:
+                    stopped, waited = note
+                    if stopped:
+                        head = "已取消（线程已收尾，用时 %.1f 秒）；%s" % (
+                            waited, head)
+                    else:
+                        head = ("已取消，但导出线程仍在收尾（等了 %.0f 秒未退出，"
+                                "请勿重复导出到同一目录）；%s" % (
+                                    getattr(runner, "CANCEL_WAIT", 8.0), head))
                 try:
                     (TOAST.toast_ok if not bad else TOAST.toast_warn)(
                         win, "批量导出", head, duration=8000)
