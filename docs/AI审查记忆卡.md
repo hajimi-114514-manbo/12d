@@ -4,7 +4,7 @@
 > 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
 >
 > **当前状态**：代码 v3.10.2（VERSION 未 bump —— 按「只在决定发版时定档」的规矩）
-> \+ 未发版的批量导出等改动，commit `c799a72`（后续 commit 见 git log）。
+> \+ 未发版的批量导出等改动，commit `fc7f5bd`（后续 commit 见 git log）。
 > **发版状态**：`version.json` 仍是 **v3.10.1**（24 条 patch）—— v3.10.2 只修了 bug，
 > 按「版本号只在决定发版时定档」的规矩，**尚未发版**，patches 里没有 3.10.1→3.10.2。
 > **代码规模**：核心 11 个文件 28,885 行（`video_workbench.py` 7362、`video_export.py` 5470、
@@ -269,6 +269,45 @@ un_parallel 也没拿 parallel 去修正它。
 | 2.19x（2026-12-09 单轮） | 单轮、字幕配置两条路径不一致、且当时 rame_base 缺陷还在（渲染的是片头） |
 | **0.67x（2026-12-10 上轮）** | **段长 60s > 区间 55s，只切 1 段，没测到并行** |
 | **1.91x（2026-12-10 本轮）** | ✅ 段数 = 进程数，2 轮随机，产物校验通过 |
+
+---
+
+## 六点六、已做的三项优化（2026-12-10 晚，实测 -20.2%）
+
+### ① seek + 抓图合并成一次 JS 往返（**已做，已验证**）
+
+`_cmd(seek)` 和 `_grab_ready(roi)` 各自是一次 `page.runJavaScript`
+（`_cmd` 内部就是 `_js` 的包装）。页面侧加 `window.__muppetSeekAndGrab`，
+一次调用里做 `clockAPI.seek` + 条件满足时顺手 `__muppetGrab(roi)`。
+
+**只在安全时合并**（`clockAPI.seek` 的三种结果）：
+
+| steps | reached | 能否同趟抓 |
+|---|---|---|
+| 0 | true | **不能** —— 一步没走时 render 出的是空画布（v2 SDK 的 draw 依赖「本模型刚 update 过」） |
+| >0 | true | **能** |
+| >0 | false | 不能（还要继续 seek） |
+
+Python 侧 `L2DRenderer.seek_and_grab()` 在 `render_animated` 首轮 seek
+时用它；返回空 url 就照原路走 `_grab_ready`，老页面返回 `no_func` 自动回退。
+
+**实测**：60 帧导出 10.0s → 8.3s，产物哈希完全一致
+（`013fc222102a7ab5d646`）。
+
+### ② placeholder 逐 clip 缓存（**已做，已验证**）
+
+`placeholder_note` 只对**告警**去重，而喂给它的
+`_looks_like_placeholder(img)` 每帧都在跑（实测 3.69 ms/次，
+双人同框 7.38 ms/帧 = 3.60%）。
+
+加 `_PH_OK_CLIPS` 集合：某 clip 被确认「不是占位卡」后，后续帧跳过
+全图扫描。`placeholder_reset()` 每次导出清空（素材换了不带病）。
+
+缓存命中成本 0.00019 ms vs 无缓存 1.52 ms（7853x）。
+
+### ③ 顺手清的死代码
+
+`clockAPI.seek` 结尾两个连着的 `return`（第二个不可达），删掉。
 
 ---
 
