@@ -465,8 +465,10 @@ class BatchExportRunner(object):
         self.idx = -1
         self.results = []        # [{name, ok, path, msg, elapsed}]
         self.cancelled = False
+        self._finished = False   # _finish 幂等标志
         self._t0 = 0.0
-        self._armed = False      # 是否已观察到导出线程真的跑起来过
+        self._armed = False      # 是否已观察到**这一项**真的在产出/在跑
+        self._sig0 = None        # 这一项开始时的产物指纹（(mtime,size) 或 None）
         self.on_item_done = on_item_done
         self.on_all_done = on_all_done
         self._timer = None
@@ -509,6 +511,7 @@ class BatchExportRunner(object):
         self.idx = -1
         self.results = []
         self.cancelled = False
+        self._finished = False
         if not self.items:
             if self.on_all_done:
                 self.on_all_done(self.results)
@@ -521,8 +524,26 @@ class BatchExportRunner(object):
         return True
 
     def cancel(self):
+        """取消批量：停当前项 + 不再起新项 + 立刻通知结束。
+
+        ## 三步都要做
+
+        ① **停掉正在跑的导出** —— `VideoExportWorker.cancel()` 会置
+           `_cancel=True` 并 `pump().abort()`（叫醒卡在泵上的合成线程）。
+           不调它的话，用户点了取消导出还在后台跑，程序退出时会出现
+           `QThread: Destroyed while thread is still running`（实测）。
+
+        ② 置 cancelled 让 `_next()` 不再起新项
+
+        ③ `_finish()` 立刻回调 —— 初版只停 timer 等下一次 `_tick`，
+           但 timer 停了 `_tick` 永不再来，`on_all_done` 就永远不触发。
+        """
         self.cancelled = True
-        self._stop_timer()
+        w = getattr(self._wb, "_export_worker", None)
+        if w is not None:
+            with __import__("contextlib").suppress(Exception):
+                w.cancel()          # 置 _cancel + abort 泵，立即生效
+        self._finish()
 
     def _stop_timer(self):
         if self._timer is not None:
@@ -581,7 +602,8 @@ class BatchExportRunner(object):
             return
         it = self.items[self.idx]
         self._t0 = time.time()
-        self._armed = False          # 每项重新武装：离开 STARTING 状态
+        self._armed = False          # 每项重新武装
+        self._sig0 = self._file_sig(it.get("path") or "")   # 记录起始指纹
         o = self.opts
         try:
             # ① 换工程
@@ -617,19 +639,41 @@ class BatchExportRunner(object):
     def _tick(self):
         """每 500ms 看一次当前项是否结束。
 
-        v3.10.3 修：初版只看 `_busy()`，而 `_start_export()` 有同步准备阶段
-        （立绘预渲染 + processEvents），worker 还没创建时 `_busy()` 返回 False
-        -> 第一项 0.5 秒就被判「完成」，然后立刻起下一项，
-        两个工程画面串成一个（实测产物中间帧完全相同）。
+        ## 为什么不能只看 worker.isRunning()（2026-12-10 实测两次踩到）
 
-        现在用三态：
-          STARTING  还没见到 worker —— 宽限期内继续等
-          RUNNING   见到过 worker —— 等它 isRunning() 变 False
-          DONE      结束
+        `wb._export_worker` 是**同一个属性**，`_start_export` 只是把它替换成
+        新对象。于是「起下一项」之后、新 worker 赋值之前的那一小段时间里，
+        轮询看到的还是**上一个工程的 worker**：
+
+            实测时序（20ms 密轮询）：
+              t=5.59  idx=1  armed=False  running=True   <- 上一个还在跑
+              t=5.61  idx=1  armed=True   running=True   <- 误当成第2项起来了
+              t=6.03  idx=2  armed=False  running=True   <- 第3项同样
+
+        结果是第 2、3 项都在 0.4 秒就被判「完成」（其实上一个刚巧停了），
+        产物没写出来。而正式跑时 500ms 的粒度又恰好错过启动窗口，
+        于是每项都等满 START_GRACE(90s) 才判失败。
+
+        ## 现在的判据：看**产物文件**
+
+        每项开始时记下产物路径与它的 mtime/size（可能不存在）。
+        判定「这一项真的跑过」的条件是二选一：
+          · 产物是新出现/变大  -> 已经在写，armed
+          · worker 在跑且产物路径匹配当前项（用 wb 的 path 属性对照）
+
+        比 isRunning() 可靠得多，因为它直接对应「这一项有没有产出」。
         """
         if self.cancelled:
             self._finish()
             return
+
+        it = self.items[self.idx] if 0 <= self.idx < len(self.items) else {}
+        path = it.get("path") or ""
+        sig = self._file_sig(path)
+
+        if sig != self._sig0:
+            # 产物出现/变大 -> 这项在写（或已写完）
+            self._armed = True
 
         w = getattr(self._wb, "_export_worker", None)
         running = False
@@ -640,27 +684,52 @@ class BatchExportRunner(object):
                 running = False
 
         if running:
-            self._armed = True
-            return                       # 正在跑，继续等
+            # worker 在跑。只有它属于**当前项**才算 armed。
+            # 用 wb.path 对照：_start_export 会把 self.path 设成当前输出。
+            wpath = ""
+            with __import__("contextlib").suppress(Exception):
+                wpath = str(getattr(w, "path", "") or "")
+            if not wpath or not path or \
+                    os.path.normcase(os.path.abspath(wpath)) == \
+                    os.path.normcase(os.path.abspath(path)):
+                self._armed = True
+            return
 
         if not self._armed:
-            # 还没见过 worker：给 _start_export 的准备阶段留时间
+            # 没见过这一项的任何迹象：给准备阶段留时间
             if time.time() - self._t0 < self.START_GRACE:
                 return
-            # 宽限期过了仍没起来 -> 视为启动失败
-            self._record(False, "导出未启动（超过 %.0f 秒无 worker）"
+            self._record(False, "导出未启动（超过 %.0f 秒无产物、无 worker）"
                          % self.START_GRACE)
             self._next()
             return
 
-        # 见过 worker，现在停了 -> 这一项结束
-        it = self.items[self.idx] if 0 <= self.idx < len(self.items) else {}
-        p = it.get("path") or ""
-        ok = os.path.isfile(p) and os.path.getsize(p) > 0
+        # armed 且 worker 停了 -> 这一项结束
+        ok = sig is not None and sig[1] > 0
         self._record(ok, "" if ok else "未产出文件")
         self._next()
 
+    @staticmethod
+    def _file_sig(path):
+        """(mtime_ns, size) 或 None。用于判断产物是否有变化。"""
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def _finish(self):
+        """结束并回调。**幂等** —— 只回调一次。
+
+        v3.10.3：`cancel()` 会直接调它，而 `_tick` 里发现 `cancelled`
+        也会调 —— 不防重的话 `on_all_done` 会被调两次
+        （调用方弹两个「完成」提示）。
+        """
+        if self._finished:
+            return
+        self._finished = True
         self._stop_timer()
         if self.on_all_done:
             try:
