@@ -332,6 +332,40 @@ window.__muppetGrab = function (roi) {
   } catch (e) { return ""; }
 };
 
+
+// v3.10.3：**seek + 抓图合并成一次 JS 往返**（省一次 ~10.6ms 的 IPC）。
+//
+// 为什么值得：导出每帧每个立绘都要「seek 到第 k 步 -> 抓图」，
+// 原来是两次 page.runJavaScript，每次约 10.56ms 往返（记忆卡实测）。
+// 合并后只在一次调用里做完，像素与分开调用**完全一致**
+// （同一套 clockAPI.seek + 同一套 _offCv.toDataURL）。
+//
+// 返回：
+//   { grab: "<dataURL>" }                   正常，已顺手抓图
+//   { seek: {...} }                          走了其他路径（steps=0 / 未到达 /
+//                                            restarted / needReload），
+//                                            调用方按原逻辑处理
+//   { err: "..." }                           出错（无模型/无 app 等）
+window.__muppetSeekAndGrab = function (modelId, k, dt, max, allowRestart, roi) {
+  try {
+    const s = window.__muppetClockAPI;
+    if (!s) return { err: "no_clockapi" };
+    const r = s.seek(modelId, k, dt, max, allowRestart);
+    if (!r || r.err) return { seek: r || { err: "no_result" } };
+    // 只有「真的走了步、到达了、并且没触发重启/重载」才能直接抓。
+    // 理由见 clockAPI.seek 里 steps===0 分支的注释：一步没走时
+    // render 出的是空画布（刚切可见性），必须由 Python 侧走 reload。
+    if (r.steps > 0 && r.reached && !r.restarted && !r.needReload) {
+      const url = window.__muppetGrab(roi);
+      if (url) return { grab: url, seek: r };
+      return { seek: r };                    // 抓图失败 -> 回退原路径
+    }
+    return { seek: r };
+  } catch (e) {
+    return { err: String(e && e.message || e) };
+  }
+};
+
 // 注：v3.7.5 曾试过把 PNG 编码搬到 Web Worker 后台（原始 RGBA -> deflate
 // -> 回传）。像素确实逐位一致，但**吞吐反而更差**：deflate 压缩约 20ms/帧
 // （比 PNG 的 7.9ms 慢），而导出线程必须等这一帧的像素，整片从 116s 变
@@ -1010,10 +1044,9 @@ const clockAPI = {
     }
     return { steps, head: s.k, k, target, dt, restarted, reached: s.k >= target,
              manual: clock.manual };
-    return { steps, head: s.k, k, target, dt, restarted,
-             reached: s.k >= target, manual: clock.manual };
   },
 };
+window.__muppetClockAPI = clockAPI;
 
 // v3.5.2：把 tint / 字幕层的包围盒同步到 canvas 实际显示区域。
 // canvas 是 16:9 居中 letterbox，窗口非 16:9 时有黑边 —— 若这两层用

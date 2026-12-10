@@ -820,6 +820,64 @@ class L2DRenderer(object):
             "max": int(max_steps), "allowRestart": bool(allow_restart)}},
             timeout=timeout)
 
+    # ---------------- v3.10.3：seek + 抓图合并 ----------------
+
+    def seek_and_grab(self, mid, k, dt_ms, roi, max_steps=64, timeout=30.0,
+                      allow_restart=True):
+        """一次 JS 完成 seek + 抓图。返回 (dataURL|None, seek_result)。
+
+        ## 为什么
+
+        原来每帧两趟 `page.runJavaScript`（`_cmd(seek)` 一趟、
+        `_grab_ready(roi)` 一趟），而记忆卡实测**空 JS 往返 10.56 ms**。
+        合并后只在页面侧走一趟，像素完全一致（同一套 clockAPI.seek +
+        同一套 `_offCv.toDataURL`）。
+
+        ## 返回约定
+
+        `(url, seek_result)`：
+          url 非空  -> 已顺手抓到，调用方直接解码，**跳过 _grab_ready**
+          url 为空  -> 走原路径（steps=0 未到达 / 需重载 / 页面没这函数）
+
+        ## 为什么不在 steps=0 时也抓
+
+        页面侧 `clockAPI.seek` 的注释写明：一步没走时 `render` 出的是
+        **全透明空图**（v2 SDK 的 draw 依赖"本模型刚 update 过"），
+        必须由 Python 侧走 `clearModel + 重载 + 从 0 重走`。那条路实测
+        与首次渲染逐位相同。
+        """
+        if roi is None:
+            roi_js = "null"
+        else:
+            roi_js = "[%d,%d,%d,%d]" % (int(roi[0]), int(roi[1]),
+                                        int(roi[2]), int(roi[3]))
+        js = ("(function(){try{"
+              "var r=window.__muppetSeekAndGrab("
+              "%s,%d,%s,%d,%s,%s);"
+              "return (r===undefined||r===null) ? '' : JSON.stringify(r);"
+              "}catch(e){return 'ERR:'+(e&&e.message||e);}})()"
+              % (json.dumps(str(mid)), int(k), repr(float(dt_ms)),
+                 int(max_steps), "true" if allow_restart else "false",
+                 roi_js))
+        r = self._js(js, timeout=timeout)
+        if not isinstance(r, str):
+            return None, {"err": "no_return"}
+        if r.startswith("ERR:"):
+            self._last_err = r[:200]
+            return None, {"err": r[4:][:200]}
+        if not r:
+            # 页面没有 __muppetSeekAndGrab（老缓存页）-> 调用方走原路径
+            return None, {"err": "no_func"}
+        try:
+            obj = json.loads(r)
+        except Exception as e:
+            return None, {"err": "bad_json: %r" % (e,)}
+        if not isinstance(obj, dict):
+            return None, {"err": "bad_type"}
+        url = obj.get("grab") or ""
+        seek = obj.get("seek")
+        return (url or None), (seek if isinstance(seek, dict) else obj)
+
     def model_box(self, mid, margin=24):
         """问页面要该 slot 的立绘包围盒（画布坐标 [x,y,w,h]）。
 
@@ -1213,8 +1271,26 @@ class L2DRenderer(object):
             _reached_first = False   # 是否第一次就到达
             while time.time() < deadline:
                 _t_sk = time.perf_counter() if _RPROF_ON else None
-                r = self.seek(mid, k, dt_ms, max_steps,
-                              allow_restart=not motion_switch)
+                # v3.10.3：**首次 seek 走合并版**（顺带抓图，省一次 JS 往返）。
+                #
+                # 只在「第一轮」尝试：此时 roi 已经确定（k=0 定框后整段沿用），
+                # 且绝大多数帧第一次就能到达（max_steps=64 覆盖正常步进）。
+                # 页面侧会在 steps>0 && reached && 无 restart/needReload 时
+                # 顺手 toDataURL —— 那些条件不满足就返回空 url，这里照常
+                # 走后面的 reached 判断与 _grab_ready。
+                _grab_url = None
+                if _n_seek == 0 and roi is not None:
+                    _grab_url, r = self.seek_and_grab(
+                        mid, k, dt_ms, roi, max_steps,
+                        allow_restart=not motion_switch)
+                    if r.get("err") == "no_func":
+                        # 老缓存页没有 __muppetSeekAndGrab：回退成普通 seek
+                        _grab_url = None
+                        r = self.seek(mid, k, dt_ms, max_steps,
+                                      allow_restart=not motion_switch)
+                else:
+                    r = self.seek(mid, k, dt_ms, max_steps,
+                                  allow_restart=not motion_switch)
                 if _t_sk is not None:
                     _seek_ms += (time.perf_counter() - _t_sk) * 1000.0
                     _n_seek += 1
@@ -1329,7 +1405,18 @@ class L2DRenderer(object):
                         pass
             self._renders += 1
             _t_gr = time.perf_counter() if _RPROF_ON else None
-            img = self._grab_ready(roi)
+            # v3.10.3：seek 那趟顺手抓到了图就直接解码，省掉一次 JS 往返。
+            # 没抓到（steps=0 / 需重载 / 老页面）就走原来的 _grab_ready。
+            img = None
+            if _grab_url:
+                img = self._decode_dataurl(_grab_url)
+                if img is not None and not self._frame_usable(img):
+                    # 合并抓到的图不合格（正常不该发生，因为页面侧只在
+                    # steps>0 && reached 时才抓）—— 回退到 _grab_ready 的
+                    # 重画再抓逻辑，避免把空图当成成功。
+                    img = None
+            if img is None:
+                img = self._grab_ready(roi)
             # v3.9.2 P0 埋点：grab 段（toDataURL + base64 + PNG 解码）。
             # 与上面的 seek 段分开记，才能回答 GPT 的问题：
             #   「PNG 编码时间是否随时间退化 / IPC 是否变慢」

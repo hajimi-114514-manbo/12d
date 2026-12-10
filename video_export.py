@@ -1214,6 +1214,62 @@ def placeholder_note(clip, src_path=""):
         pass
 
 
+# ---------------- v3.10.3：疑似占位卡的**逐 clip 缓存** ----------------
+#
+# ## 为什么需要
+#
+# `_looks_like_placeholder(img)` 本身 v3.8.3 优化过（14.15 → 2.18 ms，
+# 靠 `::3` 抽样 + 24 位打包），但 `placeholder_note` 只对**告警**去重 ——
+# 喂给它的那个**判断**每帧都在跑：
+#
+#     if _is_fig0 and _looks_like_placeholder(img):    # <- 每帧
+#         placeholder_note(clip, ...)                  # <- 这里才去重
+#
+# 本轮实测：真实立绘 3.69 ms/次、剪影卡 2.22 ms/次。
+# 双人同框 = 7.38 ms/帧，占 205.31 ms 的 3.60%。
+#
+# ## 缓存什么
+#
+# 缓存「这个 clip 的图**已经被确认不是占位卡**」。
+# 一旦确认过，后续同 clip 的帧直接跳过扫描 —— 正常立绘永远走这条。
+#
+# 为什么可以这样（不自欺）：
+#   · 占位卡是「素材缺失时的回落图」，同一 clip 的素材是固定的
+#   · 真立绘的颜色数远高于阈值（实测 3 万+ vs 阈值 50），
+#     不会因为动作/表情变化掉到 50 以下
+#   · 万一素材在导出中途被换（极端情况），`placeholder_reset()`
+#     会清空这个集合（每次导出开始时都调）
+#
+# 反向不做缓存（「已确认是占位卡」不缓存）：一旦真的是占位卡，
+# 每帧都记一条告警反而有助于诊断，而且那种情况本来就慢得不值得优化。
+_PH_OK_CLIPS = set()
+
+
+def placeholder_is_known_ok(clip):
+    """这个 clip 的图是否已确认「不是占位卡」（真立绘）。"""
+    try:
+        cid = str((clip or {}).get("id") or "")
+        if not cid:
+            return False
+        with _PH_LOCK:
+            return cid in _PH_OK_CLIPS
+    except Exception:
+        return False
+
+
+def placeholder_mark_ok(clip):
+    """标记「这个 clip 的图已确认不是占位卡」，后续帧跳过全图扫描。"""
+    try:
+        cid = str((clip or {}).get("id") or "")
+        if not cid:
+            return
+        with _PH_LOCK:
+            if len(_PH_OK_CLIPS) < 512:
+                _PH_OK_CLIPS.add(cid)
+    except Exception:
+        pass
+
+
 def placeholder_warnings():
     """当前累计的疑似占位卡 clip 列表 [(clip_id, 素材名)]。"""
     with _PH_LOCK:
@@ -1223,6 +1279,9 @@ def placeholder_warnings():
 def placeholder_reset():
     with _PH_LOCK:
         _PLACEHOLDER_WARN.clear()
+        # v3.10.3：连「已确认非占位卡」的缓存一起清 —— 每次导出开始时调，
+        # 保证不会把上一次导出的判断带到这一次（素材可能被换）。
+        _PH_OK_CLIPS.clear()
 
 
 def placeholder_summary(limit=3):
@@ -3356,9 +3415,14 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             if img is None or img.size == 0: continue
             _lay0 = V.layout_at(clip)
             _is_fig0 = str(tr.get("name") or "").startswith("FIG")
-            if _is_fig0 and _looks_like_placeholder(img):
+            if _is_fig0 and not placeholder_is_known_ok(clip):
                 # v3.8.3：无滤镜路径也要查占位卡（大多数工程走这条）
-                placeholder_note(clip, (clip.get("source") or {}).get("path"))
+                # v3.10.3：先查「这个 clip 已确认是真立绘」的缓存，
+                # 命中就跳过全图扫描（省 3.69 ms/次，双人 7.38 ms/帧）
+                if _looks_like_placeholder(img):
+                    placeholder_note(clip, (clip.get("source") or {}).get("path"))
+                else:
+                    placeholder_mark_ok(clip)
             if _cam_any0 and _is_fig0:
                 # v3.8.12：**按本轨槽位取运镜**，不再一条治理所有立绘
                 _slot0 = _fig_slot_of_track(tr, _lay0)
@@ -3462,9 +3526,16 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # 占位卡**不是异常**（它正常返回一张图），所以取帧失败
                 # 留痕抓不到；只能靠「颜色数少得离谱」识别。同 clip 只查
                 # 一次（placeholder_note 内部去重），成本可忽略。
-                if _looks_like_placeholder(img):
-                    placeholder_note(clip, (clip.get("source") or {}).get(
-                        "path"))
+                #
+                # v3.10.3：**先查逐 clip 缓存**。原来这里每帧都跑
+                # `_looks_like_placeholder`（实测 3.69 ms/次），而
+                # placeholder_note 只对告警去重，判断本身白跑。
+                if not placeholder_is_known_ok(clip):
+                    if _looks_like_placeholder(img):
+                        placeholder_note(clip, (clip.get("source") or {}).get(
+                            "path"))
+                    else:
+                        placeholder_mark_ok(clip)
                 # v3.8.14：4 元组 —— 多带一个槽位 key（fig-center/left/right），
                 # 让 _fig_pass 能给**每个立绘**用它自己的滤镜参数，
                 # 而不是所有立绘共用最后一组。
