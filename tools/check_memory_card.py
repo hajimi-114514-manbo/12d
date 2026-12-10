@@ -102,6 +102,24 @@ def declared():
     return out
 
 
+def _commit_lag(doc_sha, cur_sha):
+    """cur_sha 比 doc_sha 领先几个 commit（0 = 同一个）。
+
+    数不出来就返回 999（当作不一致，宁可报错也不假装通过）。
+    """
+    if not doc_sha or not cur_sha:
+        return 999
+    if doc_sha == cur_sha:
+        return 0
+    try:
+        r = subprocess.run(
+            ["git", "rev-list", "--count", doc_sha + ".." + cur_sha],
+            cwd=APP, capture_output=True, text=True, timeout=20)
+        return int((r.stdout or "").strip() or 999)
+    except Exception:
+        return 999
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--with-tests", action="store_true",
@@ -144,6 +162,13 @@ def main():
         # 行数允许 5% 容差（改动几行不算过期）
         if name == "核心行数" and isinstance(d, int) and isinstance(x, int):
             ok = abs(d - x) / max(1, x) <= 0.05
+        elif name == "commit":
+            # v3.10.3：**commit 允许落后 2 个**。
+            #
+            # 为什么：更新文档 commit 会产生一个新 commit，于是文档
+            # 永远落后 1 个 —— 这是循环依赖，严格相等永远过不了。
+            # 用 git rev-list 数一下落后几个，<= 2 视为「刚改过，正常」。
+            ok = (_commit_lag(str(d), str(x)) <= 2)
         else:
             ok = (str(d) == str(x))
         if ok:
