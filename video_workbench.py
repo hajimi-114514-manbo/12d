@@ -691,14 +691,32 @@ class _ModelCard(CardWidget):
 
 
 class _TemplateCard(CardWidget):
-    """模板页卡片：标题 + 说明 + 点击触发（A4 模板页）。"""
+    """模板页卡片：标题 + 说明 + 点击触发（A4 模板页）。
 
-    def __init__(self, title, desc, on_click, parent=None):
+    v3.10.3（用户：「使过渡卡片能够拖动，拖动到 clip 上应用于这个 clip」）：
+    **支持拖拽**。传 `drag_payload` 后可以按住拖到时间轴的某个 clip 上，
+    只作用于那个 clip；不拖而是点「应用」的话仍是老的工程级行为。
+
+    为什么保留点击：点一下作用于全部是既有的、用户已经习惯的行为；
+    拖拽是新增的**精细控制**入口，两者并存不冲突。
+    """
+
+    # 拖拽用的 MIME 类型（自定义，避免和文件拖放混淆）
+    MIME = "application/x-muppet-fx"
+
+    def __init__(self, title, desc, on_click, parent=None,
+                 drag_payload=None):
         super().__init__(parent)
         self.on_click = on_click
         self.title = str(title)
+        # 非 None 时可拖：payload 是一个 dict（见模块注释）
+        self._drag_payload = drag_payload
+        self._drag_start = None
         self.setFixedSize(168, 148)
         self.setCursor(Qt.PointingHandCursor)
+        if drag_payload is not None:
+            self.setToolTip("按住拖到时间轴的某个片段上，只作用于那一段；\n"
+                            "直接点「应用」则作用于全部")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
@@ -720,8 +738,52 @@ class _TemplateCard(CardWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            self._click()
+            # 有 payload 时先只记起点，等移动超过阈值才判定为拖拽，
+            # 否则一次点击会同时触发「应用」和「拖拽」。
+            if self._drag_payload is not None:
+                self._drag_start = e.position().toPoint()
+            else:
+                self._click()
         super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        """移动超过 8px 才起拖（避免手一抖就发拖拽）。"""
+        if self._drag_payload is None or self._drag_start is None:
+            return super().mouseMoveEvent(e)
+        if not (e.buttons() & Qt.LeftButton):
+            return super().mouseMoveEvent(e)
+        d = (e.position().toPoint() - self._drag_start)
+        if d.manhattanLength() < 8:
+            return super().mouseMoveEvent(e)
+        # 起拖
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtGui import QDrag, QPixmap
+        import json as _json
+        drag = QDrag(self)
+        md = QMimeData()
+        md.setData(self.MIME,
+                   _json.dumps(self._drag_payload,
+                               ensure_ascii=False).encode("utf-8"))
+        md.setText(self.title)
+        drag.setMimeData(md)
+        # 拖影用卡片截图（比默认箭头直观）
+        with __import__("contextlib").suppress(Exception):
+            pm = self.grab()
+            drag.setPixmap(pm.scaled(120, 106,
+                                     Qt.KeepAspectRatio,
+                                     Qt.SmoothTransformation))
+            drag.setHotSpot(pm.rect().center())
+        self._drag_start = None
+        drag.exec(Qt.CopyAction)
+
+    def mouseReleaseEvent(self, e):
+        """没拖动（只是点击）时，释放即应用。"""
+        if (self._drag_payload is not None
+                and self._drag_start is not None
+                and e.button() == Qt.LeftButton):
+            self._drag_start = None
+            self._click()
+        super().mouseReleaseEvent(e)
 
 
 class _FxRow(CardWidget):
@@ -4549,9 +4611,19 @@ class VideoWorkbench(QWidget):
             (None, "BGM 淡出：关", "BGM 收尾直接切出（默认）"),
         )
         for group, cur_ms in ((fade_in_opts, fi), (fade_out_opts, fo)):
+            _which = ("fade_in" if group is fade_in_opts else "fade_out")
             for ms, title, desc in group:
                 on = (ms is not None and cur_ms == ms) or \
                      (ms is None and cur_ms <= 0)
+                # v3.10.3（用户：「使过渡卡片能够拖动，拖动到 clip 上应用于
+                # 这个 clip」）：带 drag_payload 后可以拖到时间轴某一段上，
+                # 只作用于那一段（写 clip 级字段，比工程级更具体、优先生效）。
+                #
+                # 点「应用」仍是老的工程级行为（作用于全部 BGM），
+                # 拖拽才是精确控制 —— 两者并存，不破坏既有习惯。
+                _payload = (None if ms is None else
+                            {"kind": "bgm_fade", "which": _which,
+                             "ms": int(ms)})
                 card = _TemplateCard(
                     ("✓ " if on else "") + title, desc,
                     (lambda kind=group, ms_=ms: self._apply_bgm_fade(
@@ -4559,7 +4631,8 @@ class VideoWorkbench(QWidget):
                          ms_} if ms_ is not None
                         else {"off_kind":
                               "in" if kind is fade_in_opts else "out"})),
-                    self.asset_host)
+                    self.asset_host,
+                    drag_payload=_payload)
                 self.asset_flow.addWidget(card)
 
         # ---- 引擎原生转场预设（仅 WebGAL；已在上面的块里给了视频侧入口）----

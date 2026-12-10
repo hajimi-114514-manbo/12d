@@ -400,6 +400,54 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
                  proj_path=None, aid=None, animate=True, workers=4,
                  scale=1.0, parallel=2, on_progress=None,
                  timeout_per_part=7200, time_range=None):
+    """多进程并行导出的**公开入口**（负责锁的生命周期）。
+
+    ## 为什么不把锁写在 impl 里
+
+    v3.10.4（GPT 审查指出 P1-A）：**锁必须在本次导出结束时释放**。
+
+    初版把 `acquire_lock` 写在主体里、释放只靠 `atexit` —— 于是同一
+    应用连续导两次到同一目录时，第二次被拒（报「另一个导出任务正在
+    使用这个分段目录（PID = 自己）」）。批量导出会立刻踩到。
+
+    改成「外层 wrapper 拿锁 + finally 释放」的理由：
+      · 主体有 6 个函数级 return 出口，逐个加 finally 容易漏
+        （这正是当初图省事用 atexit 的动机，结果引入了 bug）
+      · 包一层只需要一处 try/finally，且不动那 400 行主体
+      · atexit 保留作兜底（进程被强杀时 acquire 的 _pid_alive 也能抢死锁）
+
+    ## seg_dir 的算法必须与主体一致
+
+    两处都算 `dirname(abspath(out_path)) + "_segments"`，
+    抽成 `_seg_dir_of()` 避免哪天改了一处忘了另一处。
+    """
+    seg_dir = _seg_dir_of(out_path)
+    got, msg = SE.acquire_lock(seg_dir, note=out_path)
+    if not got:
+        return False, msg, {}
+    try:
+        return _run_parallel_impl(
+            proj, out_path, fps, size, segment_frames,
+            proj_path=proj_path, aid=aid, animate=animate,
+            workers=workers, scale=scale, parallel=parallel,
+            on_progress=on_progress, timeout_per_part=timeout_per_part,
+            time_range=time_range)
+    finally:
+        # 正常结束 / 异常 / 提前 return —— 都释放
+        with contextlib.suppress(Exception):
+            SE.release_lock(seg_dir)
+
+
+def _seg_dir_of(out_path):
+    """分段目录（与主体内的算法保持一致）。"""
+    outdir = os.path.dirname(os.path.abspath(str(out_path))) or "."
+    return os.path.join(outdir, "_segments")
+
+
+def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
+                 proj_path=None, aid=None, animate=True, workers=4,
+                 scale=1.0, parallel=2, on_progress=None,
+                 timeout_per_part=7200, time_range=None):
     """多进程并行导出。**阻塞**直到完成（调用方应放在线程里）。
 
     参数：
@@ -473,31 +521,27 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
     # manifest（原来无任何锁）。这里拿一个 pid 租约，拿不到就明确拒绝，
     # 而不是让两个任务互相覆盖、产出一个「看起来正常但内容混乱」的成片。
     #
-    # 释放走 atexit：run_parallel 有多个 return 出口，逐个加 finally 容易漏。
-    _got_lock, _lock_msg = SE.acquire_lock(seg_dir, note=out_path)
-    if not _got_lock:
-        return False, _lock_msg, {}
-    if seg_dir not in _LOCK_DIRS:
-        _LOCK_DIRS.add(seg_dir)
-
-        def _release_all():
-            for d in list(_LOCK_DIRS):
-                with contextlib.suppress(Exception):
-                    SE.release_lock(d)
-            _LOCK_DIRS.clear()
-
-        import atexit
-        atexit.register(_release_all)
+    # v3.10.4（GPT 审查指出 P1-A）：**锁现在由外层 run_parallel() 拿和放**。
+    #
+    # 这里不能自己再 acquire 一次 —— 那会和外层自己抢锁，第二次同目录
+    # 导出立刻被拒（报「另一个导出任务正在使用这个分段目录（PID = 自己）」）。
+    # 锁的生命周期统一由 wrapper 的 try/finally 管理。
 
     sig = SE.proj_hash(proj, aid)
     # v3.10.2：区间指纹（修复 P1-1：不同区间复用错误分段）
     _rsig = SE.range_sig(time_range, fps, full_total)
+    # v3.10.4（GPT 审查指出 P1-C）：**渲染配置指纹**。
+    # 只有 proj_hash + range_sig 不够 —— 先导 1080p 再导 720p 会复用旧段。
+    _rendsig = SE.render_sig(scale=scale, animate=animate, fps=fps)
+    # 编码档也要进（它影响段文件体积，换档后复用没意义）
+    # 注意：run_parallel 没有 codec 参数（子进程写死 mp4v），
+    # 所以这里不加 codec，避免写一个不存在的配置进指纹。
     mf = SE.SegmentManifest(seg_dir, total_frames=total, fps=fps,
                             segment_frames=segment_frames,
                             out_path=out_path, proj_sig=sig,
-                            range_sig=_rsig)
+                            range_sig=_rsig, render_sig=_rendsig)
     mf.load()
-    ok_sig, why = mf.check_project(sig, _rsig)
+    ok_sig, why = mf.check_project(sig, _rsig, _rendsig)
     if not ok_sig:
         # 工程变了 / 区间变了：旧段作废
         with contextlib.suppress(Exception):
@@ -509,12 +553,13 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
         mf = SE.SegmentManifest(seg_dir, total_frames=total, fps=fps,
                                 segment_frames=segment_frames,
                                 out_path=out_path, proj_sig=sig,
-                                range_sig=_rsig)
+                                range_sig=_rsig, render_sig=_rendsig)
     mf.data["total_frames"] = total
     mf.data["fps"] = fps
     mf.data["segment_frames"] = segment_frames
     mf.data["proj_hash"] = sig
     mf.data["range_sig"] = _rsig
+    mf.data["render_sig"] = _rendsig
     mf.plan()
     done_n, all_n = mf.verify()
 

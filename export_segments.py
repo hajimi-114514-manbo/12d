@@ -339,11 +339,46 @@ def acquire_lock(work_dir, note=""):
         return False, ("另一个导出任务正在使用这个分段目录（PID %d）。"
                        "请等它结束，或换一个输出目录。" % holder)
 
-    # 持有者已死（残留锁）-> 抢过来
+    # 持有者已死（残留锁）-> 抢过来。
+    #
+    # ## v3.10.4（GPT 审查指出 P1-B）：**这里原来是 TOCTOU 竞态**
+    #
+    # 旧代码：
+    #     os.remove(lp)                     # A 和 B 都执行到这里
+    #     fd = os.open(lp, O_CREAT|O_EXCL) # A 先建成功 -> B 的 remove 把它删了
+    #                                      # -> B 也建成功 -> 两个都以为持有
+    #
+    # `O_EXCL` 只保证「创建」原子，**不保证「删了再建」整体原子**。
+    #
+    # 修法：不直接 remove，而是把旧锁**原子重命名**到一个唯一名字再删。
+    # `os.replace` 在 NTFS 上是原子的：A/B 同时 replace 时只有一个成功
+    # （另一个报 FileNotFoundError，因为它要替换的源已经被挪走了）。
+    # 抢到重命名的那个才是新持有者 —— 它紧接着独占创建新锁。
+    _steal = lp + ".stale.%d" % os.getpid()
     try:
-        os.remove(lp)
-    except OSError:
-        pass
+        os.replace(lp, _steal)         # 原子：只有一个进程能成功
+    except FileNotFoundError:
+        # 别人抢先挪走了 —— 说明它正在抢。给它一点时间，然后重读。
+        for _ in range(20):
+            time.sleep(0.01)
+            try:
+                with open(lp, encoding="utf-8") as f:
+                    info2 = json.load(f)
+                h2 = int(info2.get("pid") or 0)
+            except Exception:
+                h2 = 0
+            if h2 and h2 != os.getpid() and _pid_alive(h2):
+                return False, ("另一个导出任务正在抢同一个分段目录"
+                               "（PID %d）。请稍后重试。" % h2)
+            if not os.path.exists(lp):
+                break                  # 锁被挪走了，可以直接建
+        # 落到下面继续尝试独占创建
+    except OSError as e:
+        return False, "清理残留锁失败：%r" % (e,)
+    else:
+        with __import__("contextlib").suppress(OSError):
+            os.remove(_steal)          # 尽快删掉挪走的旧锁
+
     try:
         fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         os.close(fd)
@@ -415,6 +450,43 @@ def count_frames(path):
         return n if n > 0 else -1
     except Exception:
         return -1
+
+
+def render_sig(scale=None, animate=None, codec=None, fps=None):
+    """渲染配置指纹（v3.10.4，修复 P1-C）。
+
+    ## 为什么必须有
+
+    原来 manifest 只有 proj_hash（工程内容）+ range_sig（区间）+ fps。
+    **没有分辨率 / 动画开关 / 编码档**，于是：
+
+        先导 1080p，再导 720p 到同一目录
+        -> check_project 只看前两者，放行
+        -> **复用 1080p 的分段**
+
+    后果：成品分辨率不对（或 compose 时尺寸不匹配报错）。
+
+    ## 格式
+
+    `"s1.0000|a1|cmp4v|f30.0000"` —— 各字段值缺省用 `?`，
+    参数全给不出来时返回 `""`（不参与比对，退回老行为）。
+
+    为什么用竖线分隔而不是 json：manifest 是人可能手看/手改的，
+    一行可读的字符串比嵌套 json 更好核对。
+    """
+    parts = []
+    try:
+        if scale is not None:
+            parts.append("s%.4f" % float(scale))
+        if animate is not None:
+            parts.append("a%d" % (1 if animate else 0))
+        if codec:
+            parts.append("c%s" % str(codec).lower())
+        if fps is not None:
+            parts.append("f%.4f" % float(fps))
+    except (TypeError, ValueError):
+        return ""
+    return "|".join(parts)
 
 
 def plan_segments(total_frames, segment_frames):
@@ -499,7 +571,7 @@ class SegmentManifest(object):
     """分段导出的进度记录（原子写、可断点续传）。"""
 
     def __init__(self, work_dir, total_frames=0, fps=0.0, segment_frames=0,
-                 out_path="", proj_sig="", range_sig=""):
+                 out_path="", proj_sig="", range_sig="", render_sig=""):
         self.dir = str(work_dir)
         self.path = manifest_path(self.dir)
         self.data = {
@@ -527,6 +599,17 @@ class SegmentManifest(object):
             # 为什么不用浮点秒：帧号是整数，不受 0.1+0.2 这类浮点误差影响，
             # 且与 parts 的 start 语义一致。
             "range_sig": str(range_sig or ""),
+            # v3.10.4（GPT 审查指出 P1-C）：**渲染配置指纹**。
+            #
+            # 原来只有 proj_hash（工程内容）+ range_sig（区间）+ fps。
+            # 没有 scale / animate / codec，于是：
+            #   先导 1080p，再导 720p 到同一目录
+            #   -> check_project 只看前两者，放行
+            #   -> **复用 1080p 的分段**，成品分辨率不对（或画面尺寸错）
+            #
+            # 存什么：分辨率(scale) + 动画开关 + 编码档 + 帧率，
+            # 形如 "s1.0000|a1|cmp4v|f30.0000"（无信息则 ""）。
+            "render_sig": str(render_sig or ""),
             "parts": {},          # "1" -> {file, start, frames, done}
             "audio": "",          # 音频 wav 文件名（整条，不分段）
             "merged": False,
@@ -634,7 +717,7 @@ class SegmentManifest(object):
         return bool(parts) and all(p.get("done") for p in parts.values())
 
     # ---- 工程一致性（v3.8.3）----
-    def check_project(self, cur_sig, cur_range=""):
+    def check_project(self, cur_sig, cur_range="", cur_render=""):
         """比对当前工程指纹与 manifest 里记录的。
 
         返回 (ok, reason)：
@@ -687,6 +770,16 @@ class SegmentManifest(object):
             if old_r:
                 return False, ("旧分段属于区间 %s，不是全片；"
                                "全片导出不能复用它" % old_r)
+        # ---- v3.10.4（P1-C）：渲染配置比对 ----
+        old_rs = str(self.data.get("render_sig") or "")
+        cur_rs = str(cur_render or "")
+        if cur_rs and old_rs and old_rs != cur_rs:
+            return False, ("渲染配置已改变（%s -> %s），"
+                           "旧分段是另一套分辨率/动画/编码的产物，"
+                           "不能续传，需要重新导出" % (old_rs, cur_rs))
+        if cur_rs and not old_rs:
+            return False, ("旧分段是 v3.10.4 之前产生的，没有记录渲染配置，"
+                           "无法确认是否匹配；为安全起见重导")
         return True, ""
 
     def part_path(self, index):

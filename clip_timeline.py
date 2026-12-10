@@ -457,6 +457,10 @@ class ClipTimelinePanel(QWidget):
         # 上下把手完全拖不动）；理想高度由 sizeHint 提供。
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self._sync_buttons()
+        # v3.10.3：接收过渡卡片拖放（用户：「拖动到 clip 上应用于这个 clip」）。
+        # 必须显式开 —— Qt 的 QWidget 默认 acceptDrops=False，
+        # 不开的话 dragEnterEvent 根本不会被调。
+        self.setAcceptDrops(True)
         _PANELS.append(self)
         self._apply_theme()
 
@@ -836,6 +840,142 @@ class ClipTimelinePanel(QWidget):
         """命中测试（面板坐标 QPoint -> clip dict | None），供外层/测试。"""
         return self.area.hit_clip(float(pt.x()),
                                   float(pt.y()) - self._head.height())
+
+    # ================= v3.10.3：接收过渡卡片拖放 =================
+    #
+    # 用户需求：「使过渡卡片能够拖动，拖动到 clip 上应用于这个 clip」
+    #
+    # 落点定位用已有的 clip_at_point()（内部走 area.hit_clip，
+    # 已经算好了表头高度偏移，不用重复处理）。
+    #
+    # 写入的是 **clip 级**字段（clip["fade_in"] / clip["fade_out"]），
+    # 导出侧 _fade_of 的取值链第一级就是它 —— 比工程级更具体，优先生效。
+    # 所以拖上去之后，这一段就不会再吃工程级 bgm_fade 的值。
+
+    # 与 _TemplateCard.MIME 一致
+    FX_MIME = "application/x-muppet-fx"
+
+    def setAcceptDrops(self, on):
+        super().setAcceptDrops(on)
+        # 子控件也要开，否则拖到 area 上收不到事件
+        with __import__("contextlib").suppress(Exception):
+            self.area.setAcceptDrops(on)
+
+    def dragEnterEvent(self, ev):
+        if ev.mimeData().hasFormat(self.FX_MIME):
+            ev.acceptProposedAction()
+        else:
+            super().dragEnterEvent(ev)
+
+    def dragMoveEvent(self, ev):
+        if ev.mimeData().hasFormat(self.FX_MIME):
+            ev.acceptProposedAction()
+        else:
+            super().dragMoveEvent(ev)
+
+    def dropEvent(self, ev):
+        """把拖来的过渡应用到落点 clip。
+
+        payload 形如：
+            {"kind": "bgm_fade", "which": "fade_in"|"fade_out", "ms": 2000}
+        """
+        md = ev.mimeData()
+        if not md.hasFormat(self.FX_MIME):
+            return super().dropEvent(ev)
+        try:
+            import json as _json
+            payload = _json.loads(
+                bytes(md.data(self.FX_MIME)).decode("utf-8"))
+        except Exception as e:
+            print("[拖放] payload 解析失败: %r" % (e,))
+            ev.ignore()
+            return
+
+        # 落点 clip：优先用面板坐标（更准），拿不到再用 area 坐标
+        clip = None
+        with __import__("contextlib").suppress(Exception):
+            pt = ev.position().toPoint()
+            # dropEvent 的坐标是相对**接收控件**的。如果接收方是 area，
+            # 要补上表头高度；如果是面板本身，clip_at_point 已经处理了。
+            try:
+                if ev.position() is not None and self.area is not None:
+                    # 先试面板坐标系
+                    clip = self.clip_at_point(pt)
+            except Exception:
+                clip = None
+            if clip is None and self.area is not None:
+                # 退到 area 坐标：area 的原点不含表头
+                clip = self.area.hit_clip(
+                    float(pt.x()), float(pt.y()))
+        if clip is None:
+            ev.ignore()
+            return
+
+        ok = self._apply_fx_to_clip(clip, payload)
+        if ok:
+            ev.acceptProposedAction()
+        else:
+            ev.ignore()
+
+    def _apply_fx_to_clip(self, clip, payload):
+        """把一条过渡写到单个 clip 上。返回是否成功（用于 accept/ignore）。"""
+        kind = str((payload or {}).get("kind") or "")
+        if kind != "bgm_fade":
+            return False
+        which = str(payload.get("which") or "")
+        if which not in ("fade_in", "fade_out"):
+            return False
+        try:
+            ms = max(0, int(payload.get("ms") or 0))
+        except (TypeError, ValueError):
+            return False
+
+        # 只允许 BGM / 音乐轨（与 _fade_of 的 is_bgm 口径一致），
+        # 否则配音轨也会被加淡入 —— 那明显不是用户想要的。
+        tr = self._track_of_clip(clip)
+        nm = str((tr or {}).get("name") or "").upper()
+        is_bgm = ("BGM" in nm) or ("音乐" in str((tr or {}).get("name") or ""))
+        if not is_bgm:
+            with __import__("contextlib").suppress(Exception):
+                from qfluentwidgets import InfoBar, InfoBarPosition
+                InfoBar.warning(
+                    "只能拖到 BGM 轨", "淡入淡出只对 BGM / 音乐轨生效",
+                    parent=self, position=InfoBarPosition.TOP, duration=3000)
+            return False
+
+        if ms <= 0:
+            clip.pop(which, None)          # 0 = 去掉这个 clip 的覆盖
+        else:
+            clip[which] = int(ms)
+        # 走工作台的编辑入口（历史 + 重绘），别绕过 undo
+        wb = getattr(self, "wb", None)
+        if wb is not None:
+            with __import__("contextlib").suppress(Exception):
+                wb.push_history()
+            with __import__("contextlib").suppress(Exception):
+                wb._after_edit()
+        with __import__("contextlib").suppress(Exception):
+            self.refresh()
+        with __import__("contextlib").suppress(Exception):
+            from qfluentwidgets import InfoBar, InfoBarPosition
+            InfoBar.success(
+                "已应用到该片段",
+                "%s %dms（只作用于这一段）" % (
+                    "淡入" if which == "fade_in" else "淡出", ms),
+                parent=self, position=InfoBarPosition.TOP, duration=2500)
+        return True
+
+    def _track_of_clip(self, clip):
+        """这个 clip 属于哪条轨（遍历当前工程的轨道）。"""
+        cid = (clip or {}).get("id")
+        if cid is None:
+            return None
+        with __import__("contextlib").suppress(Exception):
+            for tr in self._tracks():
+                for c in (tr.get("clips") or []):
+                    if c is clip or c.get("id") == cid:
+                        return tr
+        return None
 
     # ================= 选择 =================
     def _set_sel(self, cid, emit=True):
