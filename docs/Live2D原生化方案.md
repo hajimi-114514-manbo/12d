@@ -238,6 +238,146 @@ gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
 
 ---
 
+## 三点五、白边问题（2026-12-11 修复，用户发现并确认）
+
+### 现象
+
+用户看图后指出：**「各个组块之间有白边」**，并进一步明确：
+**「整圈外轮廓都有白边，不只是组件之间」**
+
+### 根因：纹理未预乘 alpha
+
+从 SDK 源码读出的混合模式：
+
+```js
+C.prototype._$Uo = function(...) {
+  a6 = a0.ONE;  aX = a0.ONE_MINUS_SRC_ALPHA;
+  a0.blendFuncSeparate(a6, aX, aR, aK);
+};
+```
+
+**`blendFunc = (ONE, ONE_MINUS_SRC_ALPHA)` —— 这是预乘 alpha 的混合模式。**
+
+纹理不预乘 → 混合时 RGB 被当作已预乘 → 边缘过亮 → 白边。
+
+### 完整修法：**两步都要**
+
+```js
+// ① 纹理上传前：预乘 alpha
+function _premultiply(png) {
+  const d = png.data;
+  for (let k = 0; k < d.length; k += 4) {
+    const a = d[k + 3];
+    if (a === 255) continue;
+    if (a === 0) { d[k] = 0; d[k+1] = 0; d[k+2] = 0; continue; }
+    d[k]     = Math.round(d[k]     * a / 255);
+    d[k + 1] = Math.round(d[k + 1] * a / 255);
+    d[k + 2] = Math.round(d[k + 2] * a / 255);
+  }
+}
+
+// ② readPixels 之后：反预乘（还原成非预乘数据给 Python）
+function _unpremultiply(px) {
+  const out = new Uint8Array(px.length);
+  for (let i = 0; i < px.length; i += 4) {
+    const a = px[i + 3];
+    if (a === 255) {
+      out[i] = px[i]; out[i+1] = px[i+1]; out[i+2] = px[i+2]; out[i+3] = 255;
+    } else if (a === 0) {
+      out[i] = 0; out[i+1] = 0; out[i+2] = 0; out[i+3] = 0;
+    } else {
+      const f = 255 / a;
+      out[i]   = Math.min(255, Math.round(px[i]   * f));
+      out[i+1] = Math.min(255, Math.round(px[i+1] * f));
+      out[i+2] = Math.min(255, Math.round(px[i+2] * f));
+      out[i+3] = a;
+    }
+  }
+  return out;
+}
+```
+
+### 为什么第 ② 步也必须做
+
+Python 侧的 `paste_layer` 用的是**非预乘**语义：
+
+```python
+out = rgb * a + dst * (1 - a)
+```
+
+如果 Node 直接给预乘数据，Python 会再乘一次 alpha → 边缘偏暗。
+
+### 四联对照实验（用户判定）
+
+四种组合，深色底合成，用户肉眼判断：
+
+| 组合 | 纹理 | 输出 | 边缘 RGB 均值 | 用户判断 |
+|---|---|---|---|---|
+| A | 不预乘 | 直接存 | 120.8 | **有白边** |
+| B | 预乘 | 直接存 | 41.1 | 干净（但给 Python 会偏暗） |
+| C | 预乘 | 反预乘存 | 95.6 | **干净 ✔ 选它** |
+| D | 不预乘 | 反预乘存 | 217.4 | **有白边** |
+
+**用户原话：「AD 都有白边，BC 都很干净」**
+→ 确认「纹理预乘」是必需的。
+
+**再比 B vs C 的边缘亮度**（模拟 Python 混合后）：
+
+```
+                    B(只预乘)    C(预乘+反预乘)
+内部区亮度            179.57       179.58
+边缘亮度               97.11       115.57
+边缘-内部             -82.46       -64.01     ← C 更接近内部
+```
+
+→ 选 **C**。
+
+### 最终确认
+
+用户看图（深色底 + 3 倍放大）后：**「是的，完美」**
+
+### ⚠️ 推翻一个错误结论：`IGNORE_CLIP` 对 WebGL 无效
+
+排查过程中我曾以为 `IGNORE_CLIP = true` 导致白边。**这是错的。**
+
+证据：
+
+```
+node_premul.png   MD5: BD2AE09843C644D3AF99D5795D82AB31
+node_clip_on.png  MD5: BD2AE09843C644D3AF99D5795D82AB31
+                  ↑ IGNORE_CLIP 分别为 true/false，产物逐字节相同
+```
+
+源码确认 `IGNORE_CLIP` 只用在 **2D Canvas 路径**：
+
+```js
+if (!Q.IGNORE_CLIP) {
+  au.clip(bE, bD, ...);      // au.clip 是 2D context 的 clip
+}
+```
+
+WebGL 路径（`C.prototype._$Uo`）根本不读它。
+
+### 这解释了 T2 对比的谜团
+
+T2 逐像素对比时发现：
+
+```
+TWE  std = 19.73（异常低，直方图 40 万像素挤在一个 bin）
+Node std = 68.09（正常）
+```
+
+**原因就是 PIXI（QtWebEngine 侧）默认预乘纹理，RGB 被 alpha 压暗了。**
+
+所以 T2 的「逐像素相关性 = -0.19」不是渲染错误，
+而是两边预乘状态不同导致的基准不一致。
+
+**Node 侧现在也预乘了，但 T2 的逐像素对比仍不可靠**
+（因为构图、物理状态、抗锯齿都不同），
+**最终以人工目视为准（用户已确认「完美」）**。
+
+---
+
 ## 四、七个坑（每个都花了时间，按踩到顺序）
 
 | # | 坑 | 症状 | 解法 |
