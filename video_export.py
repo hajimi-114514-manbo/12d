@@ -3749,9 +3749,11 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                         bh, bw = int(ys[-1]) - by + 1, int(xs[-1]) - bx + 1
                         sub_fig = hit[by:by + bh, bx:bx + bw]
                         sub = canvas[by:by + bh, bx:bx + bw]
-                        a = sub_fig[..., 3:4].astype(np.float32) / 255.0
-                        sub[...] = (sub_fig[..., :3] * a
-                                    + sub * (1 - a)).astype(np.uint8)
+                        # v3.10.4：float32 混合 -> _over_rgba（cv2 SIMD u8）。
+                        # 实测 700x900 bbox：69.9ms -> 17.5ms（快 4.0x）。
+                        # 代价：最大差 1 灰阶、14.8% 像素不同（用户已接受）。
+                        # canvas 是三通道无 alpha，正好匹配 _over_rgba 的签名。
+                        _over_rgba(sub, sub_fig[..., :3], sub_fig[..., 3])
                     return
             # v3.8.14：**每个立绘过自己的滤镜链**。
             #
@@ -3826,12 +3828,13 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     _fx_chain_rgba(_sub, _one_fx, ctx)
                     # 按 alpha-over 叠回总层（只算 bbox）
                     _dst = fig[_y0:_y1, _x0:_x1]
-                    _a = _sub[..., 3:4].astype(np.float32) / 255.0
-                    _dst[..., :3] = (_sub[..., :3] * _a
-                                     + _dst[..., :3] * (1 - _a)
-                                     ).astype(np.uint8)
-                    _dst[..., 3] = np.maximum(
-                        _dst[..., 3], _sub[..., 3]).astype(np.uint8)
+                    # v3.10.4：RGB 走 _over_rgba（SIMD u8，比 float32 快 4x）。
+                    # 注意 `_dst` 是**四通道** fig 层，而 _over_rgba 只碰 RGB，
+                    # 所以 alpha 的 max 合成单独做（那本来就不是 over 语义）。
+                    _dst3 = _dst[..., :3]
+                    _over_rgba(_dst3, _sub[..., :3], _sub[..., 3])
+                    np.maximum(_dst[..., 3], _sub[..., 3],
+                               out=_dst[..., 3])
                 else:
                     _paste_rgba(fig, img, lay, static=st)
             if fkey is not None: _fx_cache_put(_FIG_FX_CACHE, fkey, fig)
@@ -3901,8 +3904,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             bh, bw = int(ys[-1]) - by + 1, int(xs[-1]) - bx + 1
             sub_fig = fig[by:by + bh, bx:bx + bw]
             sub = canvas[by:by + bh, bx:bx + bw]
-            a = sub_fig[..., 3:4].astype(np.float32) / 255.0
-            sub[...] = (sub_fig[..., :3] * a + sub * (1 - a)).astype(np.uint8)
+            # v3.10.4：float32 混合 -> _over_rgba（实测快 4.0x，最大差 1 灰阶）
+            _over_rgba(sub, sub_fig[..., :3], sub_fig[..., 3])
         for img, lay in main_jobs:                  # 其余轨仍在最上层
             paste_layer(canvas, img, lay)
     if subtitle:
