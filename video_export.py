@@ -2915,6 +2915,10 @@ def fit_paste(canvas, img):
                        cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
     x, y = (W - nw) // 2, (H - nh) // 2
     canvas[y:y + nh, x:x + nw] = r
+    if _PROF_ON and _t_all0 is not None:
+        with contextlib.suppress(Exception):
+            _EPF_MOD.record("compose.TOTAL",
+                            (time.perf_counter() - _t_all0) * 1000.0)
     return canvas
 
 
@@ -3333,6 +3337,9 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
     引擎对照不受影响）。另：image 源的背景贴层加了静态缓存
     （_paste_bg_layer），同工程逐帧导出只算一次 resize+blend。"""
     H, W = int(proj["height"]), int(proj["width"])
+    # v3.10.5：总计时探针。实测发现 wait_both+sub = 87ms 而 compose 总 169ms，
+    # 中间 82ms 没有任何埋点覆盖 —— 必须先定位它，否则优化方向全凭猜。
+    _t_all0 = time.perf_counter() if _PROF_ON else None
     if canvas is None: canvas = np.zeros((H, W, 3), np.uint8)
     else: canvas[...] = 0
     # v3.7.1 背景转场：算出「背景层此刻该混哪两个片段、各自权重」。
@@ -3842,6 +3849,11 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         # v3.5.8（task-74）任务3：bg 层与 fig 层完全独立（各自数组、ctx
         # 只读、_BG_CACHE/_PASTE_CACHE 分别单线程访问），numpy/cv2 大
         # 操作释放 GIL——双线程并行；单层为空时保持串行省调度开销。
+        if _PROF_ON and _t_all0 is not None:
+            with contextlib.suppress(Exception):
+                _EPF_MOD.record(
+                    "compose.collect",
+                    (time.perf_counter() - _t_all0) * 1000.0)
         if bg_jobs and fig_jobs:
             # v3.9.3 计时口径修复（GPT 审查 `木偶-v3.9.2-P0埋点审查.md` 指出）：
             #

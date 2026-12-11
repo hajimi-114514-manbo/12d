@@ -153,6 +153,31 @@ import video_export as VE
 import video_model as V
 import export_segments as SE
 
+# v3.10.5：接上耗时埋点（用户要求「量清楚 compose 169ms 花在哪」）。
+# 子进程是独立解释器，靠环境变量 MUPPET_EXPORT_PROFILE 打开。
+# 每个子进程写**自己的**文件（路径加 _<pid>），避免多进程交错。
+_PROF_ON = False
+_PROF_MOD = None
+try:
+    # 关键：多进程共享同一个 MUPPET_EXPORT_PROFILE，全部追加到同一文件会交错。
+    # 给每个子进程换路径（原路径 + _p<pid>），主进程再合并分析。
+    _pv = str(os.environ.get("MUPPET_EXPORT_PROFILE", "")).strip()
+    if _pv:
+        if _pv.lower() in ("1", "true", "yes", "on"):
+            _base = os.path.join(os.environ.get("TEMP") or ".",
+                                 "muppet_export_profile.jsonl")
+        else:
+            _base = _pv
+        _root, _ext = os.path.splitext(_base)
+        os.environ["MUPPET_EXPORT_PROFILE"] = (
+            "%s_p%d%s" % (_root, os.getpid(), _ext or ".jsonl"))
+    import export_profiler as _EPF
+    if _EPF.enabled():
+        _PROF_ON = True
+        _PROF_MOD = _EPF
+except Exception:
+    _PROF_ON = False
+
 # v3.9.7 编码前 RGB 哈希开关（GPT 验收实验用；未设则零开销）
 # 必须在**子进程源码内**定义 —— 子进程是独立解释器，
 # 看不到主模块的 _RGBHASH_*。
@@ -209,6 +234,22 @@ def main():
     t0 = time.time()
     err = ""
     written = 0
+    # v3.10.5：每个子进程独立计时（reset 清掉可能的残留）
+    if _PROF_ON:
+        with __import__("contextlib").suppress(Exception):
+            _PROF_MOD.reset()
+    # v3.10.5：分项耗时埋点（用户要求「量清楚 4 进程 42.5 fps 卡在哪」）。
+    #
+    # 子进程之前只有总耗时 t0，没有任何分项 —— 所以「为什么 4 进程只有
+    # 42.5 fps」一直没答案。这里拆成 5 段：
+    #   pump     pump_events(3) × 2（子进程特有，单进程主路径没有）
+    #   compose  compose_frame（含 L2D 取帧 + 滤镜 + 贴图 + 字幕）
+    #   cvt      cv2.cvtColor(RGB2BGR)
+    #   write    vw.write（编码 + 写盘）
+    #   resize   尺寸不符时的 resize（正常为 0）
+    # 用 perf_counter（比 time.time 精度高、不受系统时钟调整影响）。
+    _sec = {"pump": 0.0, "compose": 0.0, "cvt": 0.0, "write": 0.0,
+            "resize": 0.0, "prog": 0.0}
     try:
         # 起泵（animate 时）
         if animate:
@@ -299,11 +340,15 @@ def main():
             # 于是「导 100~101s」渲染的是片头第 0~30 帧。
             f = frame_base + start + k
             t = f / fps
+            _t_pump0 = time.perf_counter()
             # 先给事件循环一点时间（让上一帧的 QTimer 有机会触发）
             pump_events(3)
+            _sec["pump"] += (time.perf_counter() - _t_pump0) * 1000.0
             try:
+                _t_c0 = time.perf_counter()
                 img = VE.compose_frame(proj, t, sm.get, canvas=canvas,
                                        aid=aid, subtitle=True)
+                _sec["compose"] += (time.perf_counter() - _t_c0) * 1000.0
             except Exception as e:
                 err = "compose %d: %r" % (k, e)
                 break
@@ -315,12 +360,16 @@ def main():
             # STARVE_CHECK_S 内能吃到心跳就不会判饿死）。
             # 我们能做的是：**每帧都回到事件循环一次**，
             # 让它有机会递增 _beats。
+            _t_pump1 = time.perf_counter()
             pump_events(3)
+            _sec["pump"] += (time.perf_counter() - _t_pump1) * 1000.0
             if img is None or getattr(img, "size", 0) == 0:
                 # 空帧也要写（保持帧数对齐），写黑帧
                 img = np.zeros((H, W, 3), np.uint8)
             if img.shape[0] != H or img.shape[1] != W:
+                _t_rs = time.perf_counter()
                 img = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+                _sec["resize"] += (time.perf_counter() - _t_rs) * 1000.0
             # v3.9.7 **编码前 RGB 哈希**（GPT 审查要求的关键实验）：
             #
             # 之前的验收只比了**编码后的 mp4**，所以「PSNR 28.4 dB 是编码差异
@@ -345,7 +394,12 @@ def main():
                             "md5": _hh}
                     with open(_RGBHASH_PATH, "a", encoding="utf-8") as _hf:
                         _hf.write(json.dumps(_rec) + "\n")
-            vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+            _t_cv2bgr = time.perf_counter()
+            _bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            _sec["cvt"] += (time.perf_counter() - _t_cv2bgr) * 1000.0
+            _t_w = time.perf_counter()
+            vw.write(_bgr)
+            _sec["write"] += (time.perf_counter() - _t_w) * 1000.0
             written += 1
             # v3.8.5 进度上报：每 20 帧写一个小文件。
             #
@@ -363,6 +417,22 @@ def main():
                     with open(_tmpf, "w", encoding="utf-8") as _f:
                         _f.write("%d/%d" % (written, cnt))
                     os.replace(_tmpf, _pf)
+        # v3.10.5：把 profiler 的数据 flush 出去（compose_frame 内部的
+        # render.src_fig / compose.sub / frame.wait 等 20+ 项都在这）。
+        if _PROF_ON:
+            with __import__("contextlib").suppress(Exception):
+                _PROF_MOD.flush()
+        # v3.10.5：把分项耗时写成 jsonl，供主进程汇总分析。
+        # 用 jsonl 而不是 json：万一多次调用，追加就行，不用管覆盖。
+        with __import__("contextlib").suppress(Exception):
+            _tot = time.time() - t0
+            _rec = {"part": int(idx), "frames": int(written),
+                    "total_s": round(_tot, 3),
+                    "sections": {k2: round(v2, 1) for k2, v2 in _sec.items()}}
+            with open(os.path.join(argv["out_dir"],
+                                   "_prof_%d.jsonl" % idx),
+                      "a", encoding="utf-8") as _pf2:
+                _pf2.write(json.dumps(_rec) + "\n")
         with __import__("contextlib").suppress(Exception):
             sm.close_all()
         vw.release()          # 必须 release，否则 moov 不写、段不可读
