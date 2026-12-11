@@ -3,9 +3,8 @@
 > **用途**：给新会话 / 上下文被压缩的自己 / 失忆的审查者一次性建立上下文。一页读完。
 > 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
 >
-> **当前状态**：代码 v3.10.3（已发版，2026-12-10 深夜），commit `39f5b54`（后续 docs commit 见 git log）。
-> **发版状态**：`version.json` 仍是 **v3.10.1**（24 条 patch）—— v3.10.2 只修了 bug，
-> 按「版本号只在决定发版时定档」的规矩，**尚未发版**，patches 里没有 3.10.1→3.10.2。
+> **当前状态**：代码 v3.10.3（已发版，2026-12-10 深夜），commit `61c7060`（后续 docs commit 见 git log）。
+> **发版状态**：`version.json` 已是 **v3.10.3**（25 条 patch，含 3.10.1→3.10.3 一跳）。
 > **代码规模**：核心 11 个文件 28,885 行（`video_workbench.py` 7362、`video_export.py` 5470、
 > `remote_control.py` 3324、`l2d_rig_qt.py` 6500 最大）。
 
@@ -154,6 +153,43 @@ fx_workers=4             60.1 ms/帧
 --disable-gpu-vsync        1.04x（噪声）
 --disable-frame-rate-limit 慢一倍（47.0 vs 24.7 ms）
 ```
+
+### 3.7 抓图链路的「优化」（**2026-12-11 实测全部证伪**）
+
+**背景**：`pump.serve` 76.67 ms 里 78.7% 是 PNG 抓图链路，所以试了很多方案。
+
+```
+readPixels + fetch 传裸 RGBA      110.6 ms  vs toDataURL 43.2 ms  慢 156%
+                                  原因：PNG 压缩 160:1（8 MB -> 51 KB）
+                                  传 51 KB 远快于传 8 MB
+
+WebP / Worker 压缩                更慢（见 3.1）
+
+ROI 裁剪到不透明 bbox             像素减半（410555 -> 200178）但
+                                  PNG 只小 5.8%（透明区压缩率极高）
+                                  收益约 3.2%，不值得
+
+一次渲染抓两块                    立绘 ROI 实测重叠 15.6%（150x875 px）
+                                  stage_preview.html:897 注释写明
+                                  「多道并存时 canvas 是叠加结果，
+                                   抓 A 道会带上 B 道的像素（实测 maxdiff 64）」
+                                  -> `_solo()` 是正确性必需，不是可选优化
+
+立绘整层缓存（_FIG_FX_CACHE）      从不命中：`all(st)` 要求全静态，
+                                  L2D 立绘不满足（实测查询 0 次）
+
+seek 一次到位                      已是一次到位：needReload 0/301，
+                                  steps==0 0/301，seek 仅 1.74 ms/次
+                                  注：之前报 63.68 ms 是**埋点口径错误**
+                                  （_seek_ms 包住了 seek_and_grab 整趟，
+                                   把抓图+解码也算进去了）
+
+换 NVENC / hevc_nvenc 编码         编码已 138 fps（cv2 mp4v），
+                                  NVENC 实测 125.7 fps **反而更慢**
+```
+
+**结论：QtWebEngine 内部已经没有可挤的空间。
+唯一出路是跳出框架（见六点八：Live2D 原生化）。**
 
 ---
 
@@ -407,16 +443,94 @@ VideoExportWorker.cancel() 只置标志 + abort 泵，线程要用几帧时间
 
 ---
 
+## 六点八、Live2D 原生化：**已验证可行，5.3x**（2026-12-11）
+
+⚠️ **这不是「已走死的路」，是唯一突破 113.84 ms 天花板的方案。**
+完整实施细节见 `docs/Live2D原生化方案.md`。
+
+### 结论
+
+```
+现状 QtWebEngine pump.serve    76.67 ms
+Node + headless-gl（裸 RGBA）  14.35 ms   <- 快 5.3 倍
+Node + headless-gl（PNG）      85.46 ms   <- 反而更慢，别用
+纯渲染（update+draw+readPixels） 5.72 ms
+```
+
+**必须传裸 RGBA，不能传 PNG** —— pngjs 是纯 JS，比浏览器原生编码慢 3 倍。
+
+### 三个最关键的事实
+
+**① 素材是 Cubism 2（408 个 .moc，0 个 .moc3）**
+
+官方 Cubism Native SDK 只支持 `.moc3`，所以**不能换原生 SDK**。
+但 `live2d.min.js`（129 KB，项目自带）能在 Node 里跑 —— 这是唯一的路。
+
+**② `dp._$ZT()` 必须手动调（最隐蔽的坑）**
+
+不调的话 `initShader` 从不执行，所有 attribute/uniform 的 location 都是
+`undefined`。而 **WebGL 对 `undefined` location 是静默忽略** ——
+`drawElements` 调用 163 次、`GL error = 0`、alpha 全 1.0、`drawData` 有 186 个索引，
+**一切看起来正常，就是不画**。
+
+排查：检查 `dp.a_position_Loc` / `dp.u_matrix_Loc` / `dp.s_texture0_Loc` 是否为 undefined。
+
+**③ 顶点是「模型坐标」，不是归一化也不是 canvas 像素**
+
+实测 4话 mashiro 模型：X[303.6, 1696.4] Y[408.6, 2957.7]，模型 canvas 2000x2500
+（Y 超出是因为头发伸出画布）。矩阵用 `2*s/W` + 居中平移。
+
+### 七个坑（代码层面）
+
+| # | 症状 | 解法 |
+|---|---|---|
+| 1 | `reading 'createProgram'` | `model.drawParamWebGL.setGL(gl)`（`model.setGL` 是空操作） |
+| 2 | `reading 'width'` | `gl.canvas = {width, height}` |
+| 3 | `reading 'framebuffer'` | `Q.glContext` 在 loadModel **之前**设置 |
+| 4 | 静默返回 undefined | `Q.getGL(canvas)` 把 canvas 当数组下标 —— 用 Proxy 兜住 |
+| 5 | 矩阵 NaN | `setMatrix` 要 16 元素 4×4 |
+| 6 | **静默不画** | 手动 `dp._$ZT()` |
+| 7 | 只有零散色块 | 矩阵坐标系（见上） |
+
+### 待做（2~3 周）
+
+```
+Python ↔ Node 通信        2~3 天
+动作/表情/口型移植        3~5 天
+多模型管理                2~3 天
+与导出流程对接            3~5 天
+物理/呼吸验证             1~2 天
+```
+
+### 三个风险
+
+1. **`gl` 需要编译**：node-gyp + VS BuildTools，用户机器没有就装不上
+   → 解决：预编译 `.node` 随程序分发
+2. **裸 RGBA 传输成本未实测**：14.35 ms 是「写文件」的数字，管道/共享内存应更快，必须真机验
+3. **逐位一致性会变**：原生 GL vs PIXI，差异比 `_over_rgba` 的 1 灰阶更大
+
+### 建议
+
+**先做 3~5 天最小原型**：Python 起 Node 子进程 → 渲一帧 → 裸 RGBA 走 stdout → Python 读 numpy → 量端到端。
+判据：< 20 ms/帧继续，> 40 ms/帧重新评估。
+
+---
+
 ## 七、当前可做的方向（按收益/风险）
 
 | 方向 | 预估 | 风险 | 说明 |
 |---|---|---|---|
+| **Live2D 原生化** | **5.3x** | 中高 | **已验证可行**（见六点八节）。L2D 取帧 76.67 → 14.35 ms，省 62 ms/帧（37%）。需 2~3 周集成 |
+| `fig→canvas` 换 `_over_rgba` | **已做** | — | 见六点六节，快 4.1x |
 | 滤镜再优化（54.90 ms） | 中 | 中 | 已做 bbox 裁剪（10.12x），剩下在算子内部（Sobel/GaussianBlur/bloom） |
-| `seek` 反复调用（75.4 ms） | 中 | 中 | `seek_calls` 埋点已有：workers=4 时 1.10→1.42 次/帧，需分析重试原因 |
-| 抓图通道突破 | 大 | **很高** | 需要 SharedArrayBuffer 类方案，QtWebEngine 无等价物 |
+| `seek` 一次到位 | **0** | — | **已证伪**（见六点八）：实测 needReload 0/301，seek 仅 1.74 ms/次 |
+| 抓图通道突破（QtWebEngine 内部） | 0 | — | **已证伪**：readPixels+fetch 慢 156%；PNG 压缩 160:1 已是最优 |
 | 预渲染缓存 | — | — | **已证伪**，见 3.5 |
 | `_tmp` 局部化 | 0 | — | **已证伪**，见 3.3 |
 | 多进程导出 | **1.91x** | 中 | 段数=进程数时有效（见第六点五节）。子进程仍单线程串行，加帧级并行可能更高 |
+| ROI 裁剪 | **3.2%** | 低 | **已证伪**（见六点八）：像素减半但 PNG 只小 5.8%（透明区压缩率极高） |
+| 合并渲染抓两块 | 0 | — | **已证伪**：立绘 ROI 实测重叠 15.6%，`_solo` 是正确性必需 |
+| 换 NVENC 编码 | 0 | — | **已证伪**：编码已 138 fps，NVENC 实测反而慢 |
 
 ---
 
@@ -489,7 +603,7 @@ MuppetStudio-Setup-vX.exe
 VERSION         3.10.1
 commit          543d2e5
 回归            26/26
-更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.10.2, 24 patches)
+更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.10.3, 25 patches)
 导出吞吐        4 进程 2.19x（55 秒区间实测）
 单帧合成        205.31 ms（4话 单立绘 1080p）
 活跃工程        4话（511s / 15331 帧）/ 5话（1198.2s）

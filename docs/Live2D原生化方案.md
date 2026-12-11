@@ -1,0 +1,363 @@
+# Live2D 原生化：Node + headless-gl 渲染（已验证可行）
+
+> 2026-12-11
+> 状态：**可行性已验证，未集成**
+> 一句话：换掉 QtWebEngine 抓图，L2D 取帧从 76.67 ms → 14.35 ms（**快 5.3 倍**）
+
+---
+
+## 一、为什么做这件事
+
+现状瓶颈（4话 200~205s，150 帧，parallel=1 实测）：
+
+```
+子进程每帧 182.87 ms
+├─ compose.collect    79.61 ms
+├─ compose.wait_both  81.94 ms
+│   └ fig.exec        81.82
+│       └ src_fig     77.10
+│           └ pump.serve 76.67   ← 页面渲染一帧
+│               ├ seek        3.45  (4.5%)
+│               └ sag_all    60.37  (78.7%，PNG 抓图链路)
+└─ write/sub/cvt       9.8 ms
+```
+
+**`pump.serve` 76.67 ms 里 78.7% 是 PNG 抓图链路**（toDataURL + base64 + QWebChannel + Python 解码）。
+
+之前试过并**已证伪**的方案：
+- `readPixels` + `fetch` 传裸数据 → 实测慢 156%（PNG 压缩 160:1，传 51 KB 比传 8 MB 快）
+- WebP / Worker 压缩 → 更慢
+- 一次渲染抓两块 → ROI 重叠 15.6%，`_solo` 是正确性必需
+
+**这些都是在「QtWebEngine 内部」打转。原生化是跳出这个框架。**
+
+---
+
+## 二、验证结论
+
+### 2.1 能渲染
+
+```
+512x640  非透明 7545~99722 像素（视矩阵而定）
+960x1080 非透明 30.35%
+1920x1080 非透明 15.17%
+已保存 live2d_fitted.png，肉眼确认是完整角色
+```
+
+### 2.2 性能（960×1080，最贴近实践）
+
+```
+① 纯渲染（update + draw + readPixels）     5.72 ms
+② + 裸 RGBA 传输（3.96 MB）              14.35 ms   ← 推荐路线
+③ + PNG 编码（pngjs）                    85.46 ms   ← 不如现状
+
+现状 QtWebEngine pump.serve                76.67 ms
+──────────────────────────────────────────────────────
+② 比现状快 5.3 倍
+```
+
+**关键：必须传裸 RGBA，不能传 PNG。** pngjs 是纯 JS，比浏览器原生 PNG 编码慢 3 倍，反而比现状还慢。
+
+### 2.3 多分辨率
+
+```
+分辨率         渲染ms    PNGms    合计ms
+512x640         4.71    26.88    31.59
+960x1080        5.32    80.60    85.92
+1920x1080       8.16   147.10   155.26
+```
+
+**渲染本身极快（4.7~8.2 ms），成本全在「怎么把像素传出去」。**
+
+---
+
+## 三、完整的正确初始化序列（**这是本文档最有价值的部分**）
+
+全部是实测踩出来的，照抄即可：
+
+```js
+// ── ① 建 WebGL context ──
+const gl = createGL(W, H, { preserveDrawingBuffer: true, alpha: true });
+gl.canvas = { width: W, height: H };          // ★ setupClip 读它算 viewport
+
+// ── ② 浏览器环境垫片 ──
+const fakeCanvas = {
+  width: W, height: H, style: {},
+  getContext: (t) => (t === 'webgl' || t === 'experimental-webgl') ? gl : null,
+  addEventListener() {}, removeEventListener() {},
+};
+global.window = {};
+global.document = {
+  createElement: (tag) => (tag === 'canvas' ? fakeCanvas : {}),
+  querySelector: () => fakeCanvas, querySelectorAll: () => [fakeCanvas],
+  getElementById: () => fakeCanvas,
+  addEventListener() {}, body: { appendChild() {}, style: {} },
+};
+global.navigator = { userAgent: 'node', platform: 'Win32' };
+global.requestAnimationFrame = (cb) => setTimeout(() => cb(0), 16);
+
+// ── ③ 执行 live2d.min.js（vm.runInContext，需要把常见全局传进 context）──
+const vm = require('vm');
+const ctx = vm.createContext({
+  window, document, navigator, console, Math, Date, Array, Object,
+  String, Number, Boolean, JSON, Error, TypeError, RangeError,
+  Float32Array, Int32Array, Uint8Array, Uint16Array, Uint32Array,
+  Int16Array, Int8Array, Uint8ClampedArray, Float64Array,
+  ArrayBuffer, DataView, parseInt, parseFloat, isNaN, isFinite,
+  setTimeout, clearTimeout, setInterval, clearInterval,
+  requestAnimationFrame: global.requestAnimationFrame,
+});
+vm.runInContext(fs.readFileSync(LIB, 'utf8'), ctx, { filename: 'live2d.min.js' });
+const LW = window.Live2DModelWebGL, L2D = window.Live2D;
+
+// ── ④ ★关键：Q.glContext 必须是「按 canvas 能取到 gl」的结构 ──
+// 源码：Q.getGL = function(aH) { return Q.glContext[aH]; }
+// 而 loadModel 内部：new C(canvas).setGL(Q.getGL(canvas))
+// canvas 做数组下标会被转成 "[object Object]" -> 拿到 undefined（静默失败）
+L2D.glContext = new Proxy({}, {
+  get: (t, p) => p === 'length' ? 1 : gl, has: () => true,
+});
+L2D.frameBuffers = [];
+
+// ── ⑤ 加载模型 ──
+const model = LW.loadModel(arrayBuffer);       // 直接吃 .moc 的 ArrayBuffer
+const dp = model.drawParamWebGL;
+if (dp.gl !== gl) dp.setGL(gl);                // ★ model.setGL 是空操作
+dp.glno = 0;
+dp.firstDraw = true;
+
+// ── ⑥ clipManager 建 FBO ──
+const mc = model.getModelContext();
+const cm = mc.clipManager;
+if (cm) {
+  cm.curFrameNo = 0;
+  const fb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+  cm.getMaskRenderTexture();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  // setupClip 内部会 gl.viewport(0,0,256,256)，必须恢复
+  const orig = cm.setupClip;
+  cm.setupClip = (m, d) => { orig.call(cm, m, d); d.gl.viewport(0, 0, W, H); };
+}
+
+// ── ⑦ 上传纹理（pngjs 解码 PNG）──
+for (let i = 0; i < textures.length; i++) {
+  const tid = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tid);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  const png = PNG.sync.read(fs.readFileSync(texPath));
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, png.width, png.height, 0,
+                gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(png.data));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  model.setTexture(i, tid);
+}
+
+// ── ⑧ ★最隐蔽：手动调 _$ZT() 触发 initShader ──
+dp._$ZT();
+
+// ── ⑨ 矩阵：顶点是**模型坐标**（不是归一化，也不是 canvas 像素）──
+// 实测 4话 mashiro 模型顶点范围：X[303.6, 1696.4] Y[408.6, 2957.7]
+// 模型 canvas = 2000x2500（Y 超出是因为头发等伸出画布）
+const pxW = 1392.8, pxH = 2549.1;
+const s = Math.min(W / pxW, H / pxH);
+const cx = (303.6 + 1696.4) / 2, cy = (408.6 + 2957.7) / 2;
+model.setMatrix(new Float32Array([
+  2 * s / W, 0, 0, 0,
+  0, -2 * s / H, 0, 0,
+  0, 0, 1, 0,
+  -2 * s * cx / W, 2 * s * cy / H, 0, 1,
+]));
+
+// ── ⑩ 渲染 + 取像素 ──
+model.update(1000 / 30);
+gl.clearColor(0, 0, 0, 0);
+gl.clear(gl.COLOR_BUFFER_BIT);
+model.draw();
+const px = new Uint8Array(W * H * 4);
+gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+// readPixels 是左下原点，Python/numpy 需要翻转 Y
+```
+
+---
+
+## 四、七个坑（每个都花了时间，按踩到顺序）
+
+| # | 坑 | 症状 | 解法 |
+|---|---|---|---|
+| 1 | `model.setGL()` 是空操作 | `reading 'createProgram'` | `model.drawParamWebGL.setGL(gl)` |
+| 2 | `gl` 没有 `.canvas` | `reading 'width'` | `gl.canvas = {width, height}` |
+| 3 | `Q.glContext` 注册时机 | `reading 'framebuffer'` | loadModel **之前**设置 |
+| 4 | `Q.getGL(canvas)` — canvas 当数组下标 | **静默返回 undefined** | Proxy 让任何下标返回 gl |
+| 5 | `setMatrix` 要 16 元素 4×4 | 矩阵 NaN | 传 `Float32Array(16)` |
+| 6 | **`_$ZT()` 没被调用** | 所有 uniform location = undefined，**静默不画** | 手动 `dp._$ZT()` |
+| 7 | 矩阵坐标系搞错 | 只有零散色块（2.3% 像素） | 顶点是模型坐标，用 `2*s/W` 而非 `2*W/CW` |
+
+### 坑 6 值得单独说
+
+`drawElements` 被调用 163 次，`GL error = 0`，alpha 全 1.0，`drawData` 有 186 个索引 —— **一切看起来都正常，就是不画**。
+
+原因：`initShader` 从没执行，所有 attribute/uniform 的 location 都是 `undefined`。而 **WebGL 对 `undefined` location 的处理是静默忽略**（不报错、不画）。
+
+排查方法：检查 `dp.a_position_Loc` / `dp.u_matrix_Loc` / `dp.s_texture0_Loc` 是否为 `undefined`。
+
+---
+
+## 五、关键源码事实（省得下次再翻混淆代码）
+
+```js
+// Live2DModelWebGL 的构造：自动挂 GL
+function l(aH) {
+  this.drawParamWebGL = new C(aH);              // C = WebGL drawParam
+  this.drawParamWebGL.setGL(Q.getGL(aH));       // aH = canvas，被当数组下标
+}
+
+// 取 GL
+Q.getGL = function(aH) { return Q.glContext[aH]; };
+
+// 初始化着色器（唯一入口）
+C.prototype._$ZT = function() {
+  var aH = this.gl;
+  if (this.firstDraw) {
+    this.initShader();
+    this.firstDraw = false;
+    ...
+  }
+};
+
+// draw 开头会调 _$ZT（但 preDraw 里的才关键，且要求 clipManager != null）
+y.prototype.draw = function(aM) {
+  if (this._$Ws == null) { ... return; }
+  aM._$ZT();
+  ...
+};
+
+// 真正的绘制（alpha < 0.01 直接 return）
+C.prototype._$Uo = function(aS,aT,aL,aU,aV,aN,aM,aO) {
+  if (aN < 0.01 && this.clipBufPre_clipContextMask == null) { return; }
+  ...
+  a0.drawElements(a0.TRIANGLES, aJ, a0.UNSIGNED_SHORT, 0);
+};
+
+// 矩阵
+C.prototype.setMatrix = function(aH) {
+  for (var aI = 0; aI < 16; aI++) { this.matrix4x4[aI] = aH[aI]; }
+};
+
+// 全局配置对象（window.Live2D === Q）
+Q.glContext = new Array();
+Q.frameBuffers = new Array();
+Q.IGNORE_CLIP = false;          // 只影响 2D 路径，对 WebGL 无效
+Q.clippingMaskBufferSize = 256; // setupClip 会把 viewport 改成这个尺寸
+```
+
+---
+
+## 六、可抄的资源（调研结论）
+
+| 资源 | 内容 | 可抄性 |
+|---|---|---|
+| `live2d.min.js`（项目自带，129 KB） | Cubism 2 完整 WebGL 运行时 | ✅ 直接用 |
+| `pixi-live2d-display`（npm 0.4.0） | 未压缩 `cubism2.js`（75.8 KB） | ✅ **读它的 `updateWebGLContext` 就能拿到正确序列** |
+| `L2DW`（B站整合包里的 7z） | Unity 编译产物，无源码 | ❌ 只能看行为 |
+| `see-through/scrap_model.py` | 读 PNG drawable + meta.json，不解析 .moc | ❌ 不是渲染器 |
+
+**`pixi-live2d-display` 的 `updateWebGLContext` 是这次突破的关键参考**：
+
+```js
+updateWebGLContext(gl, glContextID) {
+  const drawParamWebGL = this.coreModel.drawParamWebGL;
+  drawParamWebGL.firstDraw = true;
+  drawParamWebGL.setGL(gl);
+  drawParamWebGL.glno = glContextID;
+  for (const prop in drawParamWebGL) { /* 清 WebGLBuffer */ }
+  const clipManager = this.coreModel.getModelContext().clipManager;
+  clipManager.curFrameNo = glContextID;
+  const framebuffer = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+  clipManager.getMaskRenderTexture();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+}
+```
+
+---
+
+## 七、待做的集成工作
+
+| 项 | 工作量 | 风险 | 备注 |
+|---|---|---|---|
+| Python ↔ Node 通信 | 2~3 天 | 低 | 管道（stdout 传裸 RGBA）或共享内存 |
+| 动作/表情/口型移植 | 3~5 天 | 中 | 把 `_apply_state` 翻成 JS |
+| 多模型管理 | 2~3 天 | 低 | 一进程多模型 or 多进程 |
+| 与导出流程对接 | 3~5 天 | 中 | 替换 `l2d_renderer.py` 的取帧路径 |
+| 物理/呼吸/眨眼验证 | 1~2 天 | 低 | SDK 自带，调 `model.update(dt)` 就会跑 |
+
+**总计 2~3 周。**
+
+---
+
+## 八、三个必须提前说清的风险
+
+### ① `gl` 原生模块的部署
+
+```
+gl 8.1.6 需要 node-gyp + VS BuildTools 2022 编译
+Windows 首次安装 5~10 分钟
+用户机器没有 VS BuildTools 就装不上
+```
+
+**解法**：预编译 `.node` 随程序分发（像 ffmpeg.exe 那样）。但要为每个 Node 大版本 + 架构各编一份。
+
+**已实测**：本机用 `D:\Tools\...` 的 node-gyp 10.3.1 + VS BuildTools 2022 + Windows SDK 10.0.26100 编译成功，产物 `webgl.node` 可用。
+
+### ② 裸 RGBA 传输的真实成本还没测
+
+14.35 ms 是「写文件到磁盘」的数字。实际会用管道或共享内存，理论上更快（管道约 2~4 ms，共享内存接近 0）。
+
+**这个必须真机验证，不能推算。**
+
+### ③ 逐位一致性会变
+
+QtWebEngine 的 PIXI 渲染 vs 原生 GL 渲染，像素不会完全一致（抗锯齿、纹理过滤、浮点精度都不同）。
+
+比 `_over_rgba` 的 1 灰阶差异**更大**。如果要保多进程分段拼接，需要单独评估。
+
+---
+
+## 九、建议的推进方式
+
+**先做 3~5 天的最小原型，验证集成风险**：
+
+```
+第 1 步：Python 起 Node 子进程
+第 2 步：Node 渲一帧 -> 裸 RGBA 走 stdout -> Python numpy 读
+第 3 步：实测端到端耗时（含 IPC）
+第 4 步：不做动作/表情，只渲静态帧
+
+判据：
+  端到端 < 20 ms/帧  -> 继续投入
+  端到端 > 40 ms/帧  -> IPC 成本超预期，重新评估
+```
+
+**这个原型能回答「2~3 周的投入值不值得」，比直接开工安全。**
+
+---
+
+## 十、环境现状（已验证可用）
+
+```
+Node       v24.22.3   C:\Users\80715\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe
+                      （DSH 自带，不需要单独装）
+gl         8.1.6      已用 node-gyp + VS BuildTools 2022 编译
+pngjs      7.0.0      纯 JS，无需编译
+node-gyp   10.3.1     D:\scripts\temp\l2d_native_probe\node_modules\.pnpm\node-gyp@10.3.1
+VS         BuildTools 2022 + Windows SDK 10.0.26100（已装）
+
+验证脚本：D:\scripts\temp\l2d_native_probe\
+  step11_success.js    最小可运行示例
+  step12_fit.js        完整角色渲染 + 顶点范围分析
+  bench_native.js      多分辨率基准
+  bench_transfer.js    传输方式对比
+  live2d_fitted.png    成功渲染的产物
+```
