@@ -3,10 +3,14 @@
 > **用途**：给新会话 / 上下文被压缩的自己 / 失忆的审查者一次性建立上下文。一页读完。
 > 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
 >
-> **当前状态**：代码 v3.10.3（已发版，2026-12-10 深夜），commit `6f0a8ab`（后续 docs commit 见 git log）。
-> **发版状态**：`version.json` 已是 **v3.10.3**（25 条 patch，含 3.10.1→3.10.3 一跳）。
-> **代码规模**：核心 11 个文件 28,885 行（`video_workbench.py` 7362、`video_export.py` 5470、
-> `remote_control.py` 3324、`l2d_rig_qt.py` 6500 最大）。
+> **当前状态**：代码 v3.11.0（已发版，2026-12-14 凌晨），commit 见 git log 最新。
+> **发版状态**：`version.json` 已是 **v3.11.0**（25 条 patch）。
+> **代码规模**：核心 11 个文件 31,684 行（`video_workbench.py` 7958 最大、
+> `l2d_rig_qt.py` 6730、`video_export.py` 5756、`remote_control.py` 3712）。
+> 2026-12-13 更新：此前记的 28,885 已是 v3.10.3 发版时的口径；之后累计进
+> alpha 关键帧 / alpha 联动命令 / 人物淡入淡出 / 背景轨 alpha 对称性 /
+> L2D 后端选择器 / 预览刷新 / 共享内存传帧等未发版改动，+9.6%。
+> **版本号已于 2026-12-14 定档 v3.11.0**（发版时一次性 bump）。
 
 ---
 
@@ -206,6 +210,11 @@ seek 一次到位                      已是一次到位：needReload 0/301，
 | **7** | **子进程不用 `frame_base`** | `f = start + k` 漏了区间起点 → **任何 `time_range` 导出渲染的都是片头**（v3.9.2~v3.10.2 一直坏）。实测：导 100~101s 与 200~201s 画面完全相同，都只花 3.7s | **v3.10.2 修**：`f = frame_base + start + k`。修后两区间画面不同、耗时 11.4s / 10.8s |
 | **8** | **manifest 不区分导出区间** | 只比对 `proj_hash`；两个不同区间的 `total_frames` 可能相同（55 秒区间都是 1650 帧）→ **复用另一时段的分段** | **v3.10.2 修**：加 `range_sig`（形如 `"6000:+1650"`），`check_project(sig, range_sig)` 一起校验 |
 | **9** | **`time_range` 边界不校验** | ① `from_sec ≥ 片尾` → total=1 但渲染越界帧 ② `to_sec=Infinity` → **`OverflowError` 直接崩** ③ `from_sec=Infinity` → 静默导全片 | **v3.10.2 修**：`_parse_time_range()` 统一校验（finite / 越界裁剪 / 缺一报错），13 个边界用例全过 |
+| **10** | **`_clash(exclude_id=...)` 按 id 排除** | clip id 可能重复（手改工程 / 旧版本 / 绕过 `add_clip` 直接 append；实测 `VM.new_clip()` 默认 id 都是 `"c1"`）。重名时 exclude_id 把**别的 clip 一起排除** → 重叠检查恒通过 → **磁吸钳制静默失效，往前拖直接穿过前方 clip** | **v3.11.13 修**：`find_clip/move_clip/trim_clip/_clash` 增加 `obj=` 参数按**对象身份**优先定位；时间轴拖拽传 `d["c"]`。重名回归用例已覆盖 |
+| **11** | **背景轨 alpha 预览/导出不对称** | alpha 只在 `elif is_fig` 分支注入 → cover（背景）轨调不透明度时**预览看得见、导出完全丢失**。且 `_bg_cache_key` 不含 alpha → 淡入过程复用第一帧半透明层 | **v3.11.14 修**：alpha 注入提前到 cover/fig 分流之前；`_bg_cache_key` 键里带 `_fa_key`。实测两侧逐位一致（0/33/67/100/133/166/200） |
+| **12** | **`crop_png_bytes` 缩略图不是精确 3:4** | 每步 `int(round(...))` 漂 ±1~3px，`abs(have-want)>0.02` 门槛又导致「接近 3:4」的输入根本不补画幅 → 实测 360x481（`1440 != 1443`），卡片画幅不齐 | **v3.11.14 修**：末尾强制取 `k = max(ceil(w/tw), ceil(h/th))` -> `(tw*k, th*k)` 只补透明边、不拉伸内容。扫描 1116 个尺寸 100% 精确 |
+| **13** | **`sanitize_project` 的 clip id 去重从未生效** | `_sanitize_tracks` 把 `seen_ids`（实为**轨道 id** 集合）当 clip id 集合传给 `_sanitize_clip`，却**从不把 clip id 加进去**。于是：① 两条 clip 都叫 `c1` 时原样保留（实测 `['c1','c1']`）② clip id 与轨道 id 撞名时被**清成空串**（实测 `['']`）——比重名更糟，空 id 无法按 id 定位。`_sanitize_clip` 里「让调用方后面重排」的注释指向调用方，但调用方没做 | **v3.11.15 修**：轨道 id / clip id 分两个集合；缺失或重复时按 `c<最小可用编号>` 重排；v2 由调用方传**跨幕共享**集合（`next_clip_id` 要求 clip id 全工程唯一）。反证脚本确认新测试能区分修复前后 |
+| **14** | **静态不透明度 `clip["alpha"]` 从来没被消费** | `alpha_at` 只认关键帧和 `fade_*`，**代码里根本没有 `clip["alpha"]` 分支**；`alpha_enabled` 也不认它。实测 `clip["alpha"]=0.0` 时合成画面亮度仍是 200.00（完全不透明）—— 用户在任何 clip 上拖不透明度滑块到 50%（不建关键帧），**预览和导出都看不到任何变化** | **v3.11.18 修**：`alpha_at` 在 fade 未生效时返回 `_static_alpha(clip)`；`alpha_enabled` 也把静态值算进去。修后实测 0.5→100.00、0.2→40.00、0.0→0.00。**坑中坑**：第一版写成 `clip.get("alpha") or 1.0`，`0.0` 是 falsy 被当成「没设」→ alpha=0 无效；必须显式判 `None` |
 
 > **第 7 条值得记住的教训**：v3.9.2 就给 payload 加了 `frame_base`，
 > **注释也写着「子进程用 (frame_base + start + k)/fps」，但代码从来没读过这个字段**。
@@ -239,6 +248,10 @@ seek 一次到位                      已是一次到位：needReload 0/301，
 | 手写"旧实现"做对照 | 默认值逻辑不同，报「最大差 64」，实际原版逐位相同。**正确做法：`git show HEAD:file` 取原版源码 exec 后对比** |
 | 只比编码后的 mp4 | 分不清编码差异 vs 渲染差异。**必须先比编码前 RGB**（`MUPPET_SEG_RGBHASH` 环境变量可开） |
 | 统计脚本除法写错 | `n/1800` 该是 `n/300`，得出「每帧 0.33 次」的荒谬结论 |
+| 用手写模拟验证交互逻辑，不走真实 Qt 事件 | 磁吸钳制在隔离模拟里 6 个场景全对，但真发 `QMouseEvent` 时**完全没生效**（`pv` 恒等于 `raw`）。原因见第四节 bug #10（重名 id）。**交互逻辑必须真发事件验证** |
+| 断言写成精确相等但没核算取整 | `im.width*4 == im.height*3` 对 3:4 意味着宽必须是 3 的倍数；只单边 `ceil` 会得到 361x481（`1444 != 1443`）。**改完要拿大范围输入扫一遍**（本次扫 1116 个尺寸才发现） |
+| 用 `set_size()` 想改 `compose_frame` 出的帧尺寸 | 它只影响素材内部解码；合成画布尺寸由**工程分辨率**决定。断言写成 480x270 会误报失败 |
+| 认为 `os._exit(0)` 能跳过所有清理 | Windows 上仍走 `ExitProcess` → 跑 `DllMain(PROCESS_DETACH)` → QtWebEngine 死锁。必须 `TerminateProcess` |
 
 **另一个反复踩的坑：计时口径。**
 
@@ -676,7 +689,33 @@ seek.*（8 项）                             seek 重试诊断
 4. **删除/移动前必须验证解析后的绝对路径**。
 5. **含引号的字符串替换不要过 pwsh here-string**（双引号会被吃），用 `edit` 工具。
 6. `git commit -m` 里的 `->` 会被 PowerShell 吃掉，**一律用 `git commit -F <file>`**。
-7. 回归基线：**26/26**，用 `tests\*.py` 逐个跑（跳过 `test_render_thumb.py`），**不要 `pytest tests`**。
+7. 回归基线：**38/38 全绿，约 65 秒跑完**。用 `D:\scripts\temp\l2d_alphakf\run_tests.bat`（cmd 外层 + 文件重定向）。
+   其中 `tests/test_project_ids.py` 是发版前必跑的**数据体检**：扫 `projects/*/video_project.json`
+   检查 track id（幕内）/ clip id（全工程）/ 台词 id 有无重复与空值，并验证 `sanitize_project`
+   对脏 id 的重排行为（含反证：换回旧实现必须失败）。
+   另有 4 条从临时脚本转正的行为回归：`test_drag_clamp`（磁吸钳制·真发 QMouseEvent）、
+   `test_bg_alpha`（背景轨 alpha 两条路径一致）、`test_thumb_ratio`（缩略图精确 3:4）、
+   `test_real_project`（真实工程 fx=True/False 合成，无工程时自动 SKIP）。
+   不透明度关键帧圆点 3 条：`test_alpha_kf_dots`（几何/命中/点击选中/不误拖）、
+   `test_alpha_kf_panel`（属性面板定位到那一帧）、`test_alpha_kf_visual`（空心 vs 实心像素级）。
+   多选标识 1 条：`test_multiselect_mark`（白框 vs 蓝紫蒙层+粗边，按 RGB 断言）。
+   alpha 联动命令 1 条：`test_alpha_commands`（三层优先级 / 互斥校验 / 边界拒绝）。
+   8. **界面像素验证的两个坑**（2026-12-13，都浪费时间）：
+   - `widget.grab()` 受 `devicePixelRatio` 影响（实测 1600x386 -> 2400x579，dpr=1.5），
+     取像素**必须乘 dpr**，否则永远落在空白处 → 误报「没画出来」。
+   - 小图形（半径 5 设备像素）**不要按几何公式推算它的中心**再裁窗口 ——
+     稍有偏差就取到圆外。改用「选中前后差异像素的**重心**」自动定位，稳得多。
+     也不要用「差异密度峰值」：装饰性光晕会让峰值落在光晕边缘。
+   - 判断「某个配色/描边看不看得见」时，**不要用亮度单指标**，也**不要用
+     「离底色最远」挑像素**：深色描边 C_CLIP_EDGE(20,25,33) 与橙底
+     (201,123,61) 的曼哈顿距离 291，比蓝紫描边 (77,136,255) 的 236 还大，
+     于是永远挑到深色 -> 误判「蓝描边没画」。要按**色相**判定
+     （如 `B > R + 60`），或直接打印整条扫描带的 RGB 元组看结构。
+   **两条硬坑**（2026-12-13 踩到，会浪费半小时以上）：
+   - **不要 `pytest tests`**：每个 `tests/test_*.py` 都自己 `new QApplication`，同进程共存直接报 `libshiboken: Please destroy the QApplication singleton`；它们也不是 pytest 用例（`__main__` 风格自检），pytest 收集到的是 "no tests ran"。
+   - **不要用管道收测试输出**（`... | Select-Object`、`subprocess.run(capture_output=True)`、`Popen(...).wait()` 全都算）。QtWebEngine 会 spawn `QtWebEngineProcess`，**孙进程继承父进程的 stdout 句柄**；`test_render_thumb.py` 为规避 WebEngine 退出阶段的段错误会硬杀自己，父进程没了但孙进程还握着管道 → **管道永不 EOF → 调用方永久挂住**（实测卡 656 秒，改文件重定向后 30 秒）。
+     正确做法：`cmd.exe` 外层循环 + 每个测试 `> out.txt 2> err.txt`，跑完再读文件。
+8. 带 QtWebEngine 的脚本结束时要**硬杀进程**：`os._exit(0)` **不够**（CRT 的 `_exit` 最终仍走 `ExitProcess`，会跑已加载 DLL 的 `DllMain(PROCESS_DETACH)`，QtWebEngine 就在那一步死锁/段错误）。用 `ctypes` 调 `kernel32!TerminateProcess(GetCurrentProcess(), 0)`，它不跑任何清理。
 
 ---
 
@@ -710,7 +749,7 @@ MuppetStudio-Setup-vX.exe
 VERSION         3.10.1
 commit          543d2e5
 回归            26/26
-更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.10.3, 25 patches)
+更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.11.0, 25 patches)
 导出吞吐        4 进程 2.19x（55 秒区间实测）
 单帧合成        205.31 ms（4话 单立绘 1080p）
 活跃工程        4话（511s / 15331 帧）/ 5话（1198.2s）

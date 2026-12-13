@@ -71,6 +71,233 @@ DEFAULT_SIZE = (1920, 1080)
 _RENDERER = None
 _RENDERER_LOCK = threading.Lock()
 
+# ══════════════════════════════════════════════════════════════════
+#  后端选择（2026-12-12 新增）：QtWebEngine（默认）或 Node + headless-gl
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么加这个开关
+#
+# Node 后端（node_l2d_renderer.py + model_pool.py）在 2026-12-12 的
+# 真实导出对比中（workers=4，项目默认）：
+#
+#     TWE    69.12 s   230.4 ms/帧   渲染占 86.7%
+#     NODE   25.81 s    86.0 ms/帧   渲染占 ~41%
+#
+#     -> 2.68x 快，画质 IoU 0.9990
+#
+# 但 Node 后端依赖 gl 原生模块（需预编译 .node）+ 把 live2d.min.js
+# 放进 Node 环境运行（授权待核实），所以**默认仍是 TWE 后端**，
+# 由环境变量开启。
+#
+# ## 取值
+#
+#     （未设/空）  -> twe   保持现状，零风险
+#     twe          -> 强制 QtWebEngine
+#     node         -> 强制 Node；初始化失败**不自动回退**（便于暴露问题）
+#     auto         -> 优先 Node，失败回退 twe
+#
+# ## 回退
+#
+#     set MUPPET_L2D_BACKEND=twe     立刻回到 QtWebEngine
+#
+_L2D_BACKEND_RAW = str(
+    os.environ.get("MUPPET_L2D_BACKEND", "") or "").strip().lower()
+if _L2D_BACKEND_RAW in ("", "twe", "webengine", "qt", "0", "false"):
+    L2D_BACKEND = "twe"
+elif _L2D_BACKEND_RAW in ("node", "gl", "native", "1", "true"):
+    L2D_BACKEND = "node"
+elif _L2D_BACKEND_RAW == "auto":
+    L2D_BACKEND = "auto"
+else:
+    L2D_BACKEND = "twe"          # 未知值一律保守回退
+
+_NODE_RENDERER = None
+_NODE_LOCK = threading.Lock()
+
+
+# ══════════════════════════════════════════════════════════════════
+# Node 后端模块的路径解析（v3.11.2，GPT 发版评审 P0-2）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么必须做
+#
+# 实测（2026-12-12）：
+#     [l2d] Node 后端不可用: ModuleNotFoundError("No module named
+#           'node_l2d_renderer'")
+#     shared_renderer() = NoneType
+#     -> pump 静默回退 TWE，用户以为在用 Node 其实是 TWE
+#
+# 根因：`node_l2d_renderer.py` 在 D:\scripts\temp\l2d_proto\python\，
+# 不在 sys.path 里，只有手工 insert 的脚本才能用。
+#
+# ## 解析顺序（高 -> 低）
+#
+#   1. MUPPET_L2D_PY_DIR     显式指定目录
+#   2. <项目目录>/l2d_native               （发行版布局）
+#   3. <项目目录>/../l2d_proto/python      （开发机布局）
+#   4. D:\scripts\temp\l2d_proto\python   （开发机固定路径，兜底）
+#
+# 找到含 node_l2d_renderer.py 的目录就加进 sys.path。
+_NODE_PY_DIR_CACHE = {"dir": None, "cands": []}
+
+
+def _ensure_node_py_dir():
+    """把含 node_l2d_renderer.py 的目录加进 sys.path。返回该目录或 None。"""
+    if _NODE_PY_DIR_CACHE["dir"]:
+        return _NODE_PY_DIR_CACHE["dir"]
+    cands = []
+    v = str(os.environ.get("MUPPET_L2D_PY_DIR", "") or "").strip()
+    if v:
+        cands.append(v)
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands += [
+        os.path.join(here, "l2d_native"),
+        os.path.join(here, "..", "l2d_proto", "python"),
+        os.path.join(here, "..", "..", "scripts", "temp",
+                     "l2d_proto", "python"),
+        r"D:\scripts\temp\l2d_proto\python",
+    ]
+    _NODE_PY_DIR_CACHE["cands"] = list(cands)
+    for d in cands:
+        try:
+            d = os.path.abspath(d)
+        except (OSError, TypeError):
+            continue
+        if not os.path.isdir(d):
+            continue
+        if not os.path.isfile(os.path.join(d, "node_l2d_renderer.py")):
+            continue
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        _NODE_PY_DIR_CACHE["dir"] = d
+        return d
+    return None
+
+
+def _node_available():
+    """Node 后端能否加载。
+
+    v3.11.2（GPT P0-2/P0-3）：比原来严格。
+
+    原来只判 `import node_l2d_renderer` + `_find_script()`，
+    现在再加：
+      · 模块目录能被解析（_ensure_node_py_dir 成功）
+      · live2d.min.js 能找到（_find_sdk 非 None）
+      · gl 模块能被 Node 加载（由 smoke 缓存的结论决定，见下）
+
+    注意：gl 的真实探测要起进程，太慢，所以这里**不跑 smoke**，
+    只在真正 spawn 时由 renderer 自己报错。但至少保证前两项就位。
+    """
+    d = _ensure_node_py_dir()
+    if not d:
+        sys.stderr.write(
+            "[l2d] Node 后端不可用: 找不到 node_l2d_renderer.py\n"
+            "      候选目录: %s\n"
+            "      请设 MUPPET_L2D_PY_DIR 指向该目录\n"
+            % (_NODE_PY_DIR_CACHE.get("cands") or []))
+        return False
+    try:
+        import node_l2d_renderer as _NLR
+    except Exception as e:
+        sys.stderr.write("[l2d] Node 后端不可用: import 失败 %r\n" % (e,))
+        return False
+    if not getattr(_NLR, "NodeL2DRenderer", None):
+        sys.stderr.write("[l2d] Node 后端不可用: 缺 NodeL2DRenderer 类\n")
+        return False
+    try:
+        script = _NLR._find_script()
+    except Exception as e:
+        sys.stderr.write("[l2d] Node 后端不可用: renderer.js 未找到 %r\n"
+                         % (e,))
+        return False
+    if not script:
+        sys.stderr.write("[l2d] Node 后端不可用: renderer.js 未找到\n")
+        return False
+    # SDK（live2d.min.js）
+    try:
+        sdk = _NLR._find_sdk() if hasattr(_NLR, "_find_sdk") else None
+    except Exception:
+        sdk = None
+    if not sdk:
+        # 兼容：老版本没有 _find_sdk，退回直接判已知路径
+        lib = (r"D:\work\puppet\webgal_games\asset_library"
+               r"\lib\live2d.min.js")
+        if not os.path.isfile(lib):
+            sys.stderr.write(
+                "[l2d] Node 后端不可用: live2d.min.js 未找到\n"
+                "      请设 MUPPET_L2D_SDK 或 MUPPET_L2D_ASSET_ROOT\n")
+            return False
+    return True
+
+
+def node_diag():
+    """Node 后端路径诊断（给 CLI / 日志用）。"""
+    d = _ensure_node_py_dir()
+    out = {"py_dir": d, "py_cands": _NODE_PY_DIR_CACHE.get("cands") or []}
+    try:
+        import node_l2d_renderer as _NLR
+        out["script"] = (_NLR._find_script()
+                         if hasattr(_NLR, "_find_script") else None)
+        out["sdk"] = (_NLR._find_sdk()
+                      if hasattr(_NLR, "_find_sdk") else None)
+        if hasattr(_NLR, "l2d_paths"):
+            pass
+    except Exception as e:
+        out["err"] = repr(e)[:200]
+    return out
+
+
+def _node_shared(size=None):
+    """Node 后端单例（ModelPool：每个模型一个进程）。
+
+    v3.11.2：**size 变化时重建**。
+
+    原来只在首次创建时用 size，之后忽略 —— 于是导出 960x540 时
+    L2D 仍按 1920x1080 渲染（多算 4 倍像素再缩小）。
+
+    实测（GPU 已确认在用，见 l2d_gpu/split_timing）：
+        1920x1080  readPixels 4.52 + 反预乘 4.16 + draw 1.62 = 10.88 ms
+         960x540   readPixels 1.36 + 反预乘 0.75 + draw 1.67 =  4.30 ms
+        -> 2.5x
+    """
+    global _NODE_RENDERER
+    want = tuple(size) if size else DEFAULT_SIZE
+    with _NODE_LOCK:
+        if _NODE_RENDERER is not None:
+            cur = getattr(_NODE_RENDERER, "size", None)
+            if cur and tuple(cur) != tuple(want):
+                # 尺寸变了：关掉旧的再建（重建只发生一次，可接受）
+                sys.stderr.write(
+                    "[l2d] 渲染尺寸 %s -> %s，重建渲染器\n"
+                    % (cur, want))
+                with contextlib.suppress(Exception):
+                    _NODE_RENDERER.close()
+                _NODE_RENDERER = None
+        if _NODE_RENDERER is None:
+            import model_pool as _MP
+            _NODE_RENDERER = _MP.ModelPool(want)
+        return _NODE_RENDERER
+
+
+def _use_node():
+    """当前是否走 Node 后端（已解析 auto）。"""
+    if L2D_BACKEND == "node":
+        return True
+    if L2D_BACKEND == "auto":
+        return _node_available()
+    return False
+
+
+def backend_info():
+    """当前后端信息（诊断用）。"""
+    d = {"backend": L2D_BACKEND, "raw": _L2D_BACKEND_RAW}
+    if L2D_BACKEND != "twe":
+        d["node_available"] = _node_available()
+        d["use_node"] = _use_node()
+    return d
+
+# ══════════════════════════════════════════════════════════════════
+
 
 # ---------------- 方案 B：姿态插值（Live2D 参数空间） ----------------
 # 切 clip / 换表情时，页面在 beforeModelUpdate 里用「切换瞬间的姿态快照」把新
@@ -142,12 +369,30 @@ _LIP_READBACK_LOCK = threading.Lock()
 
 
 def lip_readback():
-    """返回回读台账快照（导出侧只读，加锁复制）。"""
+    """返回回读台账快照（导出侧只读，加锁复制）。
+
+    2026-12-12：按 `MUPPET_L2D_BACKEND` 分派 —— Node 后端有自己的台账。
+    """
+    if _use_node():
+        r = _NODE_RENDERER
+        if r is not None:
+            try:
+                return r.lip_readback()
+            except Exception:
+                pass
+        return {}
     with _LIP_READBACK_LOCK:
         return {k: dict(v) for k, v in _LIP_READBACK.items()}
 
 
 def clear_lip_readback():
+    """清口型回读台账（2026-12-12：按后端分派）。"""
+    if _use_node():
+        r = _NODE_RENDERER
+        if r is not None:
+            with contextlib.suppress(Exception):
+                r.clear_lip_readback()
+        return
     with _LIP_READBACK_LOCK:
         _LIP_READBACK.clear()
 
@@ -1279,21 +1524,45 @@ class L2DRenderer(object):
                 # 顺手 toDataURL —— 那些条件不满足就返回空 url，这里照常
                 # 走后面的 reached 判断与 _grab_ready。
                 _grab_url = None
+                # v3.10.5：**口径修正**。原来 _seek_ms 直接用 _t_sk 计，
+                # 而首次迭代走 seek_and_grab（内部含 grab + PNG 解码），
+                # 于是 render.seek 混进了抓图时间 —— 实测 32 ms/次，
+                # 但页面侧钩子量 clockAPI.seek 只有 2.68 ms/次。
+                #
+                # 现在拆成两个指标：
+                #   render.seek     纯 seek（页面侧 clockAPI.seek 的耗时）
+                #                   页面会回 seek_ms 字段（自己量的）
+                #   render.sag_all  合并版整趟（含 grab + decode）
+                _sag_ms = None
                 if _n_seek == 0 and roi is not None:
+                    _t_sag = time.perf_counter() if _RPROF_ON else None
                     _grab_url, r = self.seek_and_grab(
                         mid, k, dt_ms, roi, max_steps,
                         allow_restart=not motion_switch)
+                    if _t_sag is not None:
+                        _sag_ms = (time.perf_counter() - _t_sag) * 1000.0
                     if r.get("err") == "no_func":
                         # 老缓存页没有 __muppetSeekAndGrab：回退成普通 seek
                         _grab_url = None
+                        _sag_ms = None
                         r = self.seek(mid, k, dt_ms, max_steps,
                                       allow_restart=not motion_switch)
                 else:
                     r = self.seek(mid, k, dt_ms, max_steps,
                                   allow_restart=not motion_switch)
                 if _t_sk is not None:
-                    _seek_ms += (time.perf_counter() - _t_sk) * 1000.0
+                    # 优先用页面自己回的 seek_ms（最准确，排除 IPC 与解码）
+                    _page_seek = r.get("seek_ms") if isinstance(r, dict) else None
+                    if _page_seek is not None:
+                        _seek_ms += float(_page_seek)
+                    else:
+                        # 页面没回（老页面 / 回退路径）-> 只有真走 seek 时才计入
+                        if _sag_ms is None:
+                            _seek_ms += (time.perf_counter() - _t_sk) * 1000.0
                     _n_seek += 1
+                    if _sag_ms is not None and _REPF is not None:
+                        with contextlib.suppress(Exception):
+                            _REPF.record("render.sag_all", _sag_ms)
                 if _RPROF_ON:
                     with contextlib.suppress(Exception):
                         if _head_before is None:
@@ -1730,8 +1999,29 @@ class L2DRenderer(object):
 
 
 def shared_renderer(size=None):
-    """进程级单例渲染器（导出/预览共用；多个 QWebEngineView 会抢资源）。"""
+    """进程级单例渲染器（导出/预览共用）。
+
+    ★ 2026-12-12：按 `MUPPET_L2D_BACKEND` 选择后端。
+      默认 "twe"（QtWebEngine），与历史行为完全一致。
+    """
     global _RENDERER
+
+    # ── Node 后端 ──
+    if L2D_BACKEND == "node":
+        if not _node_available():
+            # 显式要求 node 却不可用：明确报错，不静默回退
+            sys.stderr.write(
+                "[l2d] MUPPET_L2D_BACKEND=node 但 Node 后端不可用；"
+                "请检查 gl 模块与 live2d.min.js，"
+                "或设 MUPPET_L2D_BACKEND=twe 回退\n")
+            return None
+        return _node_shared(size)
+
+    # ── auto：优先 node ──
+    if L2D_BACKEND == "auto" and _node_available():
+        return _node_shared(size)
+
+    # ── TWE（默认）──
     with _RENDERER_LOCK:
         if _RENDERER is None:
             try:
@@ -1742,8 +2032,17 @@ def shared_renderer(size=None):
 
 
 def shutdown():
-    global _RENDERER
+    """关全部后端（TWE + Node），并清口型台账。"""
+    global _RENDERER, _NODE_RENDERER
     with _RENDERER_LOCK:
         if _RENDERER is not None:
-            with contextlib.suppress(Exception): _RENDERER.close()
+            with contextlib.suppress(Exception):
+                _RENDERER.close()
             _RENDERER = None
+    with _NODE_LOCK:
+        if _NODE_RENDERER is not None:
+            with contextlib.suppress(Exception):
+                _NODE_RENDERER.close()
+            _NODE_RENDERER = None
+    with _LIP_READBACK_LOCK:
+        _LIP_READBACK.clear()

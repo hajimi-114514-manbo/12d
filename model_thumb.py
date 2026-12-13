@@ -185,6 +185,31 @@ def crop_png_bytes(raw, pad_ratio=0.03, dst_ratio=(3, 4)):
         elif im.width < minw:
             im = im.resize((minw, int(round(im.height * minw / im.width))),
                            Image.LANCZOS)
+        # ★ v3.11.14：**最终强制成精确 dst_ratio**
+        #
+        # 上面每一步的 int(round(...)) 都会让比例漂 ±1~3 px：
+        #   · `abs(have - want) > 0.02` 的门槛意味着「接近 3:4」的输入
+        #     根本不补画幅，比例原样带进 resize；
+        #   · resize 的 `int(round(h * w0 / w))` 再取整一次。
+        # 实测（内容块 200x470）：输出 360x481，而 360*4 = 1440 != 481*3 = 1443。
+        # tests/test_render_thumb.py 断言 `width*4 == height*3` 精确相等，
+        # 于是卡片缩略图被判不合格（用户侧表现为卡片画幅不齐）。
+        #
+        # 修法：只补**透明边**，不拉伸内容（拉伸会让角色变形）。
+        #
+        # 数学上 `width*th == height*tw` 要求宽是 tw/gcd(tw,th) 的倍数
+        # （3:4 -> 宽必须是 3 的倍数）。所以不能只单独加高/加宽，
+        # 而要取「最小的 (tw*k, th*k) 同时 >= 当前宽高」：
+        #     k = max(ceil(w/tw), ceil(h/th)) -> (tw*k, th*k) 精确相等
+        # 单边 ceil 是不够的（实测 361x481：1444 != 1443）。
+        tw, th = dst_ratio
+        if tw > 0 and th > 0:
+            k = max(-(-im.width // tw), -(-im.height // th))
+            nw, nh = tw * k, th * k
+            if nw != im.width or nh != im.height:
+                canvas = Image.new("RGBA", (nw, nh), (0, 0, 0, 0))
+                canvas.paste(im, ((nw - im.width) // 2, (nh - im.height) // 2))
+                im = canvas
         out = _io.BytesIO()
         im.save(out, "PNG", optimize=True)
         return out.getvalue()

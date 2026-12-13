@@ -577,7 +577,69 @@ def _cmd_figure_add(wb, args):
          "auto_layout": auto}
 
 
+_LAYOUT_ANIM_CH = ("x", "y", "scale", "rot")
+
+
+def _clean_layout_keyframes(raw):
+    """校验并归一 layout 关键帧。
+
+    返回 (kfs, err)。err 非空表示非法（调用方据此拒绝，不改工程）。
+
+    规则（与 video_model._layout_sample 的采样口径一致）：
+      · 必须是 list 且至少 2 帧（1 帧等于静态，没意义）
+      · 每帧是 dict；duration 转 float，负数当 0
+      · 只保留 x/y/scale/rot 四个通道的数值键（其余忽略，防脏数据）
+      · 至少有一帧带数值通道，否则视为非法
+    """
+    if not isinstance(raw, list):
+        return None, "keyframes 必须是数组"
+    out = []
+    for i, kf in enumerate(raw):
+        if not isinstance(kf, dict):
+            return None, "keyframes[%d] 不是对象" % i
+        d = {}
+        du = kf.get("duration")
+        try:
+            du = float(du) if du is not None else 0.0
+        except (TypeError, ValueError):
+            du = 0.0
+        d["duration"] = max(0.0, du)
+        for ch in _LAYOUT_ANIM_CH:
+            v = kf.get(ch)
+            if v is None:
+                continue
+            try:
+                d[ch] = float(v)
+            except (TypeError, ValueError):
+                return None, ("keyframes[%d].%s 不是数字: %r"
+                              % (i, ch, v))
+        out.append(d)
+    if len(out) < 2:
+        return None, "keyframes 至少需要 2 帧（1 帧等于纯静态）"
+    if not any(ch in kf for kf in out for ch in _LAYOUT_ANIM_CH):
+        return None, "keyframes 里没有任何 x/y/scale/rot 数值"
+    return out, ""
+
+
 def _cmd_figure_move(wb, args):
+    """移动立绘：静态 position 或 keyframes 动画。
+
+    args:
+      clip_id:        必填，目标片段
+      start:          时间轴上起点（秒），可选
+      x/y/scale/rot:  静态布局值，可选（与 keyframes 可同时给：
+                      静态值作为 fallback，keyframes 覆盖动画通道）
+      keyframes:      **可选**，layout 动画关键帧数组，形如
+                      [{"duration":0,   "x":0.32,"y":0.70,"scale":0.85},
+                       {"duration":2000,"x":0.50},
+                       {"duration":1500,"y":0.60,"scale":1.10}]
+                      语义与 camera_path 一致：kf[0] 的 duration 不参与，
+                      kf[i].duration = 从上一帧过渡到这里的毫秒数。
+                      段内线性插值，超出总时长保持末帧。
+      clear_keyframes: true -> 清掉动画，回到纯静态
+
+    v3.11.1：新增 keyframes 支持（此前只能设静态值，用户报「立绘没有平移」）。
+    """
     V = _vm()
     cid = str(args.get("clip_id") or "")
     _tr, c = V.find_clip(wb.proj, cid)
@@ -592,14 +654,59 @@ def _cmd_figure_move(wb, args):
         if new_start < 0: return False, "start 非法", None
         c["start"] = round(new_start, 3)
     lay = V.layout_at(c)
-    for k in ("x", "y", "scale", "rot"):
-        if args.get(k) is not None: lay[k] = float(args[k])
+    # 静态通道
+    touched_static = False
+    for k in _LAYOUT_ANIM_CH:
+        if args.get(k) is not None:
+            try:
+                lay[k] = float(args[k])
+                touched_static = True
+            except (TypeError, ValueError):
+                return False, "%s 非法" % k, None
     # 手动调过位置 -> 退出自动重排组（AI 的安排优先，后续加人不再动它）
     if args.get("x") is not None: lay["auto_x"] = False
+
+    # ---- v3.11.1：layout 关键帧动画 ----
+    info = {}
+    if args.get("clear_keyframes"):
+        if "keyframes" in lay:
+            lay.pop("keyframes", None)
+        info["keyframes"] = 0
+        info["cleared"] = True
+    elif args.get("keyframes") is not None:
+        kfs, err = _clean_layout_keyframes(args.get("keyframes"))
+        if kfs is None:
+            return False, "keyframes 非法：%s" % err, None
+        lay["keyframes"] = kfs
+        # kf[0] 的值回填到静态字段 —— 这样 t=None 的查询（属性面板等）
+        # 看到的是动画起点，而不是上一次留下的旧值。
+        for ch in _LAYOUT_ANIM_CH:
+            if ch in kfs[0]:
+                lay[ch] = kfs[0][ch]
+        # 总时长（毫秒）与段数，便于 AI 校验
+        import camera_path as _CP
+        with contextlib.suppress(Exception):
+            info["total_ms"] = float(_CP.total_ms(kfs))
+        info["keyframes"] = len(kfs)
+        info["channels"] = sorted({ch for kf in kfs
+                                   for ch in _LAYOUT_ANIM_CH
+                                   if ch in kf})
+
     c["layout"] = lay
     with contextlib.suppress(Exception): wb.push_history()
     with contextlib.suppress(Exception): wb.render_frame(wb._t)
-    return True, "已移动 %s" % cid, dict(lay)
+    data = dict(lay)
+    if info:
+        data["_anim"] = info
+    msg = "已移动 %s" % cid
+    if info.get("keyframes"):
+        msg += "（含 %d 帧布局动画%s）" % (
+            info["keyframes"],
+            "，共 %.2f 秒" % (info["total_ms"] / 1000.0)
+            if info.get("total_ms") else "")
+    elif info.get("cleared"):
+        msg += "（已清除布局动画）"
+    return True, msg, data
 
 
 def _cmd_figure_remove(wb, args):
@@ -609,6 +716,289 @@ def _cmd_figure_remove(wb, args):
     if not ok: return False, msg or "删除失败", None
     _refresh(wb)
     return True, "已删除 %s" % cid, None
+
+
+# ---------------- 不透明度（alpha.*，v3.11.18） ----------------
+#
+# 为什么不放在 clip.* 下：alpha 有三层语义（静态值 / 关键帧动画 /
+# 淡入淡出），比 clip.move 那种「改个字段」复杂得多，单独一组更清楚。
+#
+# 数据形状（video_model._alpha_kf_clean 唯一真源）：
+#   clip["alpha_keyframes"] = [{"t": <clip 内毫秒>, "v": 0.0~1.0}, ...]
+#   clip["alpha"]           = 静态不透明度（无字段 = 1.0）
+#   clip["fade_in_ms"/"fade_out_ms"] = 淡入淡出
+#
+# **优先级**（video_model.alpha_at）：关键帧(>=2帧) > 淡入淡出 > 静态 > 1.0。
+# AI 最容易踩的坑就是「设了静态值但 clip 已有关键帧，于是看不到变化」，
+# 所以每个回包都带上 `effective_source`（当前真正生效的是哪一层）。
+
+
+def _alpha_state(V, c):
+    """把 clip 的不透明度状态**完整**描述出来，供回包与 AI 自查。"""
+    try:
+        kfs = V.alpha_keyframes(c)
+    except Exception:
+        kfs = []
+    try:
+        static = float(c.get("alpha") or 1.0)
+    except (TypeError, ValueError):
+        static = 1.0
+    fi = fo = 0.0
+    for k, tgt in (("fade_in_ms", "fi"), ("fade_out_ms", "fo")):
+        try:
+            v = float(c.get(k) or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v < 16:
+            v = 0.0
+        if tgt == "fi":
+            fi = v
+        else:
+            fo = v
+    if len(kfs) >= 2:
+        src = "keyframes"
+    elif fi > 0 or fo > 0:
+        src = "fade"
+    elif static < 0.999:
+        src = "static"
+    else:
+        src = "none"
+    # ★ 注意 `alpha_at` 的真实实现：`if len(kfs) >= 2: return <插值>` ——
+    # 是**提前返回**，不是逐层 fallback。所以关键帧存在时 fade_* 完全不参与
+    # 运算（实测：同时给 3 帧关键帧 + fade_in=500ms，t=0.1s 得到 0.02 =
+    # 关键帧插值，而不是 fade 的 0.2）。
+    # 上面这个 if/elif 顺序必须与之一致，否则回包会骗人。
+    #
+    # 另外：**静态值 alpha 实际上永远不会和关键帧共存**（alpha_at 里
+    # 根本没有读 clip["alpha"]，那是 UI 层的概念）—— 见下面 warnings。
+    return {
+        "keyframes": [{"t": round(float(t), 3), "v": round(float(v), 4)}
+                      for (t, v) in kfs],
+        "keyframe_count": len(kfs),
+        "static": round(static, 4),
+        "fade_in_ms": round(fi, 1),
+        "fade_out_ms": round(fo, 1),
+        # 真正生效的那一层：改别的层都不会有画面变化
+        "effective_source": src,
+    }
+
+
+def _clip_of(wb, args):
+    """取目标 clip（统一错误文案）。-> (clip, err)"""
+    V = _vm()
+    cid = str(args.get("clip_id") or "")
+    if not cid:
+        return None, "缺少 clip_id"
+    _tr, c = V.find_clip(wb.proj, cid)
+    if c is None:
+        return None, "找不到片段: %s" % cid
+    return c, ""
+
+
+def _cmd_alpha_get(wb, args):
+    """alpha.get{clip_id} -> 读取该片段的不透明度全状态。
+
+    v3.11.18：供 AI 在改之前先看现状（含 effective_source），避免
+    「设了静态值却没生效」这类误判。
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None: return False, err, None
+    st = _alpha_state(V, c)
+    # 额外给出播放头处的采样值，便于对照预览
+    with contextlib.suppress(Exception):
+        t_abs = float(getattr(wb, "_t", 0.0))
+        tl = t_abs - float(c.get("start") or 0.0)
+        if 0.0 <= tl <= float(c.get("dur") or 0.0):
+            st["at_playhead"] = round(float(V.alpha_at(c, tl)), 4)
+            st["playhead_in_clip"] = round(tl, 3)
+    return True, "不透明度 %d 个关键帧（生效层: %s）" % (
+        st["keyframe_count"], st["effective_source"]), st
+
+
+def _cmd_alpha_keyframe(wb, args):
+    """alpha.keyframe{clip_id, t?, v?, remove?} -> 增/改/删单个关键帧。
+
+    args:
+      clip_id: 必填
+      t:       可选，**clip 内相对**时刻（秒）。缺省 = 当前播放头
+      v:       可选，0.0~1.0 或 0~100（>1.5 视为百分比）。remove 时忽略
+      remove:  true -> 删除该处的关键帧
+
+    关键帧的 t 在数据里是**相对 clip 起点**的毫秒；这里对外统一用
+    「clip 内秒数」，与 figure.move 的 layout keyframes 口径一致。
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None: return False, err, None
+    try:
+        dur = float(c.get("dur") or 0.0)
+        st = float(c.get("start") or 0.0)
+    except (TypeError, ValueError):
+        return False, "片段时长非法", None
+    if dur <= 0: return False, "片段时长为 0", None
+
+    # t：缺省取播放头（相对 clip）
+    if args.get("t") is not None:
+        try:
+            tl = float(args.get("t"))
+        except (TypeError, ValueError):
+            return False, "t 非法", None
+    else:
+        try:
+            tl = float(getattr(wb, "_t", 0.0)) - st
+        except (TypeError, ValueError):
+            return False, "无法取播放头时刻", None
+    if tl < -1e-6 or tl > dur + 1e-6:
+        return False, ("t=%.3f 超出片段范围 0~%.3f 秒" % (tl, dur)), None
+    tl = max(0.0, min(dur, tl))
+
+    if args.get("remove"):
+        ok, msg = V.remove_alpha_keyframe(c, tl)
+        if not ok: return False, msg, None
+        _refresh(wb)
+        return True, msg, _alpha_state(V, c)
+
+    # v：缺省 1.0；>1.5 视为百分数
+    raw_v = args.get("v")
+    if raw_v is None:
+        v01 = 1.0
+    else:
+        try:
+            raw_v = float(raw_v)
+        except (TypeError, ValueError):
+            return False, "v 非法", None
+        v01 = raw_v / 100.0 if raw_v > 1.5 else raw_v
+    v01 = 0.0 if v01 < 0.0 else (1.0 if v01 > 1.0 else v01)
+
+    ok, msg = V.set_alpha_keyframe(c, tl, v01)
+    if not ok: return False, msg, None
+    _refresh(wb)
+    return True, msg, _alpha_state(V, c)
+
+
+def _cmd_alpha_set(wb, args):
+    """alpha.set{clip_id, keyframes?|v?|fade_in?|fade_out?|clear?} -> 批量设置。
+
+    args:
+      keyframes:  [{t, v}, ...]（t 秒、clip 内相对；v 0~1 或 0~100）
+                  整组**替换**现有动画，需 >= 2 帧
+      v:          0~1 或 0~100 -> 设静态不透明度（会清掉关键帧与淡入淡出，
+                  因为静态值只有在其它两层都为空时才生效）
+      fade_in:    毫秒，设淡入（>=16 才有效，写 0 表示清除）
+      fade_out:   毫秒，设淡出
+      clear:      true -> 清掉全部 alpha 相关字段（回到完全不透明）
+
+    一次只做一件事，混给会报错 —— 避免「既要关键帧又要静态值」这种
+    语义冲突（数据层两者可以共存，但用户意图不明确）。
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None: return False, err, None
+
+    given = [k for k in ("keyframes", "v", "fade_in", "fade_out", "clear")
+             if args.get(k) is not None]
+    if not given:
+        return False, ("至少要给 keyframes / v / fade_in / fade_out / "
+                       "clear 之一"), None
+    if len(given) > 1:
+        return False, ("一次只能设一种（收到: %s）；"
+                       "要多层请分多次调用" % ", ".join(given)), None
+
+    what = given[0]
+
+    if what == "clear":
+        for k in ("alpha_keyframes", "alpha", "fade_in_ms", "fade_out_ms"):
+            c.pop(k, None)
+        _refresh(wb)
+        return True, "已清除全部不透明度设置（回到 100%）", _alpha_state(V, c)
+
+    if what == "v":
+        try:
+            raw = float(args.get("v"))
+        except (TypeError, ValueError):
+            return False, "v 非法", None
+        v01 = raw / 100.0 if raw > 1.5 else raw
+        v01 = 0.0 if v01 < 0.0 else (1.0 if v01 > 1.0 else v01)
+        # 静态值只有在「无关键帧、无淡入淡出」时才生效 -> 顺手清掉另两层
+        c.pop("alpha_keyframes", None)
+        c.pop("fade_in_ms", None)
+        c.pop("fade_out_ms", None)
+        if v01 >= 0.999:
+            c.pop("alpha", None)
+            msg = "不透明度 100%（已清除字段）"
+        else:
+            c["alpha"] = round(v01, 4)
+            msg = "静态不透明度 %.0f%%" % (v01 * 100)
+        _refresh(wb)
+        return True, msg, _alpha_state(V, c)
+
+    if what in ("fade_in", "fade_out"):
+        try:
+            ms = float(args.get("fade_in" if what == "fade_in"
+                                else "fade_out"))
+        except (TypeError, ValueError):
+            return False, "%s 非法" % what, None
+        key = "fade_in_ms" if what == "fade_in" else "fade_out_ms"
+        if ms < 16:
+            c.pop(key, None)
+            msg = "已清除%s" % ("淡入" if what == "fade_in" else "淡出")
+        else:
+            try:
+                dur_ms = float(c.get("dur") or 0.0) * 1000.0
+            except (TypeError, ValueError):
+                dur_ms = 0.0
+            if dur_ms > 0 and ms > dur_ms:
+                return False, ("%s=%.0fms 超过片段时长 %.0fms"
+                               % (what, ms, dur_ms)), None
+            c[key] = round(ms, 1)
+            msg = "%s %.0f ms" % ("淡入" if what == "fade_in" else "淡出", ms)
+        # 淡入淡出只在没有关键帧时才生效（alpha_at 优先级）
+        _refresh(wb)
+        return True, msg, _alpha_state(V, c)
+
+    # what == "keyframes"
+    raw = args.get("keyframes")
+    if not isinstance(raw, list) or len(raw) < 2:
+        return False, "keyframes 必须是 >= 2 帧的数组", None
+    try:
+        dur = float(c.get("dur") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0: return False, "片段时长为 0", None
+    clean, err2 = [], ""
+    for i, kf in enumerate(raw):
+        if not isinstance(kf, dict):
+            return False, "keyframes[%d] 不是对象" % i, None
+        try:
+            t = float(kf.get("t"))
+        except (TypeError, ValueError):
+            return False, "keyframes[%d].t 非法" % i, None
+        if t < -1e-6 or t > dur + 1e-6:
+            return False, ("keyframes[%d].t=%.3f 超出片段范围 0~%.3f"
+                           % (i, t, dur)), None
+        tv = kf.get("v")
+        if tv is None:
+            return False, "keyframes[%d].v 缺失" % i, None
+        try:
+            tv = float(tv)
+        except (TypeError, ValueError):
+            return False, "keyframes[%d].v 非法" % i, None
+        if tv > 1.5:
+            tv = tv / 100.0
+        tv = 0.0 if tv < 0.0 else (1.0 if tv > 1.0 else tv)
+        clean.append({"t": round(max(0.0, min(dur, t)) * 1000.0, 1),
+                      "v": round(tv, 4)})
+    clean.sort(key=lambda x: x["t"])
+    c["alpha_keyframes"] = clean
+    # 关键帧生效后，静态值与淡入淡出都不会再有画面效果 ->
+    # 留着只会让 AI 误以为「两个都在起作用」，所以一并清掉
+    c.pop("alpha", None)
+    c.pop("fade_in_ms", None)
+    c.pop("fade_out_ms", None)
+    _refresh(wb)
+    return True, ("已设 %d 帧不透明度动画（%.2f 秒）"
+                  % (len(clean), dur)), _alpha_state(V, c)
 
 
 def _cmd_motion_play(wb, args):
@@ -2869,6 +3259,10 @@ _HANDLERS = {
     "figure.add": _cmd_figure_add,
     "figure.move": _cmd_figure_move,
     "figure.remove": _cmd_figure_remove,
+    # v3.11.18：不透明度（静态 / 关键帧动画 / 淡入淡出）
+    "alpha.get": _cmd_alpha_get,
+    "alpha.keyframe": _cmd_alpha_keyframe,
+    "alpha.set": _cmd_alpha_set,
     "motion.play": _cmd_motion_play,
     "motion.set": _cmd_motion_set,
     "expression.set": _cmd_expression_set,

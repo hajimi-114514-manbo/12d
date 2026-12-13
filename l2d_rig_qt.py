@@ -286,7 +286,7 @@ def zh_err(e):
     return "%s：%s" % (type(e).__name__, s[:160])
 V2 = os.path.dirname(os.path.abspath(__file__))
 # 单一版本源：每次小更新 patch+1（v2.0.1、v2.0.2…），成体系大功能 minor+1
-VERSION = "3.10.3"
+VERSION = "3.11.0"
 # 输出/示例数据全部相对应用目录：整个文件夹搬到哪都不影响
 OUT_BASE = os.path.join(V2, "seethrough_out")
 PREVIEW_SCALE = 0.5          # 播放/画布用 LOD 分辨率（导出 PSD/帧/MP4 仍是全分辨率）
@@ -2804,6 +2804,18 @@ class Workbench(AssetMenuMixin, QWidget):
         # 设置：快捷键 + 界面主题（用户要求放进「编辑」菜单）
         em.addAction(Action(FluentIcon.SETTING, "设置…",
                             triggered=self._open_settings_dialog))
+        em.addSeparator()
+        # v3.11.0（用户诉求）：**刷新当前工程** —— 重新从磁盘加载。
+        #
+        # 场景：DSH 联动（remote_control 的 HTTP 服务）从外部改了
+        # video_project.json，但本进程内存里还是旧副本，看到的是旧内容。
+        # 以前只能关掉工程重开（丢了播放位置），现在一键重载。
+        #
+        # 保护：有未保存改动时先问，避免刷掉用户刚做的编辑。
+        self.act_reload_project = Action(
+            FluentIcon.SYNC, "刷新当前工程（重新加载）",
+            triggered=self.act_reload_current_project)
+        em.addAction(self.act_reload_project)
         edit.setMenu(em)
         # 菜单每次打开都按当前选区状态刷新可用性（PS 里没选区时复制/剪切是灰的）
         edit.menu_opened.connect(self._sync_edit_menu_state)
@@ -3463,6 +3475,107 @@ class Workbench(AssetMenuMixin, QWidget):
                 continue
             key = SP.REGISTRY.display("rig", sid)
             act.setText(label + ("  " + key if key else ""))
+
+    # ────────────────────────────────────────────────────────────
+    # v3.11.0：刷新当前工程（DSH 联动/外部工具改过磁盘后的重载入口）
+    # ────────────────────────────────────────────────────────────
+    def act_reload_current_project(self):
+        """重新从磁盘加载当前打开的工程，尽量保留播放时刻。
+
+        为什么需要：DSH 联动服务从外部改 video_project.json 时，本进程
+        内存里是旧副本。之前只能关工程重开（丢播放位置/选中态）。
+
+        安全策略：
+          · 有未保存改动 -> 先确认（默认取消，避免手滑丢内容）
+          · 重载失败（文件被占用/JSON 损坏）-> 保留原状态并报错
+          · 成功后回到原来的播放时刻（若超出新时长则钳到末尾）
+        """
+        import os as _os
+        import contextlib as _cl
+        # 1) 找出当前工程目录
+        proj_dir = None
+        with _cl.suppress(Exception):
+            wb = getattr(self, "wb", None)
+            if wb is not None:
+                # load_dir() 里设的是 self.proj_dir（绝对目录）
+                proj_dir = getattr(wb, "proj_dir", None) or None
+        if not proj_dir:
+            with _cl.suppress(Exception):
+                proj_dir = getattr(self, "proj_dir", None) or None
+        if not proj_dir or not _os.path.isdir(str(proj_dir)):
+            with _cl.suppress(Exception):
+                from qfluentwidgets import InfoBar, InfoBarPosition
+                InfoBar.warning("", "没有打开中的工程，无法刷新",
+                                orient=Qt.Horizontal,
+                                isClosable=True,
+                                position=InfoBarPosition.TOP_RIGHT,
+                                duration=2500, parent=self)
+            return
+
+        # 2) 有未保存改动先问
+        dirty = False
+        with _cl.suppress(Exception):
+            wb = getattr(self, "wb", None)
+            dirty = bool(getattr(wb, "_dirty", False))
+        if dirty:
+            from PySide6.QtWidgets import QMessageBox
+            r = QMessageBox.question(
+                self, "刷新当前工程",
+                "当前工程有未保存的改动。\n\n"
+                "刷新会丢弃这些改动并从磁盘重新加载。\n确认刷新？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+
+        # 3) 记住播放时刻
+        t_keep = 0.0
+        with _cl.suppress(Exception):
+            wb = getattr(self, "wb", None)
+            t_keep = float(getattr(wb, "_t", 0.0) or 0.0)
+
+        # 4) 重载
+        ok = False
+        err = ""
+        try:
+            wb = getattr(self, "wb", None)
+            if wb is None:
+                raise RuntimeError("工作台未初始化")
+            wb.load_dir(str(proj_dir))
+            ok = True
+        except Exception as e:
+            err = repr(e)[:200]
+
+        # 5) 恢复播放时刻（越界则钳到末尾）
+        if ok:
+            with _cl.suppress(Exception):
+                wb = getattr(self, "wb", None)
+                dur = 0.0
+                with _cl.suppress(Exception):
+                    import video_model as VM
+                    dur = float(VM.project_duration(
+                        getattr(wb, "proj", {}) or {}) or 0.0)
+                t = min(t_keep, max(0.0, dur - 1e-3)) if dur else t_keep
+                wb.seek(float(t))
+            # 时间轴/属性面板跟着重刷
+            with _cl.suppress(Exception):
+                self.reload_widgets()
+
+        # 6) 反馈
+        with _cl.suppress(Exception):
+            from qfluentwidgets import InfoBar, InfoBarPosition
+            if ok:
+                InfoBar.success(
+                    "", "工程已刷新：%s" % _os.path.basename(str(proj_dir)),
+                    orient=Qt.Horizontal, isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=2500, parent=self)
+            else:
+                InfoBar.error(
+                    "", "刷新失败：%s" % (err or "未知错误"),
+                    orient=Qt.Horizontal, isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=4000, parent=self)
+        return
 
     def _open_settings_dialog(self):
         """「编辑 → 设置…」入口：快捷键 + 界面主题。"""

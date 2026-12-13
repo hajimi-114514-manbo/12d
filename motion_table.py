@@ -492,12 +492,19 @@ _EXPORT_FALLBACK = {
     "range_enabled": False,
     "range": None,
     "with_audio": True,
+    # v3.11.7：渲染后端偏好。
+    #   None    = 不指定，跟随环境变量 MUPPET_L2D_BACKEND（默认行为）
+    #   "node"  = Node 原生（headless-gl，实测比 TWE 快 2.68x）
+    #   "twe"   = QtWebEngine（兼容性好）
+    #   "auto"  = 优先 Node，失败回退 TWE
+    "l2d_backend": None,
 }
 
 _KIND_CHOICES = ("video", "audio", "srt")
 _SCALE_CHOICES = (1.0, 0.6667, 0.5, 0.4444)
 _FPS_CHOICES = (None, 60, 30, 24, 15)
 _CODEC_CHOICES = (None, "avc1")
+_BACKEND_CHOICES = ("node", "twe", "auto")
 
 
 def export_defaults():
@@ -557,6 +564,13 @@ def export_defaults():
         out["codec"] = None
     elif isinstance(v, str) and v.lower() in _CODEC_CHOICES:
         out["codec"] = v.lower() if v else None
+    # l2d_backend：None 或 node/twe/auto
+    v = raw.get("l2d_backend")
+    if v is None:
+        out["l2d_backend"] = None
+    elif isinstance(v, str) and v.strip().lower() in _BACKEND_CHOICES:
+        out["l2d_backend"] = v.strip().lower()
+
     # range：(t0, t1) 或 [t0, t1]，0 <= t0 < t1
     v = raw.get("range")
     if isinstance(v, (list, tuple)) and len(v) == 2:
@@ -567,6 +581,167 @@ def export_defaults():
         except (TypeError, ValueError):
             pass
     return out
+
+
+def set_export_default(key, value):
+    """写回 motion_table.json 的 export_defaults 某一项（v3.11.7）。
+
+    设计原则：
+      · **白名单**：只接受 `_EXPORT_FALLBACK` 里已有的键，防止写脏数据
+      · **先校验后写**：value 非法直接拒绝（返回 False），不落盘
+      · **读-改-写**：保持 JSON 其它节原样（motions/expressions/namespaces…）
+      · **原子替换**：先写 `.tmp` 再 `os.replace`，避免写一半崩掉
+      · **备份**：改写前存一份 `.bak`
+
+    Args:
+        key:   `_EXPORT_FALLBACK` 里的键名
+        value: 新值（会按读取端同一套规则校验）
+
+    Returns:
+        (ok: bool, msg: str)
+
+    用法：
+        ok, msg = set_export_default("l2d_backend", "node")
+        ok, msg = set_export_default("procs", 2)
+    """
+    import json as _json
+    import os as _os
+    import shutil as _shutil
+
+    if key not in _EXPORT_FALLBACK:
+        return False, "未知键 %r（允许：%s）" % (
+            key, ", ".join(sorted(_EXPORT_FALLBACK)))
+
+    # 用「读端同一套校验」验一遍：把值塞进临时 raw 走 export_defaults 的
+    # 逻辑，但那是读文件。这里直接构造一个最小校验。
+    cand = None
+    allowed = True
+    if key == "l2d_backend":
+        if value is None:
+            cand = None
+        elif isinstance(value, str) and value.strip().lower() in _BACKEND_CHOICES:
+            cand = value.strip().lower()
+        else:
+            allowed = False
+    elif key == "procs":
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            n = int(value)
+            if 1 <= n <= 4:
+                cand = n
+            else:
+                allowed = False
+        else:
+            allowed = False
+    elif key == "scale":
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            for s in _SCALE_CHOICES:
+                if abs(float(value) - s) < 1e-6:
+                    cand = s
+                    break
+            else:
+                allowed = False
+        else:
+            allowed = False
+    elif key == "fps":
+        if value is None:
+            cand = None
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            f = float(value)
+            if 1.0 <= f <= 120.0:
+                cand = f
+            else:
+                allowed = False
+        else:
+            allowed = False
+    elif key == "workers":
+        if value is None:
+            cand = None
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            n = int(value)
+            if 1 <= n <= 64:
+                cand = n
+            else:
+                allowed = False
+        else:
+            allowed = False
+    elif key == "kind":
+        if isinstance(value, str) and value in _KIND_CHOICES:
+            cand = value
+        else:
+            allowed = False
+    elif key == "codec":
+        if value is None:
+            cand = None
+        elif isinstance(value, str) and value.lower() in _CODEC_CHOICES:
+            cand = value.lower() or None
+        else:
+            allowed = False
+    elif key in ("animate", "range_enabled", "with_audio"):
+        if isinstance(value, bool):
+            cand = value
+        else:
+            allowed = False
+    elif key == "range":
+        if value is None:
+            cand = None
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            try:
+                a, b = float(value[0]), float(value[1])
+                if 0.0 <= a < b:
+                    cand = [a, b]
+                else:
+                    allowed = False
+            except (TypeError, ValueError):
+                allowed = False
+        else:
+            allowed = False
+    else:
+        cand = value
+
+    if not allowed:
+        return False, "%s 的值 %r 非法" % (key, value)
+
+    # 读-改-写
+    p = table_path()
+    try:
+        if _os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                doc = _json.load(f)
+        else:
+            doc = _to_json(_SEED_MOTIONS, _SEED_EXPRESSIONS)
+    except Exception as e:
+        return False, "读取表失败：%r" % (e,)
+    if not isinstance(doc, dict):
+        return False, "表格式异常（顶层不是对象）"
+
+    ed = doc.get("export_defaults")
+    if not isinstance(ed, dict):
+        ed = {}
+    ed[key] = cand
+    doc["export_defaults"] = ed
+
+    # 备份 + 原子写
+    try:
+        if _os.path.isfile(p):
+            with __import__("contextlib").suppress(Exception):
+                _shutil.copy2(p, p + ".bak")
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            _json.dump(doc, f, ensure_ascii=False, indent=1)
+        _os.replace(tmp, p)
+    except Exception as e:
+        with __import__("contextlib").suppress(Exception):
+            if _os.path.isfile(p + ".tmp"):
+                _os.remove(p + ".tmp")
+        return False, "写入失败：%r" % (e,)
+
+    # 让缓存失效，下次 export_defaults() 读到新值
+    global _MTIME, _FSIZE, EXPORT_DEFAULTS
+    with __import__("contextlib").suppress(Exception):
+        _MTIME = 0.0
+        _FSIZE = 0
+        _load(force=True)
+    return True, "已保存 %s = %r" % (key, cand)
 
 
 def _load(force=False):

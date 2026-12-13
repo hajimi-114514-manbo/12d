@@ -955,6 +955,10 @@ const clockAPI = {
   // 连跑会把主线程独占好几秒（进度条冻死），所以按 max 切片跨 tick 推进。
   // 返回 {head, steps, reached} —— reached=false 表示还要继续 seek。
   seek(modelId, k, dt, max, allowRestart) {
+    // v3.10.5：自己量耗时回传给 Python。原因：Python 侧原来用
+    // 整趟 seek_and_grab 的墙钟记 render.seek，把抓图 + PNG 解码也算了
+    // 进去 —— 实测页面内 seek 只要 2.68 ms，而埋点报 32 ms。
+    const _t_seek0 = (typeof performance !== "undefined") ? performance.now() : 0;
     const s = slots.get(modelId);
     if (!s || !s.model || !app) return { err: "no_model" };
     k = Math.max(0, Math.round(Number(k) || 0));
@@ -1040,10 +1044,14 @@ const clockAPI = {
       // Python 侧，由它走「clearModel + 重载 + 从 0 重走」——那条路实测
       // 与首次渲染逐位相同。
       return { steps: 0, head: s.k, k, target, dt, restarted,
-               reached: true, needReload: !!soloChanged, manual: clock.manual };
+               reached: true, needReload: !!soloChanged, manual: clock.manual,
+               seek_ms: (typeof performance !== "undefined")
+                        ? (performance.now() - _t_seek0) : 0 };
     }
     return { steps, head: s.k, k, target, dt, restarted, reached: s.k >= target,
-             manual: clock.manual };
+             manual: clock.manual,
+             seek_ms: (typeof performance !== "undefined")
+                      ? (performance.now() - _t_seek0) : 0 };
   },
 };
 window.__muppetClockAPI = clockAPI;

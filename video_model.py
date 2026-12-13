@@ -132,14 +132,149 @@ def _sanitize_layout(raw):
     return out
 
 
+# v3.11.0（C 方案落地 · 立绘平移/缩放/旋转的关键帧动画）：
+# layout["keyframes"] 的结构与 camera_path 一致：
+#
+#     "keyframes": [
+#         {"duration": 0,    "x": 0.32, "y": 0.70, "scale": 0.85},
+#         {"duration": 2000, "x": 0.50, "y": 0.70, "scale": 0.85},
+#         {"duration": 1500, "x": 0.50, "y": 0.60, "scale": 1.10}
+#     ]
+#
+# 语义（照 camera_path.keyframe_times / sample_at）：
+#   · kf[0] 是起点，它的 duration **不参与**（引擎忽略，与预览端一致）
+#   · kf[i].duration = 从 kf[i-1] 过渡到 kf[i] 的毫秒数
+#   · 段内线性插值；超出总时长保持末帧（不回弹）
+#   · 只覆盖 keyframes 里出现过的通道，其余通道沿用静态值
+#
+# 为什么插值放在布局层而不是渲染层：
+#   布局是所有消费方（导出/预览/DSH 命令）的唯一入口，
+#   在这里做，三处自动一致，且老工程（无 keyframes）逐像素不变。
+_LAYOUT_ANIM_CHANNELS = ("x", "y", "scale", "rot")
+
+
+def _layout_anim_enabled():
+    """开关：`MUPPET_LAYOUT_ANIM=0` 可全局关掉（排查用，默认开）。"""
+    import os as _os
+    v = str(_os.environ.get("MUPPET_LAYOUT_ANIM", "") or "").strip().lower()
+    return v not in ("0", "off", "false", "no")
+
+
+def _layout_kf_times(kfs):
+    """按引擎语义算每个关键帧的相对毫秒时刻。"""
+    times = [0.0]
+    for i in range(1, len(kfs)):
+        d = kfs[i].get("duration")
+        try:
+            d = float(d) if d is not None else 0.0
+        except (TypeError, ValueError):
+            d = 0.0
+        times.append(times[-1] + max(0.0, d))
+    return times
+
+
+def _layout_sample(clip, t):
+    """采样 layout 关键帧；没有 keyframes 或 t 非法时返回 None。
+
+    返回 dict（只含被 keyframes 覆盖的通道），或 None。
+    **绝不抛异常**：任何异常都退化成「静态布局」。
+    """
+    try:
+        if not isinstance(clip, dict):
+            return None
+        lay = clip.get("layout")
+        if not isinstance(lay, dict):
+            return None
+        kfs = lay.get("keyframes")
+        if not isinstance(kfs, list) or len(kfs) < 2:
+            return None
+        if t is None:
+            return None
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            return None
+        # 只要 keyframes 里出现过数值通道，就认为有动画
+        chans = set()
+        for kf in kfs:
+            if not isinstance(kf, dict):
+                continue
+            for ch in _LAYOUT_ANIM_CHANNELS:
+                v = kf.get(ch)
+                if isinstance(v, (int, float)):
+                    chans.add(ch)
+        if not chans:
+            return None
+        kfs = [kf for kf in kfs if isinstance(kf, dict)]
+        if len(kfs) < 2:
+            return None
+
+        times = _layout_kf_times(kfs)
+        total = times[-1]
+        # ★ t 是 clip 内相对**秒**，而 keyframes 的 duration 是**毫秒**
+        #   （与 camera_path 的 keyframe_times 口径一致）。
+        #   漏了 *1000 会让动画慢 1000 倍 —— 实测 t=10s 时 x 才走到 0.3209。
+        ms = max(0.0, min(t * 1000.0, total)) if total > 0 else 0.0
+
+        idx = 0
+        for i in range(len(times) - 1):
+            if ms >= times[i] - 1e-6:
+                idx = i
+        seg_start = times[idx]
+        seg_end = times[idx + 1] if idx + 1 < len(times) else total
+        seg_dur = seg_end - seg_start
+        p = 1.0 if seg_dur <= 1e-9 else max(
+            0.0, min(1.0, (ms - seg_start) / seg_dur))
+
+        # 取某通道在某帧的值；没有则向前回溯，再没有就沿用静态 layout
+        def _val_at(i, ch):
+            for j in range(min(i, len(kfs) - 1), -1, -1):
+                v = kfs[j].get(ch)
+                if isinstance(v, (int, float)):
+                    return float(v)
+            v = lay.get(ch)
+            return float(v) if isinstance(v, (int, float)) else None
+
+        nxt = min(idx + 1, len(kfs) - 1)
+        out = {}
+        for ch in chans:
+            a = _val_at(idx, ch)
+            b = _val_at(nxt, ch)
+            if a is None and b is None:
+                continue
+            if a is None:
+                a = b
+            if b is None:
+                b = a
+            out[ch] = a * (1.0 - p) + b * p
+        return out or None
+    except Exception:
+        return None
+
+
 def layout_at(clip, t=None):
     """clip 在 t 时刻的完整布局 dict（合并默认后）。**消费方唯一入口**。
 
-    A1：纯静态，忽略 t。C 方案的 layout 关键帧只改本函数内部
-    （从 clip["layout"]["keyframes"] 采样插值覆盖对应通道），签名与
-    返回结构不变，调用方零改动。"""
+    v3.11.0：**C 方案落地** —— t 不再被忽略。
+
+    签名与返回结构完全不变，调用方零改动：
+      · clip 没有 layout.keyframes  -> 走原路径（纯静态），老工程逐像素不变
+      · clip 有 keyframes 且传了 t  -> 采样插值，覆盖 keyframes 涉及的通道
+      · t=None                      -> 纯静态（预览/查询场景的默认行为）
+
+    t 的口径：**clip 内相对秒**（从 clip.start 起算）。
+    调用方若持有绝对时刻，请传 `t_abs - clip["start"]`。
+    """
     if not isinstance(clip, dict): return dict(LAYOUT_DEFAULT)
-    return _sanitize_layout(clip.get("layout"))
+    base = _sanitize_layout(clip.get("layout"))
+    if not _layout_anim_enabled():
+        return base
+    anim = _layout_sample(clip, t)
+    if anim:
+        # 只覆盖 keyframes 涉及的通道；auto_x 之类的标记键保持原样
+        for ch, v in anim.items():
+            base[ch] = v
+    return base
 
 
 # ---------------- 构造 ----------------
@@ -672,8 +807,22 @@ def clip_end(clip):
     return clip["start"] + clip["dur"]
 
 
-def find_clip(proj, clip_id):
-    """-> (track, clip) 或 (None, None)"""
+def find_clip(proj, clip_id, obj=None):
+    """-> (track, clip) 或 (None, None)
+
+    v3.11.13：可选 `obj` = 该 clip 的**对象本身**。给了就先按身份找，
+    找不到再退回按 id 找。
+
+    为什么需要：clip id 是可能重复的（手改工程 / 旧版本写入 / 任何绕过
+    add_clip 直接 append 的路径；实测 `VM.new_clip()` 的默认 id 都是
+    "c1"）。只按 id 定位时，同名会命中**第一个**，于是「拖 A 却移动了
+    B」「删除错了 clip」这类错乱。时间轴拖拽手上有对象，就该按身份定位。
+    """
+    if obj is not None:
+        for t in _tracks_of(proj):
+            for c in (t.get("clips") or []):
+                if c is obj:
+                    return t, c
     for t in _tracks_of(proj):
         for c in t["clips"]:
             if c["id"] == clip_id: return t, c
@@ -775,10 +924,16 @@ def _overlap(a0, a1, b0, b1):
     return a0 + EPS < b1 - EPS and b0 + EPS < a1 - EPS
 
 
-def _clash(proj, track, start, dur, exclude_id=None):
-    """同轨重叠检查 -> 冲突 clip 或 None。"""
+def _clash(proj, track, start, dur, exclude_id=None, exclude_obj=None):
+    """同轨重叠检查 -> 冲突 clip 或 None。
+
+    v3.11.13：`exclude_obj` = 被拖 clip 的对象本身。给了就以身份为准，
+    **不再用 exclude_id**——重名 id 时 exclude_id 会把别的 clip 一起排除，
+    重叠检查恒通过（磁吸钳制会因此静默失效）。"""
     for c in track["clips"]:
-        if c["id"] == exclude_id: continue
+        if exclude_obj is not None:
+            if c is exclude_obj: continue
+        elif c["id"] == exclude_id: continue
         if _overlap(start, start + dur, c["start"], clip_end(c)): return c
     return None
 
@@ -821,16 +976,20 @@ def remove_clip(proj, clip_id):
     return True, ""
 
 
-def move_clip(proj, clip_id, new_start, new_track_id=None):
-    """同轨/跨轨移动。跨轨换轨时校验目标轨类型不限、重叠不撞。"""
-    tr, c = find_clip(proj, clip_id)
+def move_clip(proj, clip_id, new_start, new_track_id=None, obj=None):
+    """同轨/跨轨移动。跨轨换轨时校验目标轨类型不限、重叠不撞。
+
+    v3.11.13：`obj` 可选，按对象身份定位（见 find_clip 说明），
+    用于 id 重复时避免移动错 clip。"""
+    tr, c = find_clip(proj, clip_id, obj=obj)
     if c is None: return False, "clip 不存在"
     if tr.get("locked"): return False, "轨道已锁定"
     dst = find_track(proj, new_track_id) if new_track_id else tr
     if dst is None: return False, "目标轨道不存在"
     if dst.get("locked"): return False, "目标轨道已锁定"
     new_start = round(max(0.0, float(new_start)), 3)
-    if _clash(proj, dst, new_start, c["dur"], exclude_id=clip_id):
+    if _clash(proj, dst, new_start, c["dur"],
+              exclude_id=clip_id, exclude_obj=c):
         return False, "与目标轨 clip 重叠"
     if dst is not tr:
         tr["clips"].remove(c)
@@ -895,10 +1054,12 @@ def remove_clips(proj, clip_ids):
     return True, ""
 
 
-def trim_clip(proj, clip_id, side, new_value):
+def trim_clip(proj, clip_id, side, new_value, obj=None):
     """side='start'：改起点（联动 src_in）；side='end'：改终点。
-    new_value 是**时间轴坐标**（秒）。两端都保持素材偏移合法。"""
-    tr, c = find_clip(proj, clip_id)
+    new_value 是**时间轴坐标**（秒）。两端都保持素材偏移合法。
+
+    v3.11.13：`obj` 可选，按对象身份定位（id 重复时避免 trim 错 clip）。"""
+    tr, c = find_clip(proj, clip_id, obj=obj)
     if c is None: return False, "clip 不存在"
     if tr.get("locked"): return False, "轨道已锁定"
     v = round(max(0.0, float(new_value)), 3)
@@ -910,14 +1071,16 @@ def trim_clip(proj, clip_id, side, new_value):
         new_dur = c["dur"] - d
         if new_dur < MIN_DUR - EPS: return False, "trim 后太短"
         if not _src_limit_ok(c, max(0.0, new_in), new_dur): return False, "超出素材长度"
-        if _clash(proj, tr, v, new_dur, exclude_id=clip_id): return False, "与邻接 clip 重叠"
+        if _clash(proj, tr, v, new_dur, exclude_id=clip_id,
+                  exclude_obj=c): return False, "与邻接 clip 重叠"
         c["start"], c["src_in"], c["dur"] = v, round(max(0.0, new_in), 3), new_dur
         return True, ""
     elif side == "end":
         new_dur = v - c["start"]
         if new_dur < MIN_DUR - EPS: return False, "trim 后太短"
         if not _src_limit_ok(c, c["src_in"], new_dur): return False, "超出素材长度"
-        if _clash(proj, tr, c["start"], new_dur, exclude_id=clip_id):
+        if _clash(proj, tr, c["start"], new_dur, exclude_id=clip_id,
+                  exclude_obj=c):
             return False, "与邻接 clip 重叠"
         c["dur"] = round(new_dur, 3)
         return True, ""
@@ -1399,16 +1562,50 @@ def _sanitize_dialogue(raw):
     return out
 
 
-def _sanitize_tracks(tracks, proj_for_id):
-    """校验一组轨道（sanitize 内部共用：v1 顶层与 v2 每幕）。"""
+def _sanitize_tracks(tracks, proj_for_id, seen_clip_ids=None):
+    """校验一组轨道（sanitize 内部共用：v1 顶层与 v2 每幕）。
+
+    `seen_clip_ids`（可选 set）：**跨幕共享**的 clip id 集合。v2 多幕时由
+    调用方传入同一个 set，保证「clip id 全工程唯一」（`next_clip_id` 的
+    docstring 明确要求跨幕不重名——导出/remote 用 clip id 全局定位，跨幕
+    撞 id 会串幕）。不传（v1 单幕）则内部自建。
+
+    ★ v3.11.15：**clip id 去重真正生效 + 与轨道 id 命名空间分离**
+
+    原来有两个缺陷（2026-12-13 实测确认）：
+
+    ① **clip id 从未被去重**。这里把 `seen_ids` 当成 clip id 集合传给
+       `_sanitize_clip(seen_clip_ids=...)`，但**从未把 clip id 加进去** ——
+       传的是「已知轨道 id」。于是两条 clip 都叫 "c1" 时原样保留
+       （实测 `['c1','c1']`）。`_sanitize_clip` 里那句「让调用方后面重排」
+       指的是这里，但这里没做。
+
+    ② **clip id 与轨道 id 撞名会被误判重复**。因为共用同一个集合，
+       clip 的 id 恰好等于某轨道 id（如都叫 "v1"）时被清成 `''`，
+       且同样是「只清不重排」—— 结果是脏 id（实测 `['']`），
+       比原来的重名更糟：空 id 无法按 id 定位。
+
+    现在：轨道 id 与 clip id 分成两个集合；clip id 缺失/重复时按
+    `next_clip_id` 同一口径重排（`c<最小可用编号>`）。
+    """
     out = []
     if not isinstance(tracks, list): return out
-    seen_ids = set()
+    seen_track_ids = set()
+    # clip id 集合：v1 内部自建；v2 由调用方跨幕共享（保证全工程唯一）。
+    if seen_clip_ids is None:
+        seen_clip_ids = set()
+
+    def _fresh_clip_id():
+        n = 1
+        while ("c%d" % n) in seen_clip_ids:
+            n += 1
+        return "c%d" % n
+
     for tr in tracks:
         if not isinstance(tr, dict) or tr.get("kind") not in ("video", "audio"):
             continue
         tid = str(tr.get("id") or "")
-        if not tid or tid in seen_ids:
+        if not tid or tid in seen_track_ids:
             # 冲突/缺失：按同类已用编号重排（别丢轨）
             p = "v" if tr["kind"] == "video" else "a"
             n = 1
@@ -1416,11 +1613,19 @@ def _sanitize_tracks(tracks, proj_for_id):
             while ("%s%d" % (p, n)) in used:
                 n += 1
             tid = "%s%d" % (p, n)
-        seen_ids.add(tid)
+        seen_track_ids.add(tid)
         clips = []
         for c in (tr.get("clips") or []):
-            cc = _sanitize_clip(c, seen_clip_ids=seen_ids)
-            if cc: clips.append(cc)
+            # 只把**clip id** 传进去（不再混用轨道 id 集合）
+            cc = _sanitize_clip(c, seen_clip_ids=seen_clip_ids)
+            if not cc: continue
+            # 重排：空 id 或撞重复 -> 分配新编号
+            cid = str(cc.get("id") or "")
+            if not cid or cid in seen_clip_ids:
+                cid = _fresh_clip_id()
+                cc["id"] = cid
+            seen_clip_ids.add(cid)
+            clips.append(cc)
         out.append({
             "id": tid, "kind": tr["kind"],
             "name": str(tr.get("name") or tid),
@@ -1553,9 +1758,12 @@ def sanitize_project(obj, warn=None):
             seen.add(aid)
             aids.append((aid, a))
         act_aids = [x[0] for x in aids]
+        # ★ v3.11.15：跨幕共享 clip id 集合，保证「clip id 全工程唯一」
+        _seen_clip_ids = set()
         for aid, a in aids:
             act = {"aid": aid, "name": str(a.get("name") or aid),
-                   "tracks": _sanitize_tracks(a.get("tracks"), proj),
+                   "tracks": _sanitize_tracks(a.get("tracks"), proj,
+                                              seen_clip_ids=_seen_clip_ids),
                    "dialogue": _sanitize_dialogue(a.get("dialogue")),
                    "choices": _sanitize_choices(a.get("choices"), act_aids, warn),
                    "jumps": _sanitize_jumps(a.get("jumps"), act_aids, warn),
@@ -2378,3 +2586,374 @@ def _norm_act_ids(proj, act, clips_used):
                     n += 1
                 c["id"] = "%s%d" % (p, n)
             clips_used.add(c["id"])
+
+
+# ══════════════════════════════════════════════════════════════════
+# 人物 clip 的淡入淡出（v3.11.8）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 字段
+#
+#     clip["fade_in_ms"]   淡入时长（毫秒，0/缺失 = 不淡入）
+#     clip["fade_out_ms"]  淡出时长（毫秒，0/缺失 = 不淡出）
+#
+# 与 BGM 的 `fade_in` / `fade_out` 分开命名，避免音频/视频口径混淆。
+#
+# ## 为什么放在 video_model
+#
+# `layout_at` 也在这里。两个都是「一个 clip 在某个时刻的呈现参数」，
+# 所有消费方（video_export._fig_pass / stage_view / remote_control）
+# 统一从这里取，不会出现「预览有淡出、导出没有」这种割裂。
+
+_FADE_MIN_MS = 16.0        # 小于一帧的淡入淡出视为无效
+
+
+def _fade_alpha_impl(clip, t=None):
+    """clip 在 clip 内时刻 t（秒）的不透明度系数（0.0~1.0）。
+
+    Args:
+        clip: 片段 dict（含 fade_in_ms / fade_out_ms / dur / start）
+        t:    clip 内相对时刻（秒）。None = 不淡入淡出（返回 1.0）
+
+    Returns:
+        float 0.0~1.0
+
+    边界：
+      · t=None                -> 1.0（静态查询，如属性面板）
+      · 无 fade 字段          -> 1.0（零开销快路径）
+      · 淡入淡出重叠          -> 按比例压缩，保证中间至少一帧全不透明
+      · 时长为 0              -> 1.0
+    """
+    if t is None:
+        return 1.0
+    if not isinstance(clip, dict):
+        return 1.0
+
+    fi = clip.get("fade_in_ms")
+    fo = clip.get("fade_out_ms")
+    try:
+        fi = float(fi) if fi is not None else 0.0
+    except (TypeError, ValueError):
+        fi = 0.0
+    try:
+        fo = float(fo) if fo is not None else 0.0
+    except (TypeError, ValueError):
+        fo = 0.0
+    if fi < _FADE_MIN_MS:
+        fi = 0.0
+    if fo < _FADE_MIN_MS:
+        fo = 0.0
+    if fi <= 0.0 and fo <= 0.0:
+        return 1.0
+
+    try:
+        dur = float(clip.get("dur") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0.0:
+        return 1.0
+
+    # ★ 单位统一：fade_* 是毫秒，t / dur 是秒 -> 全部换算成秒再比。
+    #   （layout keyframes 那次就栽在 t 是秒、duration 是毫秒，这里不要再犯）
+    fi /= 1000.0
+    fo /= 1000.0
+
+    t = float(t)
+    # 越界钳制（k 有乱序/回退，不要因此闪一下）
+    if t <= 0.0:
+        t = 0.0
+    elif t >= dur:
+        t = dur
+
+    # 重叠压缩：淡入 + 淡出 > 时长时，等比缩到「中间留一帧」
+    total = fi + fo
+    if total > dur:
+        k = dur / total if total > 0 else 0.0
+        fi *= k
+        fo *= k
+
+    a = 1.0
+    if fi > 0.0 and t < fi:
+        a = t / fi
+    if fo > 0.0:
+        t_from_end = dur - t
+        if t_from_end < fo:
+            a_end = t_from_end / fo
+            if a_end < a:
+                a = a_end
+    if a < 0.0:
+        a = 0.0
+    elif a > 1.0:
+        a = 1.0
+    return a
+
+
+def fade_alpha_at(clip, t=None):
+    """**兼容别名**（v3.11.10）：等价于 alpha_at。
+
+    保留这个名字是因为已有调用方（video_export 的 fig_jobs 构造、
+    stage_view 预览、remote_control）都写的是 fade_alpha_at。
+    新代码请用 alpha_at —— 它还会处理关键帧。
+    """
+    return alpha_at(clip, t)
+
+
+def fade_enabled(clip):
+    """这个 clip 有没有淡入淡出（供导出侧做零开销快路径判断）。"""
+    if not isinstance(clip, dict):
+        return False
+    try:
+        fi = float(clip.get("fade_in_ms") or 0)
+    except (TypeError, ValueError):
+        fi = 0.0
+    try:
+        fo = float(clip.get("fade_out_ms") or 0)
+    except (TypeError, ValueError):
+        fo = 0.0
+    return (fi >= _FADE_MIN_MS) or (fo >= _FADE_MIN_MS)
+
+
+# ══════════════════════════════════════════════════════════════════
+# clip 关键帧不透明度（v3.11.10，参考剪映）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 数据结构
+#
+#     clip["alpha_keyframes"] = [
+#         {"t": 0,    "v": 1.0},     # clip 内 0ms  -> 不透明
+#         {"t": 2000, "v": 0.0},     # clip 内 2s    -> 全透明
+#         {"t": 3500, "v": 1.0},
+#     ]
+#
+#     t: clip 内相对**毫秒**（绝对，不是相对上一帧）
+#     v: 0.0 ~ 1.0
+#
+# ## 为什么要绝对 t 而不是 duration
+#
+# 剪映的不透明度关键帧交互是「播放头在哪，就在那加一个」——
+# 用绝对时刻最直观，且增删关键帧不会影响其它帧的位置。
+# （layout 关键帧用 duration 是跟随 camera_path 的既有引擎语义，两者不同源。）
+
+_ALPHA_KF_MIN_GAP_MS = 16.0    # 同一位置（<半帧）视为同一个关键帧
+
+
+def _alpha_kf_clean(raw):
+    """清洗 alpha 关键帧：返回 [(t_ms, v), ...] 按 t 升序；非法返回 []。"""
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for kf in raw:
+        if not isinstance(kf, dict):
+            continue
+        try:
+            t = float(kf.get("t"))
+            v = float(kf.get("v"))
+        except (TypeError, ValueError):
+            continue
+        if t < 0.0:
+            t = 0.0
+        if v < 0.0:
+            v = 0.0
+        elif v > 1.0:
+            v = 1.0
+        out.append((t, v))
+    if not out:
+        return []
+    out.sort(key=lambda x: x[0])
+    # 去掉几乎重合的（保留后一个 = 后来者覆盖）
+    merged = []
+    for t, v in out:
+        if merged and abs(t - merged[-1][0]) < _ALPHA_KF_MIN_GAP_MS:
+            merged[-1] = (t, v)
+        else:
+            merged.append((t, v))
+    return merged
+
+
+def alpha_keyframes(clip):
+    """clip 的关键帧列表（清洗后）；没有返回 []。"""
+    if not isinstance(clip, dict):
+        return []
+    return _alpha_kf_clean(clip.get("alpha_keyframes"))
+
+
+def has_alpha_keyframes(clip):
+    """这个 clip 有没有**有效**的关键帧动画（>=2 帧）。"""
+    return len(alpha_keyframes(clip)) >= 2
+
+
+def alpha_at(clip, t=None):
+    """clip 在 clip 内时刻 t（秒）的不透明度（0.0~1.0）。
+
+    优先级：
+      ① alpha_keyframes（>=2 帧）-> 线性插值；超出两端保持端点值
+      ② fade_in_ms / fade_out_ms -> 原有线性淡入淡出
+      ③ 都没有                  -> 1.0
+
+    Args:
+        clip: 片段 dict
+        t:    clip 内相对时刻（秒）。None = 静态查询（返回首帧值或 1.0）
+
+    **绝不抛异常**：任何异常都退化为 1.0。
+    """
+    if not isinstance(clip, dict):
+        return 1.0
+    try:
+        kfs = alpha_keyframes(clip)
+        if len(kfs) >= 2:
+            if t is None:
+                # 静态查询：返回第一个关键帧的值（属性面板回填用）
+                return kfs[0][1]
+            try:
+                tf = float(t)
+            except (TypeError, ValueError):
+                return kfs[0][1]
+            if tf < 0.0:
+                tf = 0.0
+            ms = tf * 1000.0
+            # 超出两端：保持端点
+            if ms <= kfs[0][0]:
+                return kfs[0][1]
+            if ms >= kfs[-1][0]:
+                return kfs[-1][1]
+            for i in range(len(kfs) - 1):
+                t0, v0 = kfs[i]
+                t1, v1 = kfs[i + 1]
+                if t0 <= ms <= t1:
+                    span = t1 - t0
+                    if span <= 1e-9:
+                        return v1
+                    p = (ms - t0) / span
+                    a = v0 + (v1 - v0) * p
+                    return 0.0 if a < 0.0 else (1.0 if a > 1.0 else a)
+            return kfs[-1][1]
+        # ★ v3.11.18：退到 fade，但 fade 也「没有」时要认**静态 alpha**。
+        #
+        # 修的真 bug：`clip["alpha"]`（UI 上不建关键帧、直接拖滑块设的
+        # 静态不透明度）此前**没有任何代码消费** —— `alpha_at` 不读它
+        # （永远返 1.0）、`alpha_enabled` 不认它（永远返 False，导出侧
+        # 直接走零开销快路径跳过）。实测：clip 上写 alpha=0.0，
+        # 合成画面亮度仍是 200.00（完全不透明），预览和导出都看不到变化。
+        #
+        # 现在：fade 没生效时，若写了静态 alpha 就用它。
+        # 注意 fade 优先于静态（fade 是「更具体的时间函数」）。
+        if fade_enabled(clip):
+            return _fade_alpha_impl(clip, t)
+        return _static_alpha(clip)
+    except Exception:
+        return 1.0
+
+
+def _static_alpha(clip):
+    """clip 的静态不透明度（clip["alpha"]），无字段/非法值 -> 1.0。
+
+    v3.11.18：这个字段以前没有任何消费者（见 alpha_at 里的说明）。
+
+    ⚠ **不能用 `clip.get("alpha") or 1.0`**：alpha=0.0 是合法值（完全透明），
+    但 `0.0 or 1.0` 会得到 1.0 —— 实测因此「alpha=0 时画面仍全亮」。
+    必须显式判 None。这个坑本项目踩过多次（`x or []` 破坏原引用）。
+    """
+    if not isinstance(clip, dict):
+        return 1.0
+    raw = clip.get("alpha")
+    if raw is None:
+        return 1.0
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+
+
+def alpha_enabled(clip):
+    """这个 clip 有没有任何 alpha 设置（关键帧 / 淡入淡出 / 静态值）。
+
+    导出侧用它做零开销快路径判断 —— 返回 False 时下游完全跳过 alpha 计算。
+    ★ v3.11.18：**必须认静态 alpha**，否则 UI 设的静态不透明度被整段忽略
+    （实测 bug：alpha=0.0 时画面仍全亮）。
+    """
+    try:
+        if has_alpha_keyframes(clip):
+            return True
+        if fade_enabled(clip):
+            return True
+        return _static_alpha(clip) < 0.999
+    except Exception:
+        return False
+
+
+def alpha_keyframe_at(clip, t, tol_ms=40.0):
+    """找 t（秒）附近是否已有关键帧；返回索引或 -1。
+
+    供 UI 的菱形按钮判断「当前是添加还是删除」。
+    """
+    kfs = alpha_keyframes(clip)
+    if not kfs or t is None:
+        return -1
+    try:
+        ms = float(t) * 1000.0
+    except (TypeError, ValueError):
+        return -1
+    for i, (kt, _kv) in enumerate(kfs):
+        if abs(kt - ms) <= tol_ms:
+            return i
+    return -1
+
+
+def set_alpha_keyframe(clip, t, v, tol_ms=40.0):
+    """在 t（秒）处设置/更新一个关键帧。返回 (ok, msg)。
+
+    · 该位置已有关键帧（±tol_ms）-> 更新它的值
+    · 否则插入新帧并保持 t 升序
+    · 最多 200 帧（防误操作刷爆）
+    """
+    if not isinstance(clip, dict):
+        return False, "clip 非法"
+    if t is None:
+        return False, "需要播放头位置"
+    try:
+        tf = float(t)
+    except (TypeError, ValueError):
+        return False, "t 非法"
+    if tf < 0.0:
+        tf = 0.0
+    try:
+        vf = float(v)
+    except (TypeError, ValueError):
+        return False, "值非法"
+    vf = 0.0 if vf < 0.0 else (1.0 if vf > 1.0 else vf)
+
+    kfs = alpha_keyframes(clip)
+    if len(kfs) >= 200:
+        return False, "关键帧过多（上限 200）"
+    ms = tf * 1000.0
+    idx = alpha_keyframe_at(clip, tf, tol_ms=tol_ms)
+    if idx >= 0:
+        kfs[idx] = (kfs[idx][0], vf)
+        msg = "已更新关键帧 #%d（%.2fs = %.0f%%）" % (idx + 1, tf, vf * 100)
+    else:
+        kfs.append((ms, vf))
+        kfs.sort(key=lambda x: x[0])
+        msg = "已添加关键帧（%.2fs = %.0f%%，共 %d 帧）" % (
+            tf, vf * 100, len(kfs))
+    clip["alpha_keyframes"] = [{"t": round(a, 1), "v": round(b, 4)}
+                              for a, b in kfs]
+    return True, msg
+
+
+def remove_alpha_keyframe(clip, t, tol_ms=40.0):
+    """删除 t（秒）处的关键帧。返回 (ok, msg)。"""
+    if not isinstance(clip, dict):
+        return False, "clip 非法"
+    kfs = alpha_keyframes(clip)
+    idx = alpha_keyframe_at(clip, t, tol_ms=tol_ms)
+    if idx < 0:
+        return False, "该位置没有关键帧"
+    kfs.pop(idx)
+    if kfs:
+        clip["alpha_keyframes"] = [{"t": round(a, 1), "v": round(b, 4)}
+                                  for a, b in kfs]
+    else:
+        clip.pop("alpha_keyframes", None)
+    return True, "已删除关键帧（剩 %d 帧）" % len(kfs)
+

@@ -66,7 +66,11 @@ C_TEXT_HI = TP.C_TEXT_HI
 C_PLAYHEAD = TP.C_PLAYHEAD
 C_SNAP = QColor("#ffd166")           # 吸附辅助线
 C_SEL_EDGE = QColor("#f2f6fa")       # 选中描边（主选中）
-C_SEL_EDGE_DIM = QColor(242, 246, 250, 130)   # 多选非主选中（淡一档）
+C_SEL_EDGE_DIM = QColor(242, 246, 250, 130)   # 多选非主选中（旧：已弃用）
+# ★ v3.11.17：多选的**形态区分**颜色
+# 蓝紫：与所有 clip 底色（橙/蓝/绿/紫）都不同色相，靠色相而非透明度区分
+C_SEL_EDGE_MULTI = QColor("#7cc4ff")          # 多选描边（2.4px）
+C_SEL_FILL = QColor(124, 196, 255, 64)        # 多选蒙层（25% 蓝紫）
 C_MARQUEE = QColor(120, 170, 255)    # 框选矩形
 C_MARQUEE_FILL = QColor(120, 170, 255, 36)
 C_WAVE = QColor("#bfe3cc")           # 波形折线
@@ -97,6 +101,7 @@ def _refresh_colors():
     """按当前主题重算配色，并重刷所有存活面板。"""
     global C_BG, C_ROW_A, C_ROW_B, C_HEAD_BG, C_LANE, C_GRID, C_TEXT
     global C_TEXT_HI, C_PLAYHEAD, C_SNAP, C_SEL_EDGE, C_SEL_EDGE_DIM
+    global C_SEL_EDGE_MULTI, C_SEL_FILL
     global C_MARQUEE, C_MARQUEE_FILL, C_WAVE, C_CLIP_EDGE, C_OTHER
     global C_ICON, C_ICON_LOCK, C_ICON_CUT, C_ICON_HOVER, C_ICON_LOCK_FILL
     global C_LOCKED_ROW, C_GRID_SUB, C_ICON_HOVER_A, C_LOCKED_ROW_A
@@ -113,6 +118,12 @@ def _refresh_colors():
     C_SEL_EDGE = TH.qcolor("tl_sel_edge")
     _se = TH.qcolor("tl_sel_edge")
     C_SEL_EDGE_DIM = QColor(_se.red(), _se.green(), _se.blue(), 130)
+    # ★ v3.11.17：多选形态色。用「强调色」（accent）而不是白 ——
+    # 白与橙/绿底色的**色相**接近，靠亮度差在细线上不够；
+    # accent 是蓝紫系，与所有视频/图片 clip 底色都不同色相。
+    _ac = TH.qcolor("accent")
+    C_SEL_EDGE_MULTI = QColor(_ac.red(), _ac.green(), _ac.blue())
+    C_SEL_FILL = QColor(_ac.red(), _ac.green(), _ac.blue(), 64)
     C_MARQUEE = TH.qcolor("accent")
     C_MARQUEE_FILL = QColor(C_MARQUEE.red(), C_MARQUEE.green(),
                             C_MARQUEE.blue(), 36)
@@ -151,6 +162,10 @@ ROW_VIDEO = 44              # 视频轨行高基准（×ui_scale）
 ROW_AUDIO = 26              # 音频轨行高基准（×ui_scale）
 EDGE_GRAB = 6               # clip 两端 trim 命中宽度（px，×ui_scale）
 EYE_W = 24                  # 头列按钮宽度（v3.4.7：20→24，点击更好命中）
+# ★ v3.11.16：不透明度关键帧圆点
+KF_R = 3.2                  # 圆点半径（px，×ui_scale）
+KF_HIT = 7.0                # 命中半径（px，×ui_scale）——比视觉大一圈，好点
+KF_MIN_GAP_PX = 7.0         # 两个圆点最小绘制间距（px），挤在一起时抽稀
 PPS_DEFAULT = 80.0
 PPS_MIN = 0.5
 PPS_MAX = 400.0
@@ -339,6 +354,8 @@ class ClipTimelinePanel(QWidget):
     clip_activated = Signal(str)           # 双击 clip（外层可接重命名/属性）
     scale_changed = Signal(float)          # pps 变了（外层可同步滚动条范围）
     track_flags_changed = Signal(str)      # 轨道 hidden/locked 被点击切换
+    # ★ v3.11.16：不透明度关键帧被点选 (clip_id, t_ms)；取消选中发 ("", -1.0)
+    kf_selected = Signal(str, float)
 
     def __init__(self, parent=None, proj=None, wb=None):
         super().__init__(parent)
@@ -366,6 +383,10 @@ class ClipTimelinePanel(QWidget):
         # 单选场景下两者等价，多选时 _sel 仍是"最后操作的那个"。
         self._sels = []
         self._sel = None                       # 选中 clip id
+        # ★ v3.11.16：当前选中的**不透明度关键帧** {"clip_id", "t"(ms)}
+        # 点时间轴上的圆点会设它（实心显示），属性面板据此编辑该帧的值。
+        # 取消选中 clip / 点空白 / 点别的 clip 时清空。
+        self.kf_sel = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -920,6 +941,55 @@ class ClipTimelinePanel(QWidget):
     def _apply_fx_to_clip(self, clip, payload):
         """把一条过渡写到单个 clip 上。返回是否成功（用于 accept/ignore）。"""
         kind = str((payload or {}).get("kind") or "")
+
+        # ★ v3.11.8：人物 clip 的淡入淡出（与 bgm_fade 平行的另一条分支）
+        if kind == "fig_fade":
+            _which = str(payload.get("which") or "")
+            if _which not in ("fade_in", "fade_out"):
+                return False
+            try:
+                _ms = max(0, int(payload.get("ms") or 0))
+            except (TypeError, ValueError):
+                return False
+            # 只允许 FIG / 立绘轨
+            _tr = self._track_of_clip(clip)
+            _nm = str((_tr or {}).get("name") or "")
+            _sd = (clip or {}).get("source") or {}
+            _is_fig = (_nm.upper().startswith("FIG")
+                       or _sd.get("kind") == "puppet")
+            if not _is_fig:
+                with __import__("contextlib").suppress(Exception):
+                    from qfluentwidgets import InfoBar, InfoBarPosition
+                    InfoBar.warning(
+                        "只能拖到立绘轨",
+                        "人物淡入淡出只对 FIG（立绘）片段生效",
+                        parent=self, position=InfoBarPosition.TOP,
+                        duration=3000)
+                return False
+            _key = ("fade_in_ms" if _which == "fade_in"
+                    else "fade_out_ms")
+            if _ms <= 0:
+                clip.pop(_key, None)
+            else:
+                clip[_key] = int(_ms)
+            _wb = getattr(self, "wb", None)
+            if _wb is not None:
+                with __import__("contextlib").suppress(Exception):
+                    _wb.push_history()
+                with __import__("contextlib").suppress(Exception):
+                    _wb._after_edit()
+            with __import__("contextlib").suppress(Exception):
+                self.refresh()
+            with __import__("contextlib").suppress(Exception):
+                from qfluentwidgets import InfoBar, InfoBarPosition
+                InfoBar.success(
+                    "已应用到该片段",
+                    "人物%s %dms（只作用于这一段）" % (
+                        "淡入" if _which == "fade_in" else "淡出", _ms),
+                    parent=self, position=InfoBarPosition.TOP,
+                    duration=2500)
+            return True
+
         if kind != "bgm_fade":
             return False
         which = str(payload.get("which") or "")
@@ -987,6 +1057,13 @@ class ClipTimelinePanel(QWidget):
         if self._sel == cid and list(self._sels) == ([] if cid is None else [cid]):
             return
         self._sel = cid
+        # ★ v3.11.16：`_set_sel` 不走 set_selection（那条路径已在
+        # set_selection 里处理），这里补一次关键帧选中清理。
+        if self.kf_sel is not None and (
+                cid is None or self.kf_sel.get("clip_id") != cid):
+            self.kf_sel = None
+            with __import__("contextlib").suppress(Exception):
+                self.kf_selected.emit("", -1.0)
         self._sync_buttons()
         if emit: self.selection_changed.emit(cid)
         self.area.update()
@@ -1004,6 +1081,13 @@ class ClipTimelinePanel(QWidget):
         if out == self._sels and prim == self._sel: return
         self._sels = out
         self._sel = prim
+        # ★ v3.11.16：换选中对象 / 取消选中 -> 关键帧选中作废
+        # （否则属性面板还标着上一个 clip 的实心点，滑块改的却是新 clip）
+        if self.kf_sel is not None and (
+                not out or self.kf_sel.get("clip_id") not in out):
+            self.kf_sel = None
+            with __import__("contextlib").suppress(Exception):
+                self.kf_selected.emit("", -1.0)
         self._sync_buttons()
         if emit: self.selection_changed.emit(self._sel)
         self.area.update()
@@ -1365,6 +1449,53 @@ class _ClipArea(QWidget):
         h = self._hit_clip(x, y)
         return h[1] if h else None
 
+    # ---------------- 不透明度关键帧选中（v3.11.16） ----------------
+    def _select_alpha_kf(self, c, t_ms):
+        """选中某个不透明度关键帧：置 kf_sel + 播放头跳到该帧。
+
+        为什么要挪播放头：属性面板的滑块读的是「播放头处采样值」
+        （`_refresh_alpha_ui` -> `alpha_at(c, tl)`）。不挪过去的话，
+        用户点了第 5 秒的圆点，滑块显示的却是播放头（比如第 1 秒）的值，
+        拖动滑块就会改错帧。挪过去之后「看到的值 = 正在编辑的帧」。
+        """
+        cid = (c or {}).get("id")
+        try:
+            t_ms = float(t_ms)
+            st = float(c.get("start") or 0.0)
+        except (TypeError, ValueError):
+            return
+        self.panel.kf_sel = {"clip_id": cid, "t": t_ms}
+        # 播放头跳过去（绝对时间 = clip 起点 + 帧相对毫秒/1000）
+        #
+        # ★ 必须**同时**设面板自己的 _t 并 seeked 发信号：
+        #   · `seeked` 是给外层的（工作台会 seek 到 stage/预览），
+        #     但外层不一定连了（无工作台的场景 / 测试）
+        #   · 面板自己画播放头用的是 `self._t`
+        # 只发信号的话，面板里的播放头**没动** —— 实测就是这个原因导致
+        # 「点了圆点播放头还在 0」。
+        _t_abs = round(st + t_ms / 1000.0, 3)
+        with __import__("contextlib").suppress(Exception):
+            self.panel.set_time(_t_abs)
+        with __import__("contextlib").suppress(Exception):
+            self.panel.seeked.emit(_t_abs)
+        self.update()
+        # 通知外层刷新属性面板（让它按新播放头重新读值）
+        with __import__("contextlib").suppress(Exception):
+            self.panel.kf_selected.emit(cid or "", t_ms)
+
+    def clear_alpha_kf_sel(self):
+        """取消关键帧选中（点空白/换选别的 clip 时调）。"""
+        if self.panel.kf_sel is not None:
+            self.panel.kf_sel = None
+            self.update()
+            with __import__("contextlib").suppress(Exception):
+                self.panel.kf_selected.emit("", -1.0)
+
+    def alpha_kf_at(self, x, y):
+        """供测试/外部：命中圆点 -> (clip_id, t_ms) 或 None。"""
+        r = self._alpha_kf_hit(x, y)
+        return ((r[0].get("id"), r[1]) if r else None)
+
     def _voice_index_of(self, clip_id):
         """vc:<台词下标> -> 下标；不是语音 clip 返回 -1。"""
         s = str(clip_id or "")
@@ -1375,19 +1506,21 @@ class _ClipArea(QWidget):
         except Exception:
             return -1
 
-    def _move_one(self, proj, clip_id, new_t, aid=None):
+    def _move_one(self, proj, clip_id, new_t, aid=None, obj=None):
         """移动一个 clip：语音轨走 voice_move，其余走 move_clip。
 
         语音 clip 不在 proj["tracks"] 里（是 dialogue 的投影），所以
         move_clip 找不到它。这里分流到 voice_move —— 它也负责「未脱离时
         改台词本身」的语义，外面不用管。
+
+        v3.11.13：`obj` 传入 clip 对象，按身份定位（id 重复时不错移）。
         """
         idx = self._voice_index_of(clip_id)
         if idx >= 0:
             return VM.voice_move(
                 proj, idx, new_t,
                 aid if aid is not None else getattr(self, "_aid", None))
-        return VM.move_clip(proj, clip_id, new_t)
+        return VM.move_clip(proj, clip_id, new_t, obj=obj)
 
     def _preview_geom(self, c):
         """拖拽中：返回该 clip 的预览 (start, dur)；否则返回实际数据。"""
@@ -1454,6 +1587,22 @@ class _ClipArea(QWidget):
         if mods & Qt.ShiftModifier:
             self.panel._select_range(c["id"])
             return
+
+        # ★ v3.11.16：**关键帧圆点优先于拖动**。
+        #
+        # 圆点落在 clip 的 EDGE_MOVE 区域中间，若不先判就会变成「按下开始
+        # 拖 clip」——用户点一下圆点就把 clip 挪了。所以先命中圆点：
+        #   · 选中该 clip（属性面板要显示它）
+        #   · 记住选中的是哪个关键帧 -> 实心显示
+        #   · 播放头跳到该关键帧时刻（属性面板的滑块立刻反映它的值）
+        # 命中后 **不进拖拽**（_drag 保持 None），松手也不会移动 clip。
+        _kf = self._alpha_kf_hit(x, y)
+        if _kf is not None:
+            _kfc, _kft = _kf
+            self.panel._set_sel(_kfc["id"])
+            self._select_alpha_kf(_kfc, _kft)
+            return
+
         if c["id"] in self.panel._sels and len(self.panel._sels) > 1:
             # 组内点击（未按修饰键）：保持整组选中可成组拖，但把被点的
             # 提为主选中 -> 属性面板跟着显示它（剪映/PR 一致）
@@ -1560,7 +1709,10 @@ class _ClipArea(QWidget):
             self.update()
         # 悬停光标
         hit = self._hit_clip(x, y)
-        if hit is not None and not hit[0].get("hidden") and not hit[0].get("locked") \
+        # ★ v3.11.16：悬停在关键帧圆点上 -> 手型（提示可点）
+        if hit is not None and self._alpha_kf_hit(x, y) is not None:
+            self.setCursor(Qt.PointingHandCursor)
+        elif hit is not None and not hit[0].get("hidden") and not hit[0].get("locked") \
                 and hit[2] in (self.EDGE_START, self.EDGE_END):
             self.setCursor(Qt.SizeHorCursor)
         elif hit is not None and not hit[0].get("hidden"):
@@ -1602,11 +1754,115 @@ class _ClipArea(QWidget):
             raw = d["start0"] + dt
             a = VM.snap_time(pts, raw)
             b = VM.snap_time(pts, raw + d["dur0"]) - d["dur0"]
-            da, db = abs(a - raw), abs(b - raw)
-            if da <= db:
-                d["pv"], d["snap_x"] = a, (p.t_to_x(a) if da <= SNAP_EPS else None)
+
+            # ★ v3.11.11：**吸附候选必须不重叠**
+            #
+            # 用户报：「拖动 clip 和前面 clip 重合时，会贴在前方 clip 的末尾，
+            #          而不是拖动失败」。
+            #
+            # 原因：snap_points 含前方 clip 的结束时刻；往前拖时 raw 常离它
+            # 很近 -> 被吸过去 -> 视觉上「贴上去」。而数据层 move_clip 会
+            # 正确判重叠失败，于是变成「贴住再弹回」，体验很怪。
+            #
+            # 修法：吸附前先校验该位置是否与别的 clip 重叠；
+            #       重叠的候选作废（退回 raw），让 clip 跟着鼠标走。
+            _tr_d = p._track_of_clip(d.get("c")) if hasattr(
+                p, "_track_of_clip") else None
+            if _tr_d is None:
+                with __import__("contextlib").suppress(Exception):
+                    _tr_d, _c_d = VM.find_clip(p.proj, d["id"])
+            _dur_d = float(d.get("dur0") or 0.0)
+            _self_c = d.get("c")
+
+            def _is_self(c):
+                """这个 clip 是不是**正在拖的那个**。
+
+                ★ v3.11.13：**必须优先按对象身份排除，不能只按 id**。
+
+                原写法用 `VM._clash(..., exclude_id=d["id"])`，它按 id
+                跳过。但 clip id 是可能重复的：手改工程、旧版本写入、
+                任何绕过 add_clip 直接 append 的路径都会造出重名 id
+                （实测：两次 `VM.new_clip()` 默认 id 都是 "c1"）。
+                重名时 exclude_id 会把**别的 clip 一起排除**，
+                重叠检查恒为合法 -> 磁吸钳制静默失效，
+                表现为「往前拖直接穿过前方 clip」。
+                """
+                if _self_c is not None:
+                    # 有身份可比就只认身份：宁可漏排除自己（会误判重叠、
+                    # 少钳一次），也不要误排除别人（钳制彻底失灵）。
+                    return c is _self_c
+                return c.get("id") == d["id"]
+
+            def _clash_at(pos):
+                """pos 处放本 clip 时的冲突 clip（None=放得下）。
+
+                自己按身份排除，不复用 VM._clash 的 exclude_id
+                （原因见 _is_self）。重叠判定与 video_model._overlap 同式。
+                """
+                if _tr_d is None:
+                    return None
+                try:
+                    lo = float(pos)
+                    hi = lo + _dur_d
+                    eps = VM.EPS
+                    for _c in (_tr_d.get("clips") or []):
+                        if _is_self(_c):
+                            continue
+                        c0 = float(_c.get("start") or 0.0)
+                        c1 = c0 + float(_c.get("dur") or 0.0)
+                        if lo + eps < c1 - eps and c0 + eps < hi - eps:
+                            return _c
+                except Exception:
+                    return None
+                return None
+
+            def _ok_pos(pos):
+                """pos 处放这个 clip 是否不重叠。"""
+                return _clash_at(pos) is None
+
+            # ★ v3.11.12（用户明确要求）：**重叠时磁吸到最近合法位置**
+            #
+            # 用户原话：「拖动 clip 和前面 clip 重合时，会贴在前方 clip 的
+            # 末尾」——这就是想要的行为，不是 bug。
+            #
+            # 所以不能「拒绝吸附让 clip 跟鼠标走」，而要「钳制到最近合法」：
+            #   候选 = raw + 每个其它 clip 的 末尾 / (开头 - 本时长)
+            #   过滤放得下且 >= 0，取距 raw 最近的
+            #
+            # 效果：往前拖撞到前一个 clip -> 自动贴住它的末尾，拖不过去。
+            _cands = [raw]
+            try:
+                for _c in (_tr_d.get("clips") or []):
+                    if _is_self(_c):
+                        continue
+                    _cs = float(_c.get("start") or 0.0)
+                    _ce = _cs + float(_c.get("dur") or 0.0)
+                    _cands.append(round(_ce, 3))              # 贴它后面
+                    _cands.append(round(_cs - _dur_d, 3))     # 贴它前面
+            except Exception:
+                pass
+            _legal = [x for x in _cands if x >= -1e-9 and _ok_pos(x)]
+            if _legal:
+                best = min(_legal, key=lambda x: abs(x - raw))
             else:
-                d["pv"], d["snap_x"] = b, (p.t_to_x(b + d["dur0"]) if db <= SNAP_EPS else None)
+                best = max(0.0, raw)
+            _moved = abs(best - raw) > 1e-9
+            d["pv"] = round(max(0.0, best), 3)
+            # 吸附线：钳制生效时画一条提示线（贴在哪个边界上）
+            if _moved:
+                d["snap_x"] = p.t_to_x(d["pv"])
+            else:
+                # 没钳制时仍保留常规吸附提示（吸到别的边界）
+                da = abs(a - raw)
+                db = abs(b - raw)
+                if da <= SNAP_EPS and da <= db and _ok_pos(a):
+                    d["snap_x"] = p.t_to_x(a)
+                elif db <= SNAP_EPS and _ok_pos(b):
+                    d["snap_x"] = p.t_to_x(b + d["dur0"])
+                else:
+                    d["snap_x"] = None
+            # 钳制后一定合法；保留标记以备将来（当前恒 False）
+            d["bad"] = not _ok_pos(d["pv"])
         elif d["kind"] == self.EDGE_START:
             raw = d["start0"] + dt
             a = VM.snap_time(pts, raw)
@@ -1667,13 +1923,25 @@ class _ClipArea(QWidget):
             return
         if d["kind"] == self.EDGE_MOVE:
             if abs(d["pv"] - d["start0"]) > 1e-9:
-                ok, _msg = self._move_one(p.proj, d["id"], d["pv"])
-                if ok: p.edit_committed.emit()
+                ok, _msg = self._move_one(p.proj, d["id"], d["pv"],
+                                          obj=d.get("c"))
+                if ok:
+                    p.edit_committed.emit()
+                else:
+                    # ★ v3.11.11：明确告诉用户为什么失败（原来静默回弹）
+                    with __import__("contextlib").suppress(Exception):
+                        from qfluentwidgets import InfoBar, InfoBarPosition
+                        InfoBar.warning(
+                            "移动失败",
+                            _msg or "位置非法（可能与其他片段重叠）",
+                            parent=p, position=InfoBarPosition.TOP,
+                            duration=3000)
         else:
             side = "start" if d["kind"] == self.EDGE_START else "end"
             cur = d["start0"] if side == "start" else d["start0"] + d["dur0"]
             if abs(d["pv"] - cur) > 1e-9:
-                ok, _msg = VM.trim_clip(p.proj, d["id"], side, d["pv"])
+                ok, _msg = VM.trim_clip(p.proj, d["id"], side, d["pv"],
+                                        obj=d.get("c"))
                 if ok: p.edit_committed.emit()
         # 失败：模型未改数据 -> 静默回弹（清掉预览重画即可）
         p.refresh()
@@ -1904,17 +2172,41 @@ class _ClipArea(QWidget):
             rect = QRectF(x0, cy, max(2.0, wpx), ch)
             path = QPainterPath()
             path.addRoundedRect(rect, radius, radius)
+
+            # ★ v3.11.17：**多选标识重做**（用户报「只有单选的框，多选看不出来」）
+            #
+            # 原来多选只是把单选的白描边调成 alpha=130、宽度 1.2。实测：
+            #   · 白 alpha=255 画在橙底(#c97b3d, L=139)上，理论对比 +106
+            #   · 但左边缘只有 1~2 物理像素宽，抗锯齿后实测峰值仅 144（+5）
+            #   · 再乘 alpha 0.51 -> 多选时更淡，肉眼确实看不见
+            # 上边缘之所以看起来明显，是因为它横贯 200px 形成连续长线。
+            #
+            # 结论：「靠透明度区分同样粗细的线」这个思路不成立。改成
+            # **形态区分**，让多选在任何 clip 尺寸上都一眼可辨：
+            #   · 多选（非主选中）：蓝紫**半透明蒙层** + 2.4px 蓝紫描边
+            #   · 主选中：保持原有更亮的白框（不动，用户已习惯）
+            #
+            # 蒙层是「盖在底色之上的纯色矩形」，不依赖线宽，小 clip 也看得见。
+            _is_main = (pal._sel == c["id"])
+            _is_multi = (not _is_main) and (c["id"] in pal._sels)
+            _multi_on = _is_multi and not hidden
+
+            # 1) 底色
             p.setPen(QPen(C_CLIP_EDGE, 1))
             p.setBrush(QBrush(col))
             p.drawPath(path)
-            if pal._sel == c["id"]:
+            # 2) 多选蒙层（叠在底色上）
+            if _multi_on:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(C_SEL_FILL))
+                p.drawPath(path)
+            # 3) 描边
+            if _is_main:
                 p.setPen(QPen(C_SEL_EDGE, 1.5))
                 p.setBrush(Qt.NoBrush)
                 p.drawPath(path)
-            elif c["id"] in pal._sels:
-                # 多选（非主选中）：淡一档描边，与单选可区分；框选一批
-                # 之后能一眼看出捞到了哪几个
-                p.setPen(QPen(C_SEL_EDGE_DIM, 1.2))
+            elif _is_multi:
+                p.setPen(QPen(C_SEL_EDGE_MULTI, 2.4))
                 p.setBrush(Qt.NoBrush)
                 p.drawPath(path)
 
@@ -1949,6 +2241,30 @@ class _ClipArea(QWidget):
                 p.setPen(QPen(wc, max(1.0, 1.2 * s)))
                 p.setBrush(Qt.NoBrush)
                 p.drawPath(path2)
+
+            # v3.11.8：淡入/淡出三角标记（立绘等所有 clip 都适用）
+            # 只在真正有 fade 字段时画，无 fade 的 clip 零开销
+            if not hidden:
+                self._draw_fade_marks(
+                    p, rect, c, x0, x0 + max(2.0, wpx), s)
+
+            # ★ v3.11.16：不透明度关键帧圆点（空心=未选中 / 实心=选中）
+            # 与淡入淡出标记互斥：有关键帧时就以关键帧为准（alpha_at 的
+            # 优先级也是关键帧 > fade），所以此时不画三角，避免两个指示
+            # 同时出现让用户搞不清哪个在生效。
+            if not hidden:
+                self._draw_alpha_kf_dots(
+                    p, rect, c, x0, max(2.0, wpx), s)
+
+            # ★ v3.11.11：拖到重叠位置时画红框（剪映同款提示）
+            # 用户报「拖到和前面 clip 重合会贴上去而不是失败」——
+            # 现在不吸附了，但要让他一眼看到「这里放不下」。
+            _dr = self._drag
+            if (not hidden and _dr is not None and _dr.get("bad")
+                    and _dr.get("id") == c.get("id")):
+                p.setPen(QPen(QColor(232, 76, 76), max(1.5, 2.0 * s)))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
         p.restore()
 
         # ---- 头列：轨名 + 👁 + 🔒 ----
@@ -1971,6 +2287,205 @@ class _ClipArea(QWidget):
                               "eye" if on_row else None)
         self._draw_track_icon(p, r_lock, "lock", bool(tr.get("locked")),
                               "lock" if on_row else None)
+
+    def _draw_fade_marks(self, p, rect, c, t_x0, t_x1, s):
+        """给有淡入/淡出的 clip 画三角标记（v3.11.8）。
+
+        Args:
+            p:      QPainter（已设好 clip 区域外的坐标系）
+            rect:   clip 的绘制矩形
+            c:      clip dict（含 fade_in_ms / fade_out_ms / dur）
+            t_x0:   clip 起始时间的 x 坐标
+            t_x1:   clip 结束时间的 x 坐标
+            s:      每秒像素数
+        """
+        try:
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QPolygonF, QColor, QBrush, QPen
+        except Exception:
+            return
+        if not isinstance(c, dict):
+            return
+        try:
+            dur = float(c.get("dur") or 0.0)
+        except (TypeError, ValueError):
+            return
+        if dur <= 0:
+            return
+        w = float(rect.width())
+        if w <= 2:
+            return
+
+        def _ms(key):
+            try:
+                v = float(c.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+            return v if v >= 16 else 0.0
+
+        fi = _ms("fade_in_ms")
+        fo = _ms("fade_out_ms")
+        if fi <= 0 and fo <= 0:
+            return
+        # 重叠压缩（与 video_model.fade_alpha_at 同口径）
+        total = fi + fo
+        if total > dur * 1000.0:
+            k = dur * 1000.0 / total
+            fi *= k
+            fo *= k
+
+        y0 = float(rect.top())
+        y1 = float(rect.bottom()) + 1.0
+        h = y1 - y0
+        if h <= 2:
+            return
+
+        # 白色半透明填充
+        col = QColor(255, 255, 255, 90)
+        pen = QPen(QColor(255, 255, 255, 150))
+        pen.setWidth(1)
+        p.setPen(pen)
+        p.setBrush(QBrush(col))
+
+        x0 = float(rect.left())
+        x1 = float(rect.right()) + 1.0
+
+        # 淡入：左下角到右上角的三角（区域在左边界内）
+        if fi > 0:
+            fw = min(w, w * (fi / (dur * 1000.0)))
+            if fw >= 1.5:
+                poly = QPolygonF([
+                    QPointF(x0, y1),          # 左下
+                    QPointF(x0 + fw, y0),     # 右上（不透明）
+                    QPointF(x0, y0),          # 左上
+                ])
+                p.drawPolygon(poly)
+
+        # 淡出：右侧的三角
+        if fo > 0:
+            fw = min(w, w * (fo / (dur * 1000.0)))
+            if fw >= 1.5:
+                poly = QPolygonF([
+                    QPointF(x1 - fw, y0),     # 左上（不透明）
+                    QPointF(x1, y1),          # 右下
+                    QPointF(x1, y0),          # 右上
+                ])
+                p.drawPolygon(poly)
+        p.setBrush(QBrush())
+
+    def _kf_dots_of(self, c, x0, wpx):
+        """算出该 clip 的不透明度关键帧圆点：[(t_ms, v01, cx), ...]。
+
+        只返回**能画**的（落在 clip 矩形内、按最小间距抽稀后）。
+        `c` 没有关键帧（<2 帧）时返回 []。
+
+        **为什么 <2 帧就不画**：`video_model.alpha_at` 的语义是
+        「alpha_keyframes 且 **>=2 帧** 才走插值」，1 帧等同于静态、
+        完全不影响渲染（实测 `alpha_at(c, 5.0)` 返回 1.0 而不是 0.5）。
+        画一个不影响画面的圆点会让用户「点了却看不到变化」，
+        所以和渲染口径保持一致：少于 2 帧不画。
+        """
+        try:
+            kfs = VM.alpha_keyframes(c)
+        except Exception:
+            return []
+        if not kfs or len(kfs) < 2:
+            return []
+        try:
+            dur = float(c.get("dur") or 0.0)
+        except (TypeError, ValueError):
+            return []
+        if dur <= 0 or wpx <= 2:
+            return []
+        gap = KF_MIN_GAP_PX * max(0.5, self.panel.ui_scale)
+        out = []
+        last_x = None
+        for (t_ms, v) in kfs:
+            cx = x0 + wpx * (float(t_ms) / (dur * 1000.0))
+            # 裁剪到 clip 矩形内（端点帧正好贴边）
+            cx = max(x0, min(x0 + wpx, cx))
+            if last_x is not None and abs(cx - last_x) < gap:
+                # 太挤：保留下一个（末尾帧更重要），跳过当前
+                continue
+            out.append((float(t_ms), float(v), cx))
+            last_x = cx
+        return out
+
+    def _draw_alpha_kf_dots(self, p, rect, c, x0, wpx, s):
+        """画不透明度关键帧圆点（v3.11.16）。
+
+        视觉约定（用户要求）：
+          · **空心**小圆点 = 该处有关键帧，但**当前没选中**
+          · **实心**小圆点 = 该处是关键帧，且**当前选中**（属性面板正在编辑它）
+          · 选中的那个额外描一圈光晕，方便在密集的点里找到
+
+        圆点画在 clip 底部内侧（不遮挡文件名/波形），垂直位置固定。
+        """
+        dots = self._kf_dots_of(c, x0, wpx)
+        if not dots:
+            return
+        sel = self.panel.kf_sel
+        # 选中的关键帧是否属于本 clip
+        sel_t = None
+        if sel and sel.get("clip_id") == c.get("id"):
+            sel_t = sel.get("t")
+        r = max(2.0, KF_R * s)
+        cy = float(rect.bottom()) - r - max(1.0, 1.5 * s)
+        if cy < float(rect.top()) + r:
+            cy = float(rect.top()) + float(rect.height()) / 2.0
+        p.setRenderHint(QPainter.Antialiasing, True)
+        for (t_ms, v, cx) in dots:
+            is_sel = (sel_t is not None and abs(t_ms - float(sel_t)) <= 40.0)
+            # 光晕（仅选中）
+            if is_sel:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(QColor(255, 215, 90, 110)))
+                p.drawEllipse(QPointF(cx, cy), r * 2.3, r * 2.3)
+            if is_sel:
+                # 实心
+                p.setPen(QPen(QColor(60, 45, 0), 1))
+                p.setBrush(QBrush(QColor(255, 214, 64)))
+                p.drawEllipse(QPointF(cx, cy), r, r)
+            else:
+                # 空心：白描边 + clip 底色填充
+                p.setPen(QPen(QColor(250, 250, 250), max(1.0, 1.4 * s)))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPointF(cx, cy), r, r)
+        p.setBrush(QBrush())
+        p.setPen(Qt.NoPen)
+
+    def _alpha_kf_hit(self, x, y):
+        """命中不透明度关键帧圆点 -> (clip, t_ms) 或 None。
+
+        只有选中/可见的 clip 才参与；优先返回距离最近的一个。
+        y 必须落在对应行内，避免跨行误点。
+        """
+        row = self._row_at(y)
+        if row is None:
+            return None
+        tr, y0, h = row
+        if x < NAME_W:
+            return None
+        inset = 3.0 * self.panel.ui_scale if h >= 30 else 1.5 * self.panel.ui_scale
+        ch = h - 2 * inset
+        if ch <= 2:
+            return None
+        hit_r = max(4.0, KF_HIT * self.panel.ui_scale)
+        best = None
+        for c in tr.get("clips") or []:
+            # 拖拽预览中的位置（拖动时圆点跟着走）
+            st, du = self._preview_geom(c)
+            x0 = self.t_to_x(st)
+            wpx = du * self.panel.pps
+            if x < x0 - hit_r or x > x0 + wpx + hit_r:
+                continue
+            for (t_ms, _v, cx) in self._kf_dots_of(c, x0, wpx):
+                d = abs(cx - x)
+                if d <= hit_r and (best is None or d < best[0]):
+                    best = (d, c, t_ms)
+        if best is None:
+            return None
+        return best[1], best[2]
 
     def _draw_track_icon(self, p, rect, key, active, hover):
         """轨道头按钮矢量图标。active=该状态生效；hover="eye"/"lock" 时画底。"""

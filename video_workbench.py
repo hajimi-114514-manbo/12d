@@ -1779,8 +1779,23 @@ class VideoWorkbench(QWidget):
         host = QWidget(right)
         host.setObjectName("propHost")
         rl = QVBoxLayout(host)
+        _root_rl = rl                # v3.11.9：记住最外层，供分段容器回切用
         rl.setContentsMargins(12, 12, 12, 12)
         rl.setSpacing(8)
+        # ★ v3.11.9：右上角属性面板改成「二选一显示」
+        #
+        # 用户要求：「点击某个 clip 时不再显示全局属性，而是显示这个 clip
+        # 的单独属性；点击空白处或未选择任何 clip 时才显示整体属性」
+        #
+        # 做法：把「工程属性」整段包进 self.proj_props_host，
+        #       把「选中片段属性」整段包进 self.clip_props_host，
+        #       由 _fill_clip_props() 按是否有选中 clip 切换显隐。
+        self.proj_props_host = QWidget(right)
+        _pl = QVBoxLayout(self.proj_props_host)
+        _pl.setContentsMargins(0, 0, 0, 0)
+        _pl.setSpacing(8)
+        rl.addWidget(self.proj_props_host)
+        rl = _pl                     # 后续 addWidget 全部进容器
         rl.addWidget(StrongBodyLabel("工程属性", right))
         # v3.7.20：分辨率与帧率合并到一行（原来各占一行，右侧面板太高）。
         # 数字控件字体略缩小，让「1920×1080」「30」在一行里不显得拥挤。
@@ -1869,6 +1884,14 @@ class VideoWorkbench(QWidget):
         _fx_btns.addWidget(self.btn_clear_filters)
         rl.addLayout(_fx_btns)
 
+        # ── 工程属性容器结束，开始 clip 属性容器 ──
+        rl = _root_rl                # 回到最外层布局
+        self.clip_props_host = QWidget(right)
+        _cl = QVBoxLayout(self.clip_props_host)
+        _cl.setContentsMargins(0, 0, 0, 0)
+        _cl.setSpacing(8)
+        rl.addWidget(self.clip_props_host)
+        rl = _cl                     # 后续 addWidget 全部进 clip 容器
         rl.addSpacing(10)
         self.clip_title = StrongBodyLabel("选中片段属性", right)
         rl.addWidget(self.clip_title)
@@ -1926,6 +1949,49 @@ class VideoWorkbench(QWidget):
         _vbw.addLayout(_vrb)
         self.vol_btns.setVisible(False)
         rl.addWidget(self.vol_btns)
+
+        # ---- 不透明度组（v3.11.10，参考剪映）----
+        #
+        # 剪映的交互：滑块改「当前时刻」的不透明度；点 ◇ 在播放头位置
+        # 加关键帧；有关键帧后拖动滑块改的是当前那个关键帧。
+        #
+        # 数据：
+        #   clip["alpha"]            静态不透明度（无关键帧时用）
+        #   clip["alpha_keyframes"]  [{"t": 毫秒, "v": 0~1}, ...]
+        # 两者都走 video_model.alpha_at()，导出/预览自动一致。
+        self.alpha_group = StrongBodyLabel("不透明度", right)
+        self.alpha_group.setVisible(False)
+        rl.addWidget(self.alpha_group)
+        _ar = QHBoxLayout()
+        _ar.setSpacing(6)
+        self.sld_alpha = Slider(Qt.Horizontal, right)
+        self.sld_alpha.setRange(0, 100)
+        self.sld_alpha.setValue(100)
+        self.sld_alpha.valueChanged.connect(self._alpha_slider_changed)
+        _ar.addWidget(self.sld_alpha, 1)
+        self.spin_alpha = TH.fix_spinbox(SpinBox(right))
+        self.spin_alpha.setRange(0, 100)
+        self.spin_alpha.setSingleStep(5)
+        self.spin_alpha.setSuffix(" %")
+        self.spin_alpha.setValue(100)
+        self.spin_alpha.setFixedWidth(88)
+        self.spin_alpha.valueChanged.connect(self._alpha_spin_changed)
+        _ar.addWidget(self.spin_alpha)
+        # ◇ 关键帧按钮：在播放头处添加/删除
+        self.btn_alpha_kf = ToolButton(FluentIcon.ADD, right)
+        self.btn_alpha_kf.setFixedSize(28, 28)
+        self.btn_alpha_kf.setToolTip(
+            "在当前播放头位置添加/删除不透明度关键帧\n"
+            "（点一下加，再点一下删；菱形实心 = 此处已有关键帧）")
+        self.btn_alpha_kf.clicked.connect(self._toggle_alpha_keyframe)
+        _ar.addWidget(self.btn_alpha_kf)
+        rl.addLayout(_ar)
+        # 关键帧状态提示
+        self.alpha_kf_hint = CaptionLabel("", right)
+        self.alpha_kf_hint.setWordWrap(True)
+        self.alpha_kf_hint.setVisible(False)
+        rl.addWidget(self.alpha_kf_hint)
+        self.alpha_group.setVisible(False)
 
         # ---- 布局组：X/Y/Scale/Rot + 六向对齐（A2 StageView）----
         self.lay_group = StrongBodyLabel("布局（舞台）", right)
@@ -2024,6 +2090,8 @@ class VideoWorkbench(QWidget):
         self.timeline = CT.ClipTimelinePanel(self, wb=self)
         self.timeline.seeked.connect(self.seek)
         self.timeline.selection_changed.connect(self._on_selection)
+        # ★ v3.11.16：时间轴上点了不透明度关键帧圆点
+        self.timeline.kf_selected.connect(self._on_alpha_kf_selected)
         # 面板 docstring 约定「任何成功的模型操作后发 edit_committed，
         # 外层负责 push history」——原来只连了 _after_edit（刷新），
         # 时间轴上的拖动/删除/切分**从没进过撤销栈**（撤销会直接跳回
@@ -4635,6 +4703,54 @@ class VideoWorkbench(QWidget):
                     drag_payload=_payload)
                 self.asset_flow.addWidget(card)
 
+        # ---- v3.11.8：人物 clip 淡入 / 淡出（拖到单个立绘 clip 上）----
+        #
+        # 与 BGM 那组卡片完全对称：
+        #   · 点「应用」= 给当前选中的 clip 加（没有选中则提示）
+        #   · 拖到时间轴某个 clip 上 = 只作用于那一段（精确控制）
+        #
+        # 数据落到 clip["fade_in_ms"] / clip["fade_out_ms"]，
+        # 由 video_model.fade_alpha_at 计算系数，
+        # video_export._paste_prep 按 lay["alpha"] 缩放 —— 预览与导出自动一致。
+        _fig_fade_in_opts = (
+            (1000, "人物淡入：1 秒", "立绘从透明渐显　拖到某个立绘片段上生效"),
+            (500, "人物淡入：0.5 秒", "短淡入，适合快速切换"),
+            (2000, "人物淡入：2 秒", "长淡入，适合场景开场"),
+            (None, "人物淡入：关", "立绘直接出现（默认）"),
+        )
+        _fig_fade_out_opts = (
+            (1000, "人物淡出：1 秒", "立绘渐隐为透明　拖到某个立绘片段上生效"),
+            (500, "人物淡出：0.5 秒", "短淡出，适合快速切换"),
+            (2000, "人物淡出：2 秒", "长淡出，适合场景收尾"),
+            (None, "人物淡出：关", "立绘直接消失（默认）"),
+        )
+        for _opts, _which, _group in (
+                (_fig_fade_in_opts, "fade_in", "fig_in"),
+                (_fig_fade_out_opts, "fade_out", "fig_out")):
+            for _ms, _title, _desc in _opts:
+                # 选中 clip 上是否已有这个值 -> 打勾
+                _sel = None
+                with contextlib.suppress(Exception):
+                    _sel = self._sel_clip_obj()
+                _curv = 0
+                if isinstance(_sel, dict):
+                    with contextlib.suppress(Exception):
+                        _curv = int(_sel.get(
+                            "fade_in_ms" if _which == "fade_in"
+                            else "fade_out_ms") or 0)
+                _on = ((_ms is None and _curv <= 0)
+                       or (_ms is not None and _curv == int(_ms)))
+                _payload = (None if _ms is None else
+                            {"kind": "fig_fade", "which": _which,
+                             "ms": int(_ms)})
+                card = _TemplateCard(
+                    ("✓ " if _on else "") + _title, _desc,
+                    (lambda g=_group, m=_ms, w=_which:
+                     self._apply_fig_fade(g, m, w)),
+                    self.asset_host,
+                    drag_payload=_payload)
+                self.asset_flow.addWidget(card)
+
         # ---- 引擎原生转场预设（仅 WebGAL；已在上面的块里给了视频侧入口）----
         for p in TR.catalog():
             title = p["name"]
@@ -4690,6 +4806,77 @@ class VideoWorkbench(QWidget):
             self._rebuild_asset_cards()
         TOAST.toast_ok(self, "BGM 淡入淡出", msg, duration=3000)
 
+
+    def _sel_clip_obj(self):
+        """当前时间轴选中的 clip dict（没有选中返回 None）。v3.11.8。"""
+        with contextlib.suppress(Exception):
+            panel = getattr(self, "timeline", None) or getattr(
+                self, "clip_timeline", None)
+            if panel is None:
+                return None
+            cid = panel.selected_clip_id()
+            if not cid:
+                return None
+            for tr in (self.proj.get("tracks") or []):
+                for c in (tr.get("clips") or []):
+                    if c.get("id") == cid:
+                        return c
+        return None
+
+    def _apply_fig_fade(self, group, ms, which):
+        """点「人物淡入/淡出」卡片：给**当前选中的 clip** 加。
+
+        v3.11.8。group 只用于日志区分（fig_in / fig_out），
+        真正决定写哪个字段的是 which（fade_in / fade_out）。
+
+        · ms=None  = 关掉这个 clip 的这一头
+        · 没有选中 clip -> 提示「请先选中一个立绘片段」
+        · 选中了但不在立绘轨 -> 提示
+        """
+        clip = self._sel_clip_obj()
+        if not isinstance(clip, dict):
+            TOAST.toast_warn(
+                self, "请先选中一个立绘片段",
+                "点时间轴上的立绘（FIG）片段，再点这张卡片；"
+                "或者直接把卡片拖到那个片段上。", duration=4000)
+            return
+        # 校验：必须在立绘轨
+        on_fig = False
+        with contextlib.suppress(Exception):
+            for tr in (self.proj.get("tracks") or []):
+                if not str(tr.get("name") or "").upper().startswith("FIG"):
+                    continue
+                for c in (tr.get("clips") or []):
+                    if c is clip:
+                        on_fig = True
+                        break
+                if on_fig:
+                    break
+            if not on_fig:
+                # 退一步：看 source 是不是 puppet
+                sd = clip.get("source") or {}
+                on_fig = (sd.get("kind") == "puppet")
+        if not on_fig:
+            TOAST.toast_warn(
+                self, "只能用于立绘片段",
+                "淡入淡出只对 FIG（立绘）轨的片段生效。", duration=3500)
+            return
+
+        key = "fade_in_ms" if which == "fade_in" else "fade_out_ms"
+        if ms is None:
+            clip.pop(key, None)
+            msg = "%s 已关闭" % ("淡入" if which == "fade_in" else "淡出")
+        else:
+            clip[key] = max(0, int(ms))
+            msg = "%s %dms（只作用于这一段）" % (
+                "淡入" if which == "fade_in" else "淡出", int(ms))
+        self.push_history()
+        self._after_edit()
+        with contextlib.suppress(Exception):
+            if self._asset_tab == "transition":
+                self._rebuild_asset_cards()
+        TOAST.toast_ok(self, "人物%s" % ("淡入" if which == "fade_in"
+                                        else "淡出"), msg, duration=3000)
 
     def _apply_transition_effect(self, preset_name):
         """点引擎预设卡片：**同时**写 WebGAL 转场与视频侧背景转场（v3.7.2）。
@@ -5883,6 +6070,213 @@ class VideoWorkbench(QWidget):
         self._sel_clip = clip_id
         self._fill_clip_props()
 
+    # ══════════════════════════════════════════════════════════
+    #  不透明度（v3.11.10，参考剪映）
+    # ══════════════════════════════════════════════════════════
+    def _alpha_playhead_in_clip(self):
+        """播放头相对当前 clip 的秒数；不在 clip 内返回 None。"""
+        c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            return None
+        try:
+            st = float(c.get("start") or 0.0)
+            du = float(c.get("dur") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if du <= 0:
+            return None
+        try:
+            t_abs = float(self.timeline.current_time())
+        except Exception:
+            return None
+        tl = t_abs - st
+        if tl < 0.0 or tl > du:
+            return None
+        return tl
+
+    def _on_alpha_kf_selected(self, clip_id, t_ms):
+        """时间轴上点选了某个不透明度关键帧圆点（v3.11.16）。
+
+        播放头已经由时间轴挪到该帧（见 `_Area._select_alpha_kf`），
+        这里只需要把属性面板刷新成「正在编辑这一帧」的状态：
+        滑块值 = 该帧的值，提示文字指明是哪一帧，方便直接拖滑块改它。
+        """
+        if not clip_id:
+            # 取消选中（点空白/换 clip）
+            with contextlib.suppress(Exception):
+                self._refresh_alpha_ui()
+            return
+        c = self._sel_clip_obj()
+        if not isinstance(c, dict) or c.get("id") != clip_id:
+            return
+        with contextlib.suppress(Exception):
+            self._refresh_alpha_ui(c)
+
+    def _alpha_kf_sel(self, c=None):
+        """当前选中的不透明度关键帧 (clip_id, t_ms) 或 None。"""
+        with contextlib.suppress(Exception):
+            sel = getattr(self.timeline, "kf_sel", None)
+            if sel and sel.get("clip_id"):
+                if c is None or c.get("id") == sel.get("clip_id"):
+                    return sel.get("clip_id"), float(sel.get("t"))
+        return None
+
+    def _refresh_alpha_ui(self, c=None):
+        """按当前 clip + 播放头刷新滑块/菱形/提示。"""
+        if c is None:
+            c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            return
+        import video_model as _V
+        self._loading = True
+        try:
+            tl = self._alpha_playhead_in_clip()
+            kfs = _V.alpha_keyframes(c)
+            has_kf = len(kfs) >= 2
+            # 值：优先当前播放头处的采样
+            if tl is not None:
+                v = _V.alpha_at(c, tl)
+            else:
+                v = _V.alpha_at(c, None)
+            iv = max(0, min(100, int(round(float(v) * 100))))
+            with contextlib.suppress(Exception):
+                self.sld_alpha.setValue(iv)
+            with contextlib.suppress(Exception):
+                self.spin_alpha.setValue(iv)
+            # 菱形状态：当前播放头是否已有关键帧
+            at_kf = False
+            if tl is not None:
+                at_kf = _V.alpha_keyframe_at(c, tl) >= 0
+            with contextlib.suppress(Exception):
+                self.btn_alpha_kf.setIcon(
+                    FluentIcon.REMOVE if at_kf else FluentIcon.ADD)
+                self.btn_alpha_kf.setToolTip(
+                    ("删除此处的关键帧" if at_kf
+                     else "在此处添加关键帧")
+                    + "\n（%d 个关键帧）" % len(kfs))
+            # 提示文字
+            # ★ v3.11.16：若用户点了时间轴上的某个关键帧圆点（实心），
+            # 提示要**明确说正在编辑哪一帧**，而不是只列出所有帧 ——
+            # 否则「拖滑块改的是哪一帧」还是不清楚。
+            _kfsel = self._alpha_kf_sel(c)
+            msg = ""
+            if _kfsel is not None:
+                _cid2, _t2 = _kfsel
+                _kv = _V.alpha_at(c, _t2 / 1000.0)
+                # 该帧在列表里的序号（1-based），方便对着圆点数
+                _ord = ""
+                for _i, (_t, _vv) in enumerate(kfs):
+                    if abs(_t - _t2) <= 40.0:
+                        _ord = " 第 %d/%d 帧" % (_i + 1, len(kfs))
+                        break
+                msg = ("正在编辑关键帧%s：%.2fs = %.0f%%"
+                       "（改滑块即改这一帧）"
+                       % (_ord, _t2 / 1000.0, float(_kv) * 100))
+            elif has_kf:
+                ts = ", ".join("%.2fs" % (t / 1000.0) for t, _v in kfs[:6])
+                if len(kfs) > 6:
+                    ts += " …"
+                msg = "关键帧 %d 个：%s" % (len(kfs), ts)
+            elif float(c.get("alpha") or 1.0) < 0.999:
+                msg = "静态不透明度 %.0f%%" % (
+                    float(c.get("alpha") or 1.0) * 100)
+            elif _V.fade_enabled(c):
+                msg = "使用淡入/淡出（拖动滑块会覆盖）"
+            with contextlib.suppress(Exception):
+                self.alpha_kf_hint.setText(msg)
+                self.alpha_kf_hint.setVisible(bool(msg))
+            # ★ v3.11.16：选中某个关键帧时，菱形按钮变成「删除这一帧」
+            # （播放头已挪到该帧，行为天然一致），并把不透明度组标题
+            # 标成黄色提示「正在编辑某帧」，与「整体不透明度」区分开。
+            with contextlib.suppress(Exception):
+                _is_kf_mode = _kfsel is not None
+                self.alpha_group.setText(
+                    "不透明度 · 编辑关键帧" if _is_kf_mode else "不透明度")
+                self.alpha_group.setStyleSheet(
+                    "color:#f5a623;" if _is_kf_mode else "")
+        finally:
+            self._loading = False
+
+    def _apply_clip_alpha(self, v01, as_keyframe=None):
+        """把不透明度写到当前 clip。
+
+        Args:
+            v01: 0.0~1.0
+            as_keyframe: True=强制写关键帧, False=强制写静态,
+                         None=自动（有关键帧则写关键帧，否则写静态）
+        """
+        c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            return
+        import video_model as _V
+        v01 = 0.0 if v01 < 0.0 else (1.0 if v01 > 1.0 else float(v01))
+        tl = self._alpha_playhead_in_clip()
+        kfs = _V.alpha_keyframes(c)
+        use_kf = as_keyframe
+        if use_kf is None:
+            use_kf = (len(kfs) >= 2) and (tl is not None)
+        msg = ""
+        if use_kf:
+            if tl is None:
+                TOAST.toast_warn(
+                    self, "播放头不在片段内",
+                    "把播放头移到该片段上，再加关键帧。", duration=3500)
+                return
+            ok, msg = _V.set_alpha_keyframe(c, tl, v01)
+            if not ok:
+                TOAST.toast_warn(self, "关键帧失败", msg, duration=3500)
+                return
+        else:
+            if v01 >= 0.999:
+                c.pop("alpha", None)       # 100% = 无字段（老工程零 diff）
+                msg = "不透明度 100%（已清除）"
+            else:
+                c["alpha"] = round(v01, 4)
+                msg = "不透明度 %.0f%%" % (v01 * 100)
+        self.push_history()
+        self._after_edit()
+        self._refresh_alpha_ui(c)
+        TOAST.toast_ok(self, "不透明度", msg, duration=2200)
+
+    def _alpha_slider_changed(self, iv):
+        if getattr(self, "_loading", False):
+            return
+        self._apply_clip_alpha(float(iv) / 100.0)
+
+    def _alpha_spin_changed(self, iv):
+        if getattr(self, "_loading", False):
+            return
+        self._apply_clip_alpha(float(iv) / 100.0)
+
+    def _toggle_alpha_keyframe(self):
+        """点菱形：在当前播放头添加/删除关键帧。"""
+        c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            TOAST.toast_warn(self, "未选中片段", "先点时间轴上一个片段。",
+                             duration=3000)
+            return
+        import video_model as _V
+        tl = self._alpha_playhead_in_clip()
+        if tl is None:
+            TOAST.toast_warn(
+                self, "播放头不在片段内",
+                "把播放头移到该片段的时间范围内再点菱形。",
+                duration=3500)
+            return
+        # 已有关键帧 -> 删；否则用滑块当前值加
+        if _V.alpha_keyframe_at(c, tl) >= 0:
+            ok, msg = _V.remove_alpha_keyframe(c, tl)
+        else:
+            v = float(self.sld_alpha.value()) / 100.0
+            ok, msg = _V.set_alpha_keyframe(c, tl, v)
+        if not ok:
+            TOAST.toast_warn(self, "关键帧", msg, duration=3000)
+            return
+        self.push_history()
+        self._after_edit()
+        self._refresh_alpha_ui(c)
+        TOAST.toast_ok(self, "不透明度关键帧", msg, duration=2400)
+
     def _fill_clip_props(self):
         # 语音 clip 是 dialogue 投影，find_clip 摸不到 —— 单独判
         _vidx = -1
@@ -5891,6 +6285,11 @@ class VideoWorkbench(QWidget):
         except Exception:
             pass
         is_voice = _vidx >= 0
+        # ★ v3.11.9：二选一显示（工程属性 / 片段属性）
+        with __import__("contextlib").suppress(Exception):
+            _has_sel = bool(is_voice) or bool(self._sel_clip)
+            self.proj_props_host.setVisible(not _has_sel)
+            self.clip_props_host.setVisible(_has_sel)
         if is_voice:
             # 语音选中：属性面板只给「删除语音」，不显示 clip 布局组
             self.btn_del_clip.setEnabled(True)
@@ -5899,6 +6298,9 @@ class VideoWorkbench(QWidget):
             self.act_group.setVisible(False)
             self.vol_group.setVisible(False)
             self.vol_btns.setVisible(False)
+            with contextlib.suppress(Exception):
+                self.alpha_group.setVisible(False)
+                self.alpha_kf_hint.setVisible(False)
             self.sld_gain.setEnabled(False)
             self.spin_gain.setEnabled(False)
             self.clip_info.setText("语音（台词 %d）" % _vidx)
@@ -5909,11 +6311,25 @@ class VideoWorkbench(QWidget):
         tr, c = V.find_clip(self.proj, self._sel_clip) if self._sel_clip \
             else (None, None)
         on = c is not None
+        # ★ v3.11.9：以「真的找到 clip」为准切换两容器
+        #
+        # 用户要求：「点击 clip 显示 clip 属性，点空白显示整体属性」。
+        # _sel_clip 可能有残值（clip 被删了但 id 还在），所以用 on。
+        with __import__("contextlib").suppress(Exception):
+            self.proj_props_host.setVisible(not on)
+            self.clip_props_host.setVisible(on)
         for sp in (self.spin_start, self.spin_in, self.spin_dur):
             sp.setEnabled(on)
         self.btn_del_clip.setEnabled(on)
         # 布局组：有选中即显示
         self.lay_group.setVisible(on)
+        # ★ v3.11.10：不透明度组（所有有选中的 clip 都显示）
+        with contextlib.suppress(Exception):
+            self.alpha_group.setVisible(on)
+            if on:
+                self._refresh_alpha_ui(c)
+            else:
+                self.alpha_kf_hint.setVisible(False)
         # puppet 预置动作组：仅 puppet 片段显示
         is_puppet = bool(on and (c.get("source") or {}).get("kind") == "puppet")
         self.act_group.setVisible(is_puppet)
@@ -6231,6 +6647,17 @@ class VideoWorkbench(QWidget):
                 TOAST.toast_warn(self, "帧率无效", "帧率需为 1-120 的整数，请修正后再导出", duration=4000)
                 return
             path, scale, fps, workers, animate, codec = dlg.result_values()
+            # ★ v3.11.7：应用「渲染后端」选择（必须在起导出之前）
+            with contextlib.suppress(Exception):
+                _bname = dlg.l2d_backend_value()
+                self._apply_l2d_backend_choice(_bname)
+            # 持久化到联动表（v3.11.7，motion_table.set_export_default）
+            with contextlib.suppress(Exception):
+                import motion_table as _MTw
+                _okb, _msgb = _MTw.set_export_default("l2d_backend", _bname)
+                if not _okb:
+                    TOAST.toast_warn(self, "渲染后端未保存", _msgb,
+                                     duration=4000)
             # v3.8.6：并行进程数。1 = 老的单进程路径（逐位复现、排错用）；
             # >=2 = 多进程分段并行（各自独立 WebEngine，实测 4 进程 3.8x）。
             #
@@ -6250,6 +6677,49 @@ class VideoWorkbench(QWidget):
             self._start_export(path, scale, fps, workers, animate, codec,
                                time_range=dlg.export_range(),
                                with_audio=dlg.export_with_audio())
+
+    def _apply_l2d_backend_choice(self, name=None):
+        """把「渲染后端」下拉框的选择落到环境变量 + 重建渲染器。
+
+        v3.11.7。返回实际生效的后端名（"node" / "twe" / "auto"）。
+
+        ★ 为什么必须 shutdown：`l2d_renderer.shared_renderer()` 是进程级
+          单例，已创建的实例不会因为环境变量变化而重建。不关掉就一直是
+          旧后端，用户会以为切换没生效。
+        """
+        if name is None:
+            idx = 1
+            with contextlib.suppress(Exception):
+                idx = int(self.cmb_l2d_backend.currentIndex())
+            name = ("node", "twe", "auto")[max(0, min(2, idx))]
+        name = str(name or "twe")
+        with contextlib.suppress(Exception):
+            os.environ["MUPPET_L2D_BACKEND"] = name
+        # 重建
+        with contextlib.suppress(Exception):
+            import l2d_renderer as _LR1
+            _LR1.shutdown()
+            # 让模块级常量跟着变
+            _raw = name
+            if _raw in ("", "twe", "webengine", "qt", "0", "false"):
+                _LR1.L2D_BACKEND = "twe"
+            elif _raw in ("node", "gl", "native", "1", "true"):
+                _LR1.L2D_BACKEND = "node"
+            elif _raw == "auto":
+                _LR1.L2D_BACKEND = "auto"
+            _LR1._L2D_BACKEND_RAW = _raw
+            _LR1._NODE_RENDERER = None
+            _LR1._RENDERER = None
+        # pump 也要清缓存
+        with contextlib.suppress(Exception):
+            import l2d_pump as _LPM3
+            _pm3 = _LPM3.pump()
+            if _pm3._renderer is not None:
+                with contextlib.suppress(Exception):
+                    _pm3._renderer.close()
+                _pm3._renderer = None
+                _pm3._avail = None
+        return name
 
     def _start_export_parallel(self, path, scale, fps, workers, animate, *,
                                procs=2, time_range=None, with_audio=True):
@@ -6762,6 +7232,51 @@ class _ExportDialog(MessageBoxBase):
         self.cmb_procs.setCurrentIndex(_psel)
         r4b.addWidget(self.cmb_procs, 1)
         _vb.addLayout(r4b)
+        # ★ 渲染后端选择（v3.11.7）
+        #
+        # Node 后端实测比 TWE 快 2.68x（workers=4，6话 60 秒片段）：
+        #     TWE   69.12 s   230.4 ms/帧
+        #     NODE  25.81 s    86.0 ms/帧
+        # 画质 IoU 0.9990（同一模型同一帧对比）。
+        #
+        # 但 Node 依赖 gl 原生模块 + live2d.min.js 在 Node 环境运行，
+        # 部署环境未必具备，所以**默认仍保守**：读现有环境变量，
+        # 用户在这里显式选择后才覆盖。
+        r4c = QHBoxLayout()
+        r4c.addWidget(CaptionLabel("渲染后端"))
+        self.cmb_l2d_backend = ComboBox()
+        _b_opts = [
+            "Node 原生（最快，推荐）",
+            "QtWebEngine（兼容性好）",
+            "自动（优先 Node，失败回退）",
+        ]
+        self.cmb_l2d_backend.addItems(_b_opts)
+        # 当前实际后端 -> 下拉框默认值
+        _cur_b = ""
+        with contextlib.suppress(Exception):
+            import l2d_renderer as _LR0
+            _cur_b = str(getattr(_LR0, "L2D_BACKEND", "") or "")
+        _bmap = {"node": 0, "twe": 1, "auto": 2}
+        _bidx = _bmap.get(_cur_b, 2 if _cur_b == "auto" else 1)
+        # 联动表里的偏好优先
+        with contextlib.suppress(Exception):
+            _bv = _ed.get("l2d_backend")
+            if _bv in _bmap:
+                _bidx = _bmap[_bv]
+        self.cmb_l2d_backend.setCurrentIndex(_bidx)
+        r4c.addWidget(self.cmb_l2d_backend, 1)
+        _vb.addLayout(r4c)
+        self.backend_hint = CaptionLabel(
+            "Node 原生用 headless-gl 离屏渲染，实测比 QtWebEngine 快 2.68 倍"
+            "（画质 IoU 0.9990）。依赖 gl 原生模块与 live2d.min.js；"
+            "若你的机器缺少这些组件，请选 QtWebEngine。"
+            "切换后需重新开始导出才生效。",
+            self)
+        self.backend_hint.setWordWrap(True)
+        self.backend_hint.setStyleSheet("color:%s; font-size:11px;"
+                                        % TH.t("text_dim"))
+        _vb.addWidget(self.backend_hint)
+
         self.procs_hint = CaptionLabel(
             "进程数 = 同时跑几路独立渲染（每路有自己的浏览器与 GPU 上下文）。"
             "实测 4 进程比单进程快 3.8 倍；段太短时冷启动开销占比高，"
@@ -7110,6 +7625,14 @@ class _ExportDialog(MessageBoxBase):
         workers = self._workers_value()
         return (os.path.normpath(self.ed_path.text().strip()), scale, fps,
                 workers, self._animate_value(), self._encoder_value())
+
+    def l2d_backend_value(self):
+        """返回渲染后端名（"node" / "twe" / "auto"）。v3.11.7。"""
+        try:
+            idx = int(self.cmb_l2d_backend.currentIndex())
+        except Exception:
+            idx = 1
+        return ("node", "twe", "auto")[max(0, min(2, idx))]
 
     def procs_value(self):
         """v3.8.6：并行进程数（1 = 老的单进程路径）。

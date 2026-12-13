@@ -25,7 +25,7 @@
 2. [工程与存档](#2-工程与存档)
 3. [轨道与剪辑](#3-轨道与剪辑)
 4. [场景 / 幕 / 分支](#4-场景--幕--分支)
-5. [立绘与角色](#5-立绘与角色)（含 [口型 lip.*](#55-口型lip) / [语音 voice.*](#56-语音voice))
+5. [立绘与角色](#5-立绘与角色)（含 [不透明度 alpha.*](#54-不透明度alpha) / [口型 lip.*](#55-口型lip) / [语音 voice.*](#56-语音voice))
 6. [台词](#6-台词)
 7. [运镜（多段路径）](#7-运镜多段路径)
 8. [氛围光效](#8-氛围光效)
@@ -290,8 +290,8 @@
 | `choice.set` | `act`, `cid`, `prompt`, `options[]` | 设置选择点 |
 | `choice.remove` | `act`, `cid` | 删选择点 |
 | `jump.set` | `act`, `t`, `when`, `target` | 条件跳转 |
-| `jump.remove` | `act`, `t` | 删条件跳转 |
-| `var.set` | `name`, `value` | 设工程级变量 |
+| `jump.remove` | `act`, `index` | 按下标删条件跳转（**不是 `t`**） |
+| `var.set` | `name`, `default` | 声明/更新工程级变量（**不是 `value`**） |
 | `var.list` | — | 列出变量 |
 
 ---
@@ -316,17 +316,60 @@
 ```
 
 ### `figure.move`
-`id`（clip id）+ `x`/`y`/`scale` 任一。
+移动立绘。**静态定位**与**关键帧动画**两种用法，可同时给。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `clip_id` | string | **必填**，目标立绘 clip |
+| `start` | number | 时间轴起点（秒），可选 |
+| `x` / `y` | number | 0~1 相对坐标 |
+| `scale` | number | 缩放 |
+| `rot` | number | 旋转角度（度） |
+| `keyframes` | array | 布局动画关键帧（见下） |
+| `clear_keyframes` | bool | `true` = 清掉动画，回到纯静态 |
+
+**关键帧语义**（`kf[0].duration` 不参与，`kf[i].duration` = 从上一帧过渡到
+这里的**毫秒数**；段内线性插值，超出总时长保持末帧）：
+
+```json
+{"cmd": "figure.move", "args": {
+  "clip_id": "c21",
+  "keyframes": [
+    {"duration": 0,    "x": 0.32, "y": 0.70, "scale": 0.85},
+    {"duration": 2000, "x": 0.50},
+    {"duration": 1500, "y": 0.60, "scale": 1.10}
+  ]}}
+```
+
+只写给出的通道，未写的通道沿用静态值。`kf[0]` 的通道值会回填到 `layout`
+的静态字段，所以属性面板/`state.get` 看到的是动画起点。
+
+回包里的 `_anim` 给出 `keyframes` / `channels` / `total_ms`，便于校验：
+
+```json
+{"ok": true, "msg": "已移动 c21（含 3 帧布局动画，共 3.50 秒）",
+ "data": {"...layout...": "...",
+          "_anim": {"keyframes": 3, "channels": ["scale","x","y"],
+                    "total_ms": 3500.0}}}
+```
+
+> 非法 `keyframes`（非数组 / 少于 2 帧 / 没有任何 x/y/scale/rot 数值 /
+> 通道不是数字）会**被拒绝且不写工程**，回包 `ok=false` 并说明原因。
 
 ### `figure.remove`
-`id` 或 `who`（角色名）。
+`clip_id`（目标 clip id）。
 
 ### `motion.set` / `motion.play` / `expression.set`
-| 命令 | 参数 |
-|---|---|
-| `motion.set` | `who` 或 `id`, `motion` |
-| `motion.play` | `who` 或 `id`, `name` |
-| `expression.set` | `who` 或 `id`, `expression` |
+**三者都只认 `clip_id`**（不是 `id`，也不是 `who`）：
+
+| 命令 | 参数 | 说明 |
+|---|---|---|
+| `motion.set` | `clip_id`, `name` | 设动作键名，写 `clip["motion"]` |
+| `motion.play` | `clip_id`, `name` | 设动作并把播放头跳到该 clip 起点 |
+| `expression.set` | `clip_id`, `name` | 设表情键名，写 `clip["expression"]` |
+
+> ⚠️ 传 `id` 或 `who` 会报「找不到片段: 」（空串），因为代码只读
+> `args["clip_id"]`。要按角色定位请先 `figure.add` 拿回 `clip_id`。
 
 > 动作/表情键名跨角色通用（664 个 Cubism 动作共享）。
 > 传 `catalog.get` 带 `kind=motion` 可列出可用键名。
@@ -370,6 +413,111 @@
 | 参数 | 说明 |
 |---|---|
 | kind | `motion` / `expression` / `bg` / `bgm` / `model` |
+
+---
+
+## 5.4 不透明度（alpha.*）
+
+给任意 clip（立绘 / 背景 / 图片 / 视频）设不透明度。**三层**，各有独立入口：
+
+| 层 | 字段 | 效果 |
+|---|---|---|
+| **关键帧** | `clip["alpha_keyframes"]` | 逐帧变化（时间轴上有空心小圆点） |
+| **淡入淡出** | `clip["fade_in_ms"]` / `fade_out_ms` | 两端线性过渡 |
+| **静态** | `clip["alpha"]` | 整段恒定不透明度 |
+
+### ⚠ 优先级（**必读，这是最容易错的地方**）
+
+```
+关键帧(>=2帧)  >  淡入淡出  >  静态
+```
+
+`video_model.alpha_at` 是**提前返回**：有 ≥2 帧关键帧就直接插值返回，
+**根本不看** fade 和静态值。所以：
+
+- 已有关键帧时再设 `v`（静态），画面**不会有任何变化**
+  → 所以 `alpha.set v` 会**主动清掉**关键帧和 fade（否则你以为设了却没反应）
+- 已有关键帧时再设 `fade_in`，两者**数据可以共存**，但生效的仍是关键帧
+  → 回包的 `effective_source` 会告诉你当前真正生效的是哪一层
+
+### `alpha.get`
+读状态。**改之前先调它**。
+
+```json
+{"cmd": "alpha.get", "args": {"clip_id": "c21"}}
+```
+
+回包 `data`：
+
+| 字段 | 说明 |
+|---|---|
+| `keyframes` | `[{"t": 毫秒, "v": 0~1}]`，按 t 升序 |
+| `keyframe_count` | 帧数（< 2 等于静态，不生效） |
+| `static` | 静态不透明度 |
+| `fade_in_ms` / `fade_out_ms` | 淡入淡出时长 |
+| `effective_source` | **当前真正生效的层**：`keyframes` / `fade` / `static` / `none` |
+| `at_playhead` | 播放头处的采样值（播放头在片段内时才有） |
+
+### `alpha.keyframe`
+增 / 改 / 删**单个**关键帧。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `clip_id` | string | **必填** |
+| `t` | number | **clip 内相对**秒数；缺省 = 当前播放头 |
+| `v` | number | `0~1` 或 `0~100`（> 1.5 视为百分数） |
+| `remove` | bool | `true` = 删除该处的帧 |
+
+```json
+{"cmd": "alpha.keyframe", "args": {"clip_id": "c21", "t": 1.5, "v": 30}}
+{"cmd": "alpha.keyframe", "args": {"clip_id": "c21", "t": 1.5, "remove": true}}
+```
+
+> `t` 对外是「clip 内秒数」，存进数据会自动换成**毫秒**。
+> 这与 `figure.move` 的 layout keyframes 口径一致（都相对 clip 起点）。
+
+### `alpha.set`
+批量设置。**一次只能设一种**，混给会报错。
+
+| 参数 | 说明 |
+|---|---|
+| `keyframes` | `[{"t": 秒, "v": 0~1或0~100}, ...]`，**整组替换**，需 ≥ 2 帧 |
+| `v` | 静态不透明度（会清掉关键帧与 fade） |
+| `fade_in` | 毫秒；`< 16` 视为清除 |
+| `fade_out` | 毫秒；同上 |
+| `clear` | `true` = 清掉全部 alpha 设置（回到 100%） |
+
+```json
+{"cmd": "alpha.set", "args": {"clip_id": "c21", "keyframes": [
+  {"t": 0, "v": 0}, {"t": 2, "v": 100}, {"t": 5, "v": 40}]}}
+{"cmd": "alpha.set", "args": {"clip_id": "c21", "fade_in": 800, "fade_out": 800}}
+{"cmd": "alpha.set", "args": {"clip_id": "c21", "v": 55}}
+{"cmd": "alpha.set", "args": {"clip_id": "c21", "clear": true}}
+```
+
+> `fade_in` + `fade_out` 是**同一次调用**给的（它们不冲突，属于同一层）；
+> 但 `v` 不能和 `keyframes` / `fade_*` 混给。
+
+### 典型用法：让一个人物淡入
+```json
+{"cmd": "alpha.set", "args": {"clip_id": "c21", "fade_in": 1200}}
+```
+### 典型用法：整段半透明（回忆闪回效果）
+```json
+{"cmd": "alpha.set", "args": {"clip_id": "c21", "v": 45}}
+```
+### 典型用法：先淡入再变暗（组合）
+```json
+// ① 先做关键帧动画
+{"cmd": "alpha.set", "args": {"clip_id": "c21", "keyframes": [
+  {"t": 0, "v": 0}, {"t": 1, "v": 100}, {"t": 4, "v": 35}]}}
+// ② 确认生效层
+{"cmd": "alpha.get", "args": {"clip_id": "c21"}}
+//    -> effective_source 应为 "keyframes"
+```
+
+> 时间轴上有关键帧的 clip 会在底部显示小圆点：**空心**=未选中，
+> **实心**=已选中（属性面板正在编辑该帧，可以通过 UI 继续微调）。
 
 ---
 

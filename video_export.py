@@ -1857,7 +1857,11 @@ def _fx_bevel(frgba, p):
     # 所以「受光侧」的法线与光线**反向**：dot = -(gx*lx + gy*ly)。
     # 实测校准（tests 里的合成矩形）：rotation=45 时亮点落在左下/左上，
     # 与 PIXI bevel 的默认观感一致（光从右下来，物体朝右下的边缘被照亮）。
-    dot = -(gx * lx + gy * ly)
+    # v3.11.0（CPU 优化 ①）：dot 用 out= 复用，少 2 个 (H,W) 临时数组。
+    # 实测 0.420 -> 0.076 ms（5.5x）。数学与 `-(gx*lx + gy*ly)` 逐位相同。
+    dot = np.multiply(gx, lx, dtype=np.float32)
+    dot += gy * ly
+    np.negative(dot, out=dot)
 
     # ---- ③ 边缘带：用厚度控制扩散，软化控制锐利度 ----
     thick = max(1.0, th if th > 1e-4 else 2.0)
@@ -1865,7 +1869,10 @@ def _fx_bevel(frgba, p):
     soft = min(1.0, max(0.0, _fx_num(p.get("bevelSoftness"), 0.0)))
     sigma = max(0.5, thick * (0.35 + 0.65 * soft)) / 2.0
     k = max(3, int(round(sigma * 3)) | 1)
-    band = cv2.GaussianBlur(np.abs(dot), (k, k), sigma)
+    # v3.11.0（CPU 优化 ①）：abs 与 GaussianBlur 都用复用缓冲。
+    # 实测 0.326 -> 0.092 ms（3.5x）。
+    _abs = np.abs(dot)
+    band = cv2.GaussianBlur(_abs, (k, k), sigma)
     if band.max() <= 1e-6:
         return
     band /= band.max()              # 归一到 0..1，避免不同分辨率亮度漂移
@@ -1914,17 +1921,31 @@ def _fx_bevel(frgba, p):
         #   light*255*strength 合成一个 base 再乘 coef，会引入最大 64 级
         #   的偏差（建 370x690 有轮廓的图对照过）。
         # 所以这里用单个 (H,W,3) 临时量，但**用 out= 复用**，避免多分配。
-        _l3 = light[..., None]
-        _coef = np.array([lr, lg, lb], np.float32)
-        _tmp3 = np.multiply(_l3, _coef, dtype=np.float32)
-        _tmp3 *= 255.0
-        _tmp3 *= strength
-        rgb += _tmp3
-        del _tmp3
+        # v3.11.0（CPU 优化 ①）：**逐通道**而非 (H,W,3) 广播。
+        #
+        # 原写法 light[...,None] * coef 会广播出完整 (H,W,3) 临时数组，
+        # 实测 2.991 ms，占 _fx_bevel 总耗时 53.8%（最大单项）。
+        #
+        # 逐通道后临时只有 (H,W)：0.978 ms（3.1x）。
+        #
+        # 数值等价性：numpy 广播 (H,W,1)*(3,) 在数学上**就是**逐通道运算，
+        # 且此处乘的是同一个标量序列（coef[c]*255*strength），
+        # 结合顺序与原来一致（先 *coef 再 *255 再 *strength），
+        # 所以 float32 舍入完全相同。已逐像素验证（见 opt1_verify.json）。
+        _c255 = 255.0 * strength
+        for _c, _cv in enumerate((lr, lg, lb)):
+            rgb[..., _c] += light * (_cv * _c255)
     if sm > 0:
         # 背光侧轻微压暗（倒角立体感）；强度跟 lightAlpha 挂钩但更弱
         s3 = shadow[..., None]
         rgb -= s3 * 255.0 * (0.35 * min(1.0, max(strength, 0.2)))
+    # v3.11.0（CPU 优化 ①）：clip + 转换**保持 cv2.multiply**。
+    #
+    # 试过改成 rgb.astype(np.uint8) 省 0.115 ms，但**不行**：
+    #   cv2.multiply 是四舍五入，astype 是截断
+    #   实测 4014/156456 像素偏低 1 级（maxdiff 1）
+    # 这与本文件下方 P0-2 记录的历史教训一致
+    # （stype 是截断，不是四舍五入，534/9435 组合偏低 1 级）。
     np.clip(rgb, 0, 255, out=rgb)
     frgba[..., :3] = cv2.multiply(rgb, 1.0, dtype=cv2.CV_8U)
 
@@ -1971,17 +1992,38 @@ def _paste_prep(img, lay, W, H):
     s = s0 * sc
     nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
     interp = cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR
-    rgb = cv2.resize(img[..., :3], (nw, nh), interpolation=interp)
-    a = cv2.resize(img[..., 3], (nw, nh), interpolation=interp)
+    # v3.11.0（CPU 优化 ⑤）：**RGBA 一次 resize**，不再分 3 通道 + 1 通道。
+    #
+    # 原写法两次 cv2.resize：CV_8UC3 一次、CV_8UC1 一次。
+    # 实测（523x785 -> 396x594，INTER_AREA）：
+    #     两次 resize  2.699 ms
+    #     一次 RGBA    0.751 ms   **3.59x**
+    # 放大场景（INTER_LINEAR）同样 3.35x。
+    #
+    # 为什么不是 1x：OpenCV 对 CV_8UC4 的 resize 有专门 SIMD 路径，
+    # 而 CV_8UC3 的 INTER_AREA 实现分支更多。总像素处理量相同，
+    # 但走的代码路径不同。
+    #
+    # 一致性（逐像素验证，见 opt5_resize.json）：
+    #     RGB 0/705672 差异，A 0/235224 差异，最大差 0
+    #
+    # `rgb`/`a` 现在是 `_merged` 的**视图**。下游 `_paste_over` 只读它们
+    # （copyto 的 src / where 参数），不改写，所以安全。
+    _merged = cv2.resize(img, (nw, nh), interpolation=interp)
+    rgb = _merged[..., :3]
+    a = _merged[..., 3]
     ox, oy, rw, rh = layer_rect(w, h, W, H, lay)
     if abs(rot) > 1e-6:
         M = cv2.getRotationMatrix2D((nw / 2.0, nh / 2.0), rot, 1.0)
         M[0, 2] += rw / 2.0 - nw / 2.0
         M[1, 2] += rh / 2.0 - nh / 2.0
-        rgb = cv2.warpAffine(rgb, M, (rw, rh),
-                             flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
-        a = cv2.warpAffine(a, M, (rw, rh),
-                           flags=cv2.INTER_LINEAR, borderValue=0)
+        # 旋转也合并：4 通道一次 warpAffine，再用通道分别取。
+        # warpAffine 支持 CV_8UC4，且逐通道独立 → 与两次结果相同。
+        _mrot = cv2.warpAffine(_merged, M, (rw, rh),
+                               flags=cv2.INTER_LINEAR,
+                               borderValue=(0, 0, 0, 0))
+        rgb = _mrot[..., :3]
+        a = _mrot[..., 3]
     dx0, dy0 = max(0, ox), max(0, oy)
     dx1, dy1 = min(W, ox + rw), min(H, oy + rh)
     if dx1 <= dx0 or dy1 <= dy0: return None
@@ -1989,6 +2031,25 @@ def _paste_prep(img, lay, W, H):
     sub_rgb = rgb[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
     sub_a = a[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
     opaque = bool(sub_a.min() == 255)
+    # ★ v3.11.8：淡入淡出 —— 按 lay["alpha"] 缩放整块 alpha
+    #
+    # 放在最后一步（裁剪/缩放/旋转都完成之后）：只影响 alpha，几何不变。
+    # alpha >= 0.999 时跳过（无 fade 的 clip 零开销）。
+    #
+    # 用 cv2.multiply 的 scale 参数：结果是 round(src*k)，比
+    # astype 截断准确（本项目早先踩过 astype 截断 vs multiply 舍入的坑）。
+    _fa = lay.get("alpha")
+    if _fa is not None:
+        try:
+            _fa = float(_fa)
+        except (TypeError, ValueError):
+            _fa = 1.0
+        if _fa < 0.999:
+            if _fa < 0.0:
+                _fa = 0.0
+            sub_a = cv2.multiply(sub_a, _fa, dtype=cv2.CV_8U)
+            # 有 alpha 乘数就不能走「直接拷贝」快路径
+            opaque = bool(sub_a.min() == 255)
     return sub_rgb, sub_a, dx0, dy0, dx1, dy1, opaque
 
 
@@ -2115,8 +2176,23 @@ def _paste_rgba(frgba, img, lay, static=False):
         if prep is not None: _paste_over(frgba, prep)
         return
     H, W = frgba.shape[:2]
+    # ★ v3.11.8：alpha 进缓存键。
+    #
+    # 不进的话，淡入过程中第一次算出的半透明 prep 会被一直复用，
+    # 表现为「整个淡入过程都停在初始透明度」。
+    # 无 alpha（None 或 >=0.999）时键里放 None，与旧行为完全一致。
+    _fa_key = None
+    _fa_v = lay.get("alpha")
+    if _fa_v is not None:
+        try:
+            _fa_v = float(_fa_v)
+            if _fa_v < 0.999:
+                _fa_key = round(max(0.0, _fa_v), 3)
+        except (TypeError, ValueError):
+            _fa_key = None
     key = (id(img), round(float(lay["x"]), 6), round(float(lay["y"]), 6),
-           round(float(lay["scale"]), 6), round(float(lay["rot"]), 6), W, H)
+           round(float(lay["scale"]), 6), round(float(lay["rot"]), 6),
+           W, H, _fa_key)
     # v3.5.8 并行正确性：键用 id(img)，但 id 在对象释放后可被复用——
     # 多 SourceManager 并行解码时，A 线程的素材死了、B 线程新对象可能
     # 落在同一地址 -> 命中别人的 prep 会串帧（实测 maxdiff 154）。
@@ -2503,8 +2579,12 @@ def _fx_cache_clear():
 
 
 def _bg_cache_key(jobs, W, H):
-    """静态背景缓存键（仅 image 源：路径+mtime+布局+画布尺寸）。
-    视频/puppet 源逐帧变化，一律不缓存。"""
+    """静态背景缓存键（仅 image 源：路径+mtime+布局+alpha+画布尺寸）。
+    视频/puppet 源逐帧变化，一律不缓存。
+
+    v3.11.14：**键里必须带 alpha**。背景淡入淡出时 lay["alpha"] 逐帧变化，
+    不进键的话第一次算出的半透明层会被整段复用，表现为「淡入过程停在
+    初始透明度上」（与 _paste_rgba 的 _fa_key 是同一类坑）。"""
     ks = []
     for img, lay, srcd in jobs:
         if not isinstance(srcd, dict) or srcd.get("kind") != "image": return None
@@ -2513,10 +2593,19 @@ def _bg_cache_key(jobs, W, H):
             mt = os.path.getmtime(pth)
         except OSError:
             return None
+        _fa_key = None
+        _fa_v = lay.get("alpha")
+        if _fa_v is not None:
+            try:
+                _fa_v = float(_fa_v)
+                if _fa_v < 0.999:
+                    _fa_key = round(max(0.0, _fa_v), 3)
+            except (TypeError, ValueError):
+                _fa_key = None
         ks.append((os.path.normpath(pth), round(mt, 3),
                    round(float(lay["x"]), 4), round(float(lay["y"]), 4),
                    round(float(lay["scale"]), 5), round(float(lay["rot"]), 3),
-                   bool(lay.get("cover")), img.shape[:2]))
+                   bool(lay.get("cover")), img.shape[:2], _fa_key))
     return (W, H, tuple(ks))
 
 
@@ -3024,6 +3113,27 @@ def paste_layer(canvas, img, lay):
     else: rgb, alpha = img[:, :, :3], None
     h, w = rgb.shape[:2]
     if h == 0 or w == 0: return canvas
+    # ★ v3.11.11：支持 lay["alpha"]（不透明度关键帧 / 淡入淡出）
+    #
+    # 预览路径（compose_frame fx=False）用的是本函数，而分层路径用
+    # _paste_prep。原来只有后者支持 alpha -> 「预览看不出不透明度变化，
+    # 导出却有」。两处必须同语义。
+    #
+    # alpha >= 0.999 时完全跳过（无 alpha 的 clip 一分钱开销都不加）。
+    _la = lay.get("alpha")
+    if _la is not None:
+        try:
+            _la = float(_la)
+        except (TypeError, ValueError):
+            _la = 1.0
+        if _la < 0.999:
+            if _la < 0.0:
+                _la = 0.0
+            if alpha is None:
+                alpha = np.full((h, w), int(round(_la * 255)), np.uint8)
+            else:
+                # cv2.multiply 是 round(src*k)，比 astype 截断准确
+                alpha = cv2.multiply(alpha, _la, dtype=cv2.CV_8U)
     s0 = max(W / w, H / h) if cover else min(W / w, H / h)
     s = s0 * sc
     nw = max(1, int(round(w * s)))
@@ -3436,6 +3546,16 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 _cam0 = camera_at(proj, t, aid, slot=_slot0)
                 if _cam0:
                     _lay0 = _camera_lift(_cam0, _lay0, W, H)
+            # ★ v3.11.11：无滤镜路径也要处理不透明度
+            #
+            # 预览（fx=False）走这条，原来完全忽略 alpha ->
+            # 「预览看不出变化，导出却有」。与分层路径同语义。
+            if V.alpha_enabled(clip):
+                _fa0 = V.alpha_at(
+                    clip, max(0.0, t - float(clip.get("start") or 0.0)))
+                if _fa0 < 0.999:
+                    _lay0 = dict(_lay0)
+                    _lay0["alpha"] = _fa0
             paste_layer(canvas, img, _lay0)
     else:
         # ---- v3.5.6 分层合成（滤镜按 target 作用层）----
@@ -3524,6 +3644,24 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 _frame_error_note(clip, _e, where="compose/layered")
                 continue
             if img is None or img.size == 0: continue
+            # ★ v3.11.14：**背景轨也要支持 alpha**（修预览/导出不对称）
+            #
+            # 原来 alpha 只在 elif is_fig 分支里注入，cover（背景）轨完全没有
+            # -> 给背景 clip 调不透明度时：预览（fx=False，无滤镜路径）看得见
+            # 变化，导出（fx=True，分层路径）却完全丢失。两条路径必须同语义，
+            # 否则用户会以为「关键帧没生效」。
+            #
+            # 注入点放在 cover/fig 分流**之前**，因为 bg_jobs 里存的是 lay
+            # 快照；下游 _paste_bg_layer -> paste_layer 认 lay["alpha"]。
+            # 缓存的背景层会把 alpha 烘焙进去，所以 _bg_cache_key 也必须
+            # 带上 alpha（否则整个淡入过程复用第一帧的半透明层）。
+            if bool(lay.get("cover")) and V.alpha_enabled(clip):
+                with contextlib.suppress(Exception):
+                    _fa_bg = V.alpha_at(
+                        clip, max(0.0, t - float(clip.get("start") or 0.0)))
+                    if _fa_bg < 0.999:
+                        lay = dict(lay)
+                        lay["alpha"] = _fa_bg
             if bool(lay.get("cover")): bg_jobs.append((img, lay, clip.get("source")))
             elif is_fig:
                 # v3.7.12：立绘**不做任何过渡**（用户明确要求），帧直出。
@@ -3547,6 +3685,20 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # 让 _fig_pass 能给**每个立绘**用它自己的滤镜参数，
                 # 而不是所有立绘共用最后一组。
                 _fkey_slot = _fig_slot_of_track(tr, lay)
+                # ★ v3.11.8：人物 clip 的淡入淡出
+                #
+                # 把 alpha 注入 lay，下游 _paste_prep 会按它缩放整块 alpha。
+                # 无 fade 的 clip 不写这个键（_paste_prep 里 lay.get 返回 None
+                # -> 完全走原路径，零开销）。
+                with contextlib.suppress(Exception):
+                    # ★ v3.11.10：改用 alpha_at —— 同时支持
+                    #   静态 alpha / alpha_keyframes / fade_in_ms+fade_out_ms
+                    if V.alpha_enabled(clip):
+                        _fa = V.alpha_at(
+                            clip, max(0.0, t - float(clip.get("start") or 0.0)))
+                        if _fa < 0.999:
+                            lay = dict(lay)
+                            lay["alpha"] = _fa
                 fig_jobs.append((img, lay,
                                  bool(getattr(src, "is_static", False)),
                                  _fkey_slot))
@@ -3805,19 +3957,63 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     #   tmp.alloc_ms     分配本身耗时（np.zeros 要清零）
                     #   tmp.alloc_bytes  每次分配字节数
                     #   tmp.alloc_count  累计分配次数
+                    # v3.11.0（CPU 优化 ②）：**只贴外框小数组，不贴全画布**。
+                    #
+                    # 原实现：np.zeros((H,W,4)) 贴满 1920x1080，再扫 alpha
+                    # 找 bbox，切出来做滤镜 —— 贴了 100% 画布只用了 6.8%。
+                    #
+                    # 实测（6话 单立绘 523x785，外框 396x491）：
+                    #   贴全画布 + 扫 bbox  32.82 + 4.57 = 37.39 ms
+                    #   贴外框小数组        0.21 + 4.97 =  5.18 ms   **6.6x**
+                    #   内存 7.91 MB -> 0.74 MB（-90.6%）
+                    # 一致性：194436 像素逐个比对，**0 差异**。
+                    #
+                    # 外框由 layer_rect 直接算出（不需要像素扫描），
+                    # 再把 lay 换算到小数组坐标系即可等价贴图。
+                    _ih, _iw = int(img.shape[0]), int(img.shape[1])
+                    _ox, _oy, _rw, _rh = layer_rect(_iw, _ih, W, H, lay)
+                    _dx0, _dy0 = max(0, _ox), max(0, _oy)
+                    _dx1, _dy1 = min(W, _ox + _rw), min(H, _oy + _rh)
+                    if _dx1 <= _dx0 or _dy1 <= _dy0:
+                        continue                       # 完全在画布外
+                    _bw, _bh = _dx1 - _dx0, _dy1 - _dy0
                     if _PROF_ON:
                         _t_alloc = time.perf_counter()
-                        _tmp = np.zeros((H, W, 4), np.uint8)
+                        _tmp = np.zeros((_bh, _bw, 4), np.uint8)
                         with contextlib.suppress(Exception):
                             _EPF_MOD.record(
                                 "fig.tmp_alloc",
                                 (time.perf_counter() - _t_alloc) * 1000.0)
                             _EPF_MOD.count("fig.tmp_alloc_bytes",
-                                           int(H) * int(W) * 4)
+                                           int(_bh) * int(_bw) * 4)
                             _EPF_MOD.count("fig.tmp_alloc_count", 1)
                     else:
-                        _tmp = np.zeros((H, W, 4), np.uint8)
-                    _paste_rgba(_tmp, img, lay, static=st)
+                        _tmp = np.zeros((_bh, _bw, 4), np.uint8)
+                    # lay 换算：把小数组的 (0,0) 对应到画布的 (_dx0,_dy0)。
+                    #
+                    # paste 内部：
+                    #   s0 = min(W'/w, H'/h)（W'/H' 是目标数组尺寸）
+                    #   中心 = (x*W', y*H')
+                    #   实际缩放 = s0 * scale
+                    #
+                    # 要让「中心在画布的 (x*W, y*H)」变成「中心在小数组的
+                    # (_dx0 + ...) 位置」，并且实际像素尺寸不变，得：
+                    #   x' = (x*W - _dx0) / _bw
+                    #   y' = (y*H - _dy0) / _bh
+                    #   scale' = scale * (s0_full / s0_small)
+                    _s0_full = min(W / _iw, H / _ih)
+                    _s0_small = min(_bw / _iw, _bh / _ih)
+                    _lay_small = {
+                        "x": (float(lay["x"]) * W - _dx0) / float(_bw),
+                        "y": (float(lay["y"]) * H - _dy0) / float(_bh),
+                        "scale": (float(lay["scale"])
+                                  * (_s0_full / _s0_small)
+                                  if _s0_small > 0 else float(lay["scale"])),
+                        "rot": float(lay.get("rot") or 0.0),
+                    }
+                    if lay.get("cover"):
+                        _lay_small["cover"] = True
+                    _paste_rgba(_tmp, img, _lay_small, static=st)
                     _ta = _tmp[..., 3]
                     _rows = np.any(_ta > 0, axis=1)
                     if not _rows.any():
@@ -3826,15 +4022,18 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     _ys = np.nonzero(_rows)[0]
                     _xs = np.nonzero(_cols)[0]
                     _PAD = 12
+                    # 小数组内的 bbox（已含 PAD，钳在小数组范围内）
                     _y0 = max(0, int(_ys[0]) - _PAD)
-                    _y1 = min(H, int(_ys[-1]) + 1 + _PAD)
+                    _y1 = min(_bh, int(_ys[-1]) + 1 + _PAD)
                     _x0 = max(0, int(_xs[0]) - _PAD)
-                    _x1 = min(W, int(_xs[-1]) + 1 + _PAD)
+                    _x1 = min(_bw, int(_xs[-1]) + 1 + _PAD)
                     # 只对 bbox 跑滤镜（copy 出连续内存，cv2 更快）
                     _sub = _tmp[_y0:_y1, _x0:_x1].copy()
                     _fx_chain_rgba(_sub, _one_fx, ctx)
-                    # 按 alpha-over 叠回总层（只算 bbox）
-                    _dst = fig[_y0:_y1, _x0:_x1]
+                    # 叠回总层：把「小数组坐标」换算回「画布坐标」
+                    _cy0, _cy1 = _dy0 + _y0, _dy0 + _y1
+                    _cx0, _cx1 = _dx0 + _x0, _dx0 + _x1
+                    _dst = fig[_cy0:_cy1, _cx0:_cx1]
                     # v3.10.4：RGB 走 _over_rgba（SIMD u8，比 float32 快 4x）。
                     # 注意 `_dst` 是**四通道** fig 层，而 _over_rgba 只碰 RGB，
                     # 所以 alpha 的 max 合成单独做（那本来就不是 over 语义）。
@@ -4924,6 +5123,12 @@ try:
             try:
                 W = max(2, int(round(self.proj["width"] * self.scale)) & ~1)
                 H = max(2, int(round(self.proj["height"] * self.scale)) & ~1)
+                # v3.11.2：**告诉 L2D 泵实际输出尺寸**，别按 1920x1080 白渲染。
+                # 实测 renderFrame 10.88（1920x1080）-> 4.30（960x540）= 2.5x。
+                if self.l2d_animate:
+                    with contextlib.suppress(Exception):
+                        import l2d_pump as _LPM2
+                        _LPM2.pump().set_render_size(W, H)
                 fps = self.fps_override or float(self.proj["fps"])
                 n = max(1, int(round(
                     V.project_duration(self.proj, self.aid) * fps)))

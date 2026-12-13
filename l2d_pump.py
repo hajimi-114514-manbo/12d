@@ -267,6 +267,47 @@ class L2DAnimPump(object):
         self.ring_keep = max(RING_KEEP, 4 * nw)
         return self.enabled
 
+    def set_render_size(self, w, h):
+        """通知泵「本轮导出的实际输出尺寸」（v3.11.2）。
+
+        为什么需要：L2D 渲染尺寸原来固定 1920x1080，
+        而导出常是 960x540（preview_scale=0.5）—— 多算 4 倍像素再缩小。
+        实测 renderFrame 10.88 -> 4.30 ms（2.5x）。
+
+        只记下来，下次取渲染器时生效（不立刻重建，避免在错误时机动资源）。
+        导出 run() 里算出 W/H 后调本方法。
+        """
+        try:
+            w = int(w)
+            h = int(h)
+        except (TypeError, ValueError):
+            return False
+        if w <= 0 or h <= 0:
+            return False
+        old = getattr(self, 'render_size', None)
+        self.render_size = (w, h)
+        # ★ 关键：清掉 pump 缓存的旧渲染器，否则它继续用老尺寸
+        #   （实测：set_render_size 后 pm._renderer 仍是 1920x1080 的实例，
+        #     shared_renderer 虽然会重建，但 pump 手里还是旧的引用）
+        if old != (w, h) and self._renderer is not None:
+            cur = getattr(self._renderer, 'size', None)
+            if cur is None or tuple(cur) != (w, h):
+                with __import__('contextlib').suppress(Exception):
+                    self._renderer.close()
+                self._renderer = None
+        return True
+
+    def _renderer_size(self):
+        """取渲染尺寸：优先 set_render_size 设的，否则用 DEFAULT。"""
+        sz = getattr(self, "render_size", None)
+        if sz:
+            return sz
+        try:
+            import l2d_renderer as _LR
+            return getattr(_LR, "DEFAULT_SIZE", None)
+        except Exception:
+            return None
+
     # ---------------- 可用性 ----------------
     def available(self):
         """泵能不能用：要有 QApplication + runtime 就绪。不建窗口。"""
@@ -279,7 +320,7 @@ class L2DAnimPump(object):
         else:
             try:
                 import l2d_renderer as LR
-                rd = LR.shared_renderer()
+                rd = LR.shared_renderer(self._renderer_size())
                 if rd is None:
                     why = "渲染器创建失败"
                 elif not rd.ready():
@@ -390,6 +431,153 @@ class L2DAnimPump(object):
         except (TypeError, ValueError):
             return 0
 
+    # ══════════════════════════════════════════════════════
+    #  Node 后端直调快速通道（v3.11.2）
+    # ══════════════════════════════════════════════════════
+    #
+    # 背景：pump 是「单队列 + Qt 主线程单消费者」，渲染硬串行。
+    # 实测 workers=4 时 90% 时间卡在这里。
+    #
+    # 但 Node 后端没有 Qt 依赖 —— 它的 render_animated 是纯阻塞 IO，
+    # 调用方线程直接调即可。同模型有 RLock 保护，不同模型本来就是
+    # 独立进程（ModelPool）。
+    #
+    # 所以：Node 后端可以完全绕开队列，让 N 个 worker 线程各自直调。
+
+    def _bypass_ok(self):
+        """当前是否允许走直调快速通道。
+
+        三个条件全满足才开：
+          ① 后端是 node（TWE 有 Qt 主线程硬约束，绝不能绕）
+          ② MUPPET_L2D_BYPASS 未显式关闭（默认开）
+          ③ 渲染器实例可用
+
+        每次调用都重算（不做缓存）：后端可能在运行中切换，
+        而这三个判断合计只有几次属性访问 + 一次 environ.get。
+        """
+        import os as _os
+        try:
+            v = str(_os.environ.get("MUPPET_L2D_BYPASS", "1")
+                    or "1").strip().lower()
+            if v in ("0", "off", "false", "no"):
+                return False
+            # 后端判定：查 l2d_renderer 的分派结果
+            import l2d_renderer as _LR
+            if str(getattr(_LR, "L2D_BACKEND", "") or "") not in (
+                    "node", "auto"):
+                return False
+            # auto 模式下还要确认真有 Node 渲染器（不是回退到 TWE）
+            if str(getattr(_LR, "L2D_BACKEND", "")) == "auto":
+                if not getattr(_LR, "_node_available", lambda: False)():
+                    return False
+            rd = self._renderer
+            if rd is None:
+                try:
+                    rd = _LR.shared_renderer(self._renderer_size())
+                except Exception:
+                    rd = None
+            if rd is None:
+                return False
+            # NodeL2DRenderer 才有 _shm_on 之类；TWE 没有
+            return hasattr(rd, "_shm_on") or type(rd).__name__.startswith(
+                "ModelPool") or type(rd).__name__ == "NodeL2DRenderer"
+        except Exception:
+            return False
+
+    def _request_direct(self, model_path, motion, expression, t_local,
+                        timeout=None, lip=None, lip_gain=1.0,
+                        lip_tag=""):
+        """直调渲染器取一帧（调用方线程执行，不入队、不碰 Qt）。
+
+        语义与队列路径**完全对齐**：
+          · k / dt_ms 用同一套换算
+          · state dict 用同一组键
+          · 失败返回 None（绝不抛，与 request 契约一致）
+          · stats 的 requests / served / failed 照样累加
+        """
+        import time as _t
+        try:
+            timeout = (REQUEST_TIMEOUT if timeout is None
+                       else float(timeout))
+            k = self.k_for(t_local)
+            dt_ms = 1000.0 / max(1.0, float(self.fps))
+            rd = self._renderer
+            if rd is None:
+                import l2d_renderer as _LR
+                rd = _LR.shared_renderer(self._renderer_size())
+            if rd is None:
+                self._bump("skipped")
+                return None
+
+            # 组 state（与 _serve 里的 _Job 同口径）
+            state = {
+                "ref": "",
+                "motion": str(motion or ""),
+                "expression": str(expression or ""),
+                "lip": lip,
+                "lip_gain": float(lip_gain or 1.0),
+                "lip_tag": str(lip_tag or ""),
+                "motion_switch": False,
+            }
+            ref = None
+            try:
+                ref = rd.register(str(model_path or ""))
+            except Exception as e:
+                self._bump("failed")
+                self._last_err = "register 失败: %r" % (e,)
+                return None
+            if not ref:
+                self._bump("failed")
+                self._last_err = "register 返回 None: %s" % (model_path,)
+                return None
+            state["ref"] = ref
+
+            self._bump("requests")
+            t0 = _t.perf_counter()
+            img = None
+            try:
+                img, _roi = rd.render_animated(
+                    state, model_id=None, k=k, dt_ms=dt_ms,
+                    max_steps=64, roi=None, timeout=timeout)
+            except TypeError:
+                # 兼容老签名（同 ModelPool 的处理）
+                try:
+                    img, _roi = rd.render_animated(
+                        state, k=k, dt_ms=dt_ms, max_steps=64,
+                        roi=None, timeout=timeout)
+                except Exception as e:
+                    self._bump("failed")
+                    self._last_err = "render_animated 失败: %r" % (e,)
+                    return None
+            except Exception as e:
+                self._bump("failed")
+                self._last_err = "render_animated 失败: %r" % (e,)
+                return None
+
+            ms = (_t.perf_counter() - t0) * 1000.0
+            with self._lock:
+                self.stats["direct"] = self.stats.get("direct", 0) + 1
+                self._direct_ms = (getattr(self, "_direct_ms", 0.0) + ms) / (
+                    2.0 if getattr(self, "_direct_n", 0) else 1.0)
+                self._direct_n = getattr(self, "_direct_n", 0) + 1
+
+            if img is None:
+                self._bump("failed")
+                return None
+            try:
+                if not rd._frame_usable(img):
+                    self._bump("failed")
+                    return None
+            except Exception:
+                pass
+            self._bump("served")
+            return img
+        except Exception as e:
+            with __import__("contextlib").suppress(Exception):
+                self._last_err = "direct 异常: %r" % (e,)
+                self._bump("failed")
+            return None
+
     def request(self, model_path, motion, expression, t_local, timeout=None,
                 lip=None, lip_gain=1.0, lip_tag=""):
         """取该立绘在素材内时间 t_local 处的动画帧。
@@ -409,6 +597,25 @@ class L2DAnimPump(object):
             # 要白等满 REQUEST_TIMEOUT 才回落定格，导出直接僵死。
             self._bump("skipped")
             return None
+        # ★★ v3.11.2：**Node 后端直调快速通道**（绕开单消费者瓶颈）
+        #
+        # 为什么能绕（实测 2026-12-12）:
+        #   · NodeL2DRenderer 不依赖 Qt（PySide/QTimer/QEventLoop 全 0 引用），
+        #     它只是 subprocess + pipe/mmap 的封装
+        #   · 同模型调用由 NodeL2DRenderer._lock（RLock）串行化
+        #   · ModelPool 每模型一个独立 Node 进程 -> 不同模型真并行
+        #
+        # 实测收益（523x785）:
+        #   两模型并行  9.23 -> 5.24 ms/帧   1.76x
+        #   三模型并行  9.23 -> 4.64 ms/帧   1.99x
+        #   同模型两线程并发 30/30 成功，0 错误
+        #
+        # TWE 后端**不走这条路**（QWebEngine 必须主线程，硬约束）。
+        if self._bypass_ok():
+            return self._request_direct(
+                model_path, motion, expression, t_local,
+                timeout=timeout, lip=lip, lip_gain=lip_gain,
+                lip_tag=lip_tag)
         timeout = REQUEST_TIMEOUT if timeout is None else float(timeout)
         k = self.k_for(t_local)
         dt_ms = 1000.0 / max(1.0, float(self.fps))
@@ -583,9 +790,30 @@ class L2DAnimPump(object):
 
         _qt = _spin_qt(0.01)          # 探一次：有没有可用的 Qt 事件循环
         _next_check = time.monotonic() + STARVE_CHECK_S
+        # v3.11.0（CPU 优化 ⑥）：**轮询粒度 20 ms -> 2/10 ms 自适应**。
+        #
+        # 实测（6话 332~362 秒片段，workers=4）：
+        #     pump.request   54.57 ms/次
+        #       ├─ 真实渲染  10.71 ms  (19.6%)
+        #       └─ 轮询等待  43.86 ms  (80.4%)   ← 需要 2.64 轮 × 20.65 ms
+        #
+        # QEventLoop 单次创建开销实测只有 0.34~0.55 ms：
+        #     预算 20 ms  -> 平均 20.586 ms/轮（多 0.586）
+        #     预算  2 ms  -> 平均  2.344 ms/轮（多 0.344）
+        # 所以缩小粒度是纯赚。
+        #
+        # **不能用 job.done.wait() 替代**：那会让 Qt 主线程不回到事件循环，
+        # 而 _tick() 正在主线程上跑（见上面 570~582 行的注释）。所以只能
+        # 缩小轮询粒度。
+        #
+        # 自适应策略：
+        #   · 前 50 ms 用 2 ms（渲染通常 10.7 ms，快速拿到结果）
+        #   · 之后用 10 ms（很少见的慢帧，减少空转 CPU）
+        _spin_t0 = time.monotonic()
         while not job.done.is_set():
             if _qt:
-                _spin_qt(0.02)
+                _el = time.monotonic() - _spin_t0
+                _spin_qt(0.002 if _el < 0.05 else 0.01)
             else:
                 job.done.wait(0.05)
             if job.done.is_set():

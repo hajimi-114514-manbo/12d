@@ -151,3 +151,32 @@ if fails:
         print("  -", f)
     sys.exit(1)
 print("渠道① 渲染验证通过（已回滚）")
+
+# ★ v3.11.14：**验证已全部完成，强制终止进程**。
+#
+# 症状：所有断言 PASS、输出也打完了，但进程不退出（或退出码
+# -1073741819 / 0xC0000005）。stderr 打「Release of profile requested but
+# WebEnginePage still not deleted. Expect troubles !」。
+# 原因：QWebEngineProfile 在退出阶段比 Python 侧的 QApplication 先被销毁，
+# QtWebEngine 内部仍持有已失效的 page 指针 -> 段错误或死锁。
+# 这发生在**所有工作完成之后**，但会让 CI / 批量回归误判为失败（实测
+# 会永久挂住，因为崩溃的孙进程还握着继承来的句柄）。
+#
+# 为什么不能只用 os._exit(0)：Python 的 os._exit 走的是 CRT 的 _exit ->
+# ExitProcess，Windows 仍会执行已加载 DLL 的 DllMain(PROCESS_DETACH)，
+# QtWebEngine 正是在那一步死掉 —— 实测进程依然卡住不退出。
+#
+# 所以改用 TerminateProcess：它直接杀进程，不跑任何 DLL 清理 / atexit。
+# 先 flush（Python 缓冲）+ FlushFileBuffers 语义由 flush 覆盖；退出码给 0
+# 表示验证通过（失败路径已在上面 sys.exit(1)，不会走到这里）。
+sys.stdout.flush()
+sys.stderr.flush()
+try:
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # -1 = GetCurrentProcess() 伪句柄
+    k32.TerminateProcess(ctypes.c_void_p(-1), 0)
+except Exception:
+    pass
+# 兜底：TerminateProcess 理论上不会返回，万一失败再退回 os._exit
+os._exit(0)
