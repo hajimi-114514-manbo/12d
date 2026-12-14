@@ -1804,6 +1804,60 @@ def _fx_chain(rgb, p, ctx):
     np.clip(rgb, 0, 255, out=rgb)
 
 
+def _clip_filter_params(clip):
+    """取 clip 的滤镜参数（`clip["filter"]`），没有则 None。
+
+    v3.11.1 新增。为什么需要单独一个函数：`_sanitize_filter` 在
+    video_model 里管「写进工程时的校验」，而导出端要的是「快速取出、
+    没有就零开销」。这里只做类型判断，不重复校验（数据已在写入时校验过）。
+    """
+    try:
+        f = (clip or {}).get("filter")
+        if isinstance(f, dict) and f:
+            return f
+    except Exception:
+        pass
+    return None
+
+
+def _clip_fx_applier(clip, ctx):
+    """为 clip 造一个滤镜回调 `fn(rgb_float32)`，无滤镜时返回 None。
+
+    ## 为什么必须补这一层（v3.11.1）
+
+    实测确认的缺口（2026-12-14）：
+
+        clip["filter"] = {"brightness": 0.35}
+        导出后画面与无滤镜**逐像素完全相同**（最大差 0）
+
+    原因：导出链的 `_active_fx()` 只读 `proj["effects"]`（WebGAL 的
+    `setTransform` 时间轴指令），**从不读 `clip["filter"]`**。
+    而 UI（`_apply_film_filter`）和预览（`webgal_preview`）都会写/读
+    `clip["filter"]` —— 于是「预览能看到滤镜、导出没有」，
+    不报错、帧数正常，只是画面没变。这类 bug 最难查。
+
+    ## 与 proj["effects"] 的关系
+
+    两者**都要生效**，且顺序为：clip 自带滤镜 -> 工程 effects 覆盖。
+    理由：clip["filter"] 是「这个片段想要的观感」，effects 是时间轴上的
+    演出指令（更高优先级，可以临时改掉片段观感），与预览端
+    `webgal_preview` 的 `setFilter` 叠加顺序一致。
+
+    返回的回调就地修改 float32 RGB 数组（0..255），不返回值。
+    """
+    params = _clip_filter_params(clip)
+    if not params:
+        return None
+
+    def _apply(rgb):
+        try:
+            _fx_chain(rgb, params, ctx)
+        except Exception:
+            pass          # 滤镜失败绝不阻断导出（与既有 _layer_fx 同策略)
+
+    return _apply
+
+
 def _fx_bevel(frgba, p):
     """边缘光 / 倒角（bevel）：按 alpha 梯度方向在轮廓上画「受光边」和「背光边」。
 
@@ -2579,14 +2633,25 @@ def _fx_cache_clear():
 
 
 def _bg_cache_key(jobs, W, H):
-    """静态背景缓存键（仅 image 源：路径+mtime+布局+alpha+画布尺寸）。
+    """静态背景缓存键（仅 image 源：路径+mtime+布局+alpha+滤镜+画布尺寸）。
     视频/puppet 源逐帧变化，一律不缓存。
 
     v3.11.14：**键里必须带 alpha**。背景淡入淡出时 lay["alpha"] 逐帧变化，
     不进键的话第一次算出的半透明层会被整段复用，表现为「淡入过程停在
-    初始透明度上」（与 _paste_rgba 的 _fa_key 是同一类坑）。"""
+    初始透明度上」（与 _paste_rgba 的 _fa_key 是同一类坑）。
+
+    ★ v3.11.1：**键里必须带 filter**（同一类坑，第二个实例）。
+    clip["filter"] 进导出后，同一张背景图配不同滤镜会得到不同画面；
+    键里不带 filter 就会「第一个滤镜的结果被后面所有滤镜复用」，
+    表现为「换滤镜没反应」。用参数的稳定 json 串做键。
+    """
     ks = []
-    for img, lay, srcd in jobs:
+    for _job in jobs:
+        # v3.11.1：bg_jobs 现在可能带第 4 位 clip（取 filter 用），
+        # 用索引取前三位，兼容 3 元组与 4 元组。
+        img, lay = _job[0], _job[1]
+        srcd = _job[2] if len(_job) > 2 else None
+        _clp = _job[3] if len(_job) > 3 else None
         if not isinstance(srcd, dict) or srcd.get("kind") != "image": return None
         pth = str(srcd.get("path") or "")
         try:
@@ -2602,10 +2667,19 @@ def _bg_cache_key(jobs, W, H):
                     _fa_key = round(max(0.0, _fa_v), 3)
             except (TypeError, ValueError):
                 _fa_key = None
+        # 滤镜签名（无滤镜 -> None，保证老行为键完全不变）
+        _fk = None
+        _fp = _clip_filter_params(_clp)
+        if _fp:
+            try:
+                import json as _js
+                _fk = _js.dumps(_fp, sort_keys=True, ensure_ascii=False)
+            except Exception:
+                _fk = str(sorted(_fp.items()))
         ks.append((os.path.normpath(pth), round(mt, 3),
                    round(float(lay["x"]), 4), round(float(lay["y"]), 4),
                    round(float(lay["scale"]), 5), round(float(lay["rot"]), 3),
-                   bool(lay.get("cover")), img.shape[:2], _fa_key))
+                   bool(lay.get("cover")), img.shape[:2], _fa_key, _fk))
     return (W, H, tuple(ks))
 
 
@@ -2620,8 +2694,10 @@ def _paste_bg_layer(bgc, jobs, W, H):
         if cached is not None:
             bgc[...] = cached
             return
-    for img, lay, _sd in jobs:
-        paste_layer(bgc, img, lay)
+    for _bj in jobs:
+        # v3.11.1：bg_jobs 可能带第 4 位 clip（取 filter 用），
+        # 用索引取前两位，兼容 3 元组 / 4 元组。
+        paste_layer(bgc, _bj[0], _bj[1])
     if key is not None:
         # v3.5.8：LRU@4（原 clear@2——与 _BG_FX_CACHE 上限对齐，多背景
         # 工程不再互相踢废；fx_map 9-5/9-6 的 len==1/2 断言兼容）
@@ -2677,7 +2753,10 @@ def _bg_layer(proj, clip, t, src_get, H, W, tr=None, aid=None):
     img, _src = _frame_of_clip(clip, t, src_get, tr, proj, aid)
     if img is None:
         return None
-    lay = V.layout_at(clip)
+    # v3.11.1：传**绝对时刻**，让 layout 关键帧（x/y/scale/rot）真正生效。
+    # 原来写 `V.layout_at(clip)` 不传 t -> 永远拿静态布局 ->
+    # 大小/位置/旋转动画在成片里完全不生效（不报错，极难发现）。
+    lay = V.layout_at_abs(clip, t)
     layc = dict(lay)
     layc["cover"] = True          # 背景层恒为铺满语义（与 BG 轨一致）
     layer = np.zeros((H, W, 3), np.uint8)
@@ -2703,7 +2782,8 @@ def _bg_layer_xform(proj, clip, t, src_get, H, W, tr, aid, dx=0.0, dy=0.0,
     img, _src = _frame_of_clip(clip, t, src_get, tr, proj, aid)
     if img is None:
         return None, None
-    lay = V.layout_at(clip)
+    # v3.11.1：传绝对时刻（同 _bg_layer 的理由）
+    lay = V.layout_at_abs(clip, t)
     layc = dict(lay)
     layc["cover"] = True
     base = np.zeros((H, W, 3), np.uint8)
@@ -3465,7 +3545,30 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         bg_tr = None
         bg_mo = None
     fx_map = _active_fx(proj, t, aid) if fx else None
-    if not fx_map:
+    # ★ v3.11.1：**`clip["filter"]` 也要触发分层路径**。
+    #
+    # 原来这里只判 `if not fx_map:` —— 而 fx_map 只来自 proj["effects"]
+    # （WebGAL 的 setTransform 时间轴）。于是：
+    #   · 用户只在 UI 里给 clip 套电影感滤镜（写入 clip["filter"]）
+    #   · proj["effects"] 是空的 -> fx_map = {} -> 走旧逐轨叠加路径
+    #   · 那条路径**完全没有滤镜逻辑** -> 滤镜在导出里彻底无效
+    # 实测确认：clip["filter"]={"brightness":0.35} 导出后逐像素差 0。
+    #
+    # 现在：只要本帧有任一可见 clip 带 filter，就走分层路径（它有完整的
+    # 滤镜链）。没有 filter 且没有 effects 时仍走旧路径，逐像素不变。
+    _clip_fx_any = False
+    if fx and not fx_map:
+        try:
+            for _tr0 in V._tracks_of(proj, aid):
+                if _tr0.get("kind") != "video" or _tr0.get("hidden"):
+                    continue
+                _c0 = _track_clip_at(_tr0, t)
+                if _c0 is not None and _clip_filter_params(_c0):
+                    _clip_fx_any = True
+                    break
+        except Exception:
+            _clip_fx_any = False
+    if not fx_map and not _clip_fx_any:
         # ---- 旧逐轨叠加路径（无滤镜：逐像素零 diff 保证）----
         # v3.8.3 立绘运镜：这条路径也要叠加，否则「无滤镜工程」的运镜
         # 在导出里仍然不可见（大多数工程走的就是这条）。
@@ -3530,7 +3633,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 _frame_error_note(clip, _e, where="compose/plain")
                 continue
             if img is None or img.size == 0: continue
-            _lay0 = V.layout_at(clip)
+            # v3.11.1：传绝对时刻，让 layout 关键帧生效
+            _lay0 = V.layout_at_abs(clip, t)
             _is_fig0 = str(tr.get("name") or "").startswith("FIG")
             if _is_fig0 and not placeholder_is_known_ok(clip):
                 # v3.8.3：无滤镜路径也要查占位卡（大多数工程走这条）
@@ -3580,7 +3684,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
             if clip is None: continue
-            lay = V.layout_at(clip)
+            # v3.11.1：传绝对时刻，让 layout 关键帧生效
+            lay = V.layout_at_abs(clip, t)
             is_fig = str(tr.get("name") or "").startswith("FIG")
             if is_fig and _cam_any:
                 # 本轨的槽位（按轨道名提示 / layout.x 推断）
@@ -3662,7 +3767,9 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     if _fa_bg < 0.999:
                         lay = dict(lay)
                         lay["alpha"] = _fa_bg
-            if bool(lay.get("cover")): bg_jobs.append((img, lay, clip.get("source")))
+            if bool(lay.get("cover")):
+                # ★ v3.11.1：第 4 位带 clip —— _bg_pass 要用它取 clip["filter"]
+                bg_jobs.append((img, lay, clip.get("source"), clip))
             elif is_fig:
                 # v3.7.12：立绘**不做任何过渡**（用户明确要求），帧直出。
                 # 原来曾计划在写循环里做 clip 边界交叉淡入，已整体移除 ——
@@ -3701,8 +3808,10 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                             lay["alpha"] = _fa
                 fig_jobs.append((img, lay,
                                  bool(getattr(src, "is_static", False)),
-                                 _fkey_slot))
-            else: main_jobs.append((img, lay))
+                                 _fkey_slot,
+                                 clip))          # v3.11.1：带 clip 取 filter
+            else:
+                main_jobs.append((img, lay, clip))   # v3.11.1：带 clip 取 filter
         # v3.7.1 背景转场（滤镜分层路径）：窗口内背景层要混「旧+新」两层。
         # 做法与无滤镜路径一致，但两帧都要**各自过一遍 bg 滤镜链**再混合
         # ——否则旧画面没滤镜、新画面有滤镜，交叉期间会看到色彩跳变。
@@ -3731,6 +3840,22 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             _lay["v"] = v
             return v
         bg_fx = fx_map.get("bg-main") or fx_map.get("bg")
+        # ★ v3.11.1：背景 clip 自带的 filter 也并入 bg_fx。
+        #
+        # 背景层同一时刻只会有一个 cover clip（_track_clip_at 只取一个），
+        # 所以取第一个 bg_job 的 clip 即可。
+        # 顺序：clip 滤镜先过、时间轴 effects 后覆盖（effects 是演出指令，
+        # 优先级高；与预览端 webgal_preview 的 setFilter 叠加口径一致）。
+        with contextlib.suppress(Exception):
+            _bg_clip0 = (bg_jobs[0][3]
+                         if bg_jobs and len(bg_jobs[0]) > 3 else None)
+            _bg_cf = _clip_filter_params(_bg_clip0)
+            if _bg_cf and bg_fx:
+                _m = dict(_bg_cf)
+                _m.update(bg_fx)
+                bg_fx = _m
+            elif _bg_cf:
+                bg_fx = _bg_cf
         # v3.8.14（用户：「worker4 就是爆脸」）：**fig 滤镜也必须按槽位分开**。
         #
         # 原写法：
@@ -3927,7 +4052,20 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 img, lay, st = _j[0], _j[1], _j[2]
                 _sl = str(_j[3]) if len(_j) > 3 else ""
                 if fig is None: fig = np.zeros((H, W, 4), np.uint8)   # 非命中才分配
+                # ★ v3.11.1：槽位滤镜 + **clip 自带滤镜** 合并。
+                # 原来只取 fig_fx_by_slot（来自 proj["effects"]），
+                # clip["filter"] 从没被读 —— 于是 UI 套的滤镜导不出来。
+                # 顺序：clip 滤镜先过，槽位滤镜再覆盖（与预览端叠加顺序一致）。
                 _one_fx = fig_fx_by_slot.get(_sl)
+                _clip_obj = _j[4] if len(_j) > 4 else None
+                _clip_filt = _clip_filter_params(_clip_obj)
+                if _clip_filt and not _one_fx:
+                    _one_fx = _clip_filt
+                elif _clip_filt and _one_fx:
+                    # 两者都要：先 clip 后槽位（槽位是时间轴演出指令，优先级高）
+                    _merged = dict(_clip_filt)
+                    _merged.update(_one_fx)
+                    _one_fx = _merged
                 if _one_fx:
                     # v3.9.0 性能：**滤镜只算 bbox，不算整张画布**。
                     #
@@ -4117,7 +4255,36 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             sub = canvas[by:by + bh, bx:bx + bw]
             # v3.10.4：float32 混合 -> _over_rgba（实测快 4.0x，最大差 1 灰阶）
             _over_rgba(sub, sub_fig[..., :3], sub_fig[..., 3])
-        for img, lay in main_jobs:                  # 其余轨仍在最上层
+        for _mj in main_jobs:                       # 其余轨仍在最上层
+            # ★ v3.11.1：main_jobs 现在是 3 元组（img, lay, clip）。
+            # 兼容老 2 元组，避免任何没改到的路径解包崩溃。
+            img = _mj[0]
+            lay = _mj[1]
+            _mc = _mj[2] if len(_mj) > 2 else None
+            _mcf = _clip_filter_params(_mc)
+            if _mcf and img is not None:
+                # 就地过滤镜：main 层是普通 RGB(A) uint8，转 float32 过滤镜链再转回。
+                # 注意：**滤镜失败只记一次错，不能静默**（第一版用
+                # contextlib.suppress 吞异常，结果「代码看着对、画面没变」，
+                # 查了很久 —— 静默 except 是这类 bug 的温床）。
+                try:
+                    _arr = np.asarray(img)
+                    # 源帧可能是 RGBA（立绘/图片源常见 4 通道），
+                    # _fx_chain 只处理 RGB —— 直接喂 4 通道会因 matmul
+                    # 形状不匹配而抛异常（被下方 except 记下，但画面不变）。
+                    if _arr.ndim == 3 and _arr.shape[2] == 4:
+                        _rgb = _arr[..., :3].astype(np.float32)
+                        _alpha = _arr[..., 3]
+                        _fx_chain(_rgb, _mcf, ctx)
+                        np.clip(_rgb, 0, 255, out=_rgb)
+                        img = np.dstack([_rgb.astype(np.uint8), _alpha])
+                    else:
+                        _f32 = _arr.astype(np.float32)
+                        _fx_chain(_f32, _mcf, ctx)
+                        np.clip(_f32, 0, 255, out=_f32)
+                        img = _f32.astype(np.uint8)
+                except Exception as _fxe:
+                    _frame_error_note(_mc, _fxe, where="main.filter")
             paste_layer(canvas, img, lay)
     if subtitle:
         # v3.7.1：转场期间让底部面板跟着画面一起暗下去（文字不暗）。

@@ -252,7 +252,11 @@ class StageView(QWidget):
         return out
 
     def _rect_widget(self, c):
-        lay = V.layout_at(c)
+        # v3.11.1：用**当前播放时刻**采样 layout，让大小/位置/旋转关键帧
+        # 在舞台上实时可见（原来不传 t，永远画静态布局）。
+        # 注意：拖拽起点（mousePressEvent 里的 start_lay）仍用静态值，
+        # 否则一拖就会把动画中间值写回 layout，把关键帧冲掉。
+        lay = V.layout_at_abs(c, getattr(self, "t", None))
         src = c.get("source") or {}
         w, h = int(src.get("w") or 0), int(src.get("h") or 0)
         if w <= 0 or h <= 0 or not self.proj: return None

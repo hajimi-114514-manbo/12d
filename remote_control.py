@@ -2231,6 +2231,120 @@ def _cmd_clip_split(wb, args):
     return True, "已在 %.2fs 切分" % t, {"t": t, "detail": str(msg)}
 
 
+def _cmd_filter_get(wb, args):
+    """读单个 clip 的滤镜参数。args: clip_id?
+
+    v3.11.1 新增。为什么需要：
+      `film.filter` 只能「套预设」，调用方无法知道**当前这个 clip 到底
+      有什么滤镜参数**，也没法做增量修改（改一个键、其余保持）。
+      以前要读只能先 `state.get` 再自己从 tracks 里翻 clip。
+
+    返回里带 `params`（原始参数，无滤镜时为 null）与 `keys`（便于判断）。
+    """
+    import video_model as V
+    c = None
+    cid = str(args.get("clip_id") or "").strip()
+    if cid:
+        _tr, c = V.find_clip(wb.proj, cid)
+        if not isinstance(c, dict):
+            return False, "找不到 clip: %s" % cid, None
+    else:
+        # 没给就用当前选中
+        sid = getattr(wb, "_sel_clip", None)
+        if sid:
+            _tr, c = V.find_clip(wb.proj, sid)
+        if not isinstance(c, dict):
+            return False, "需要 clip_id（或先选中一个 clip）", None
+    f = (c or {}).get("filter")
+    f = dict(f) if isinstance(f, dict) else None
+    return True, ("有滤镜（%d 个键）" % len(f)) if f else "该 clip 无滤镜", {
+        "clip_id": c.get("id"),
+        "params": f,
+        "keys": sorted(f.keys()) if f else [],
+    }
+
+
+def _cmd_filter_set(wb, args):
+    """设置单个 clip 的滤镜参数。args: clip_id?, params? / set? / clear?
+
+    v3.11.1 新增。与 `film.filter` 的分工：
+      · `film.filter`  套**预设**（17 个电影感方案，bg/fig 成对）
+      · `filter.set`   直接写**任意参数**（改一个键/整体替换/清除）
+
+    参数语义（**一次只做一种**，混给直接报错，避免"以为设了其实没设"）：
+      · `params`  整体替换为这个 dict
+      · `set`     增量合并（只改给出的键，其余保留）
+      · `clear`   true = 删掉 filter（回到原片观感）
+
+    写入前用 video_model 的同一套校验（`_sanitize_filter`），
+    非法键会被丢弃而不是写进工程 —— 与 UI 套滤镜的口径一致。
+    """
+    import video_model as V
+    cid = str(args.get("clip_id") or "").strip()
+    c = None
+    if cid:
+        _tr, c = V.find_clip(wb.proj, cid)
+    else:
+        sid = getattr(wb, "_sel_clip", None)
+        if sid:
+            _tr, c = V.find_clip(wb.proj, sid)
+    if not isinstance(c, dict):
+        return False, "需要 clip_id（或先选中一个 clip）", None
+
+    has_params = args.get("params") is not None
+    has_set = args.get("set") is not None
+    has_clear = bool(args.get("clear"))
+    n_modes = sum(1 for x in (has_params, has_set, has_clear) if x)
+    if n_modes != 1:
+        return False, ("params / set / clear 一次只能给一种（收到 %d 种）"
+                       % n_modes), None
+
+    if has_clear:
+        c.pop("filter", None)
+        _refresh = getattr(wb, "_after_edit", None)
+        if callable(_refresh):
+            with contextlib.suppress(Exception):
+                wb.push_history()
+                wb.timeline.refresh()
+                _refresh()
+        return True, "已清除 %s 的滤镜" % c.get("id"), {
+            "clip_id": c.get("id"), "params": None}
+
+    if has_params:
+        raw = args.get("params")
+        if not isinstance(raw, dict):
+            return False, "params 必须是对象", None
+        merged = dict(raw)
+    else:
+        raw = args.get("set")
+        if not isinstance(raw, dict):
+            return False, "set 必须是对象", None
+        cur = c.get("filter")
+        merged = dict(cur) if isinstance(cur, dict) else {}
+        merged.update(raw)
+
+    # 与 UI/工程读入同一套校验：非法键丢弃、数值夹区间
+    clean = V._sanitize_filter(merged)
+    if not clean:
+        return False, ("参数全部无效（可用键见 film.filter list / "
+                       "FILM_FILTERS 的 fig 参数）"), None
+    c["filter"] = clean
+    # 手动写工程后刷新 UI（与 alpha.set 的做法一致）
+    if callable(getattr(wb, "_after_edit", None)):
+        with contextlib.suppress(Exception):
+            wb.push_history()
+            wb.timeline.refresh()
+            wb._after_edit()
+    dropped = sorted(set(merged) - set(clean))
+    msg = "已设 %s 的滤镜（%d 个键）" % (c.get("id"), len(clean))
+    if dropped:
+        msg += "；忽略无效键：%s" % ", ".join(dropped)
+    return True, msg, {
+        "clip_id": c.get("id"), "params": dict(clean),
+        "dropped": dropped,
+    }
+
+
 def _cmd_film_filter(wb, args):
     """套电影感滤镜。args: name（预设名）/ list=true 列出全部。"""
     import film_filters as FF
@@ -3310,6 +3424,9 @@ _HANDLERS = {
     "clip.remove": _cmd_clip_remove,
     "clip.split": _cmd_clip_split,
     "film.filter": _cmd_film_filter,
+    # v3.11.1：clip 级滤镜读写（film.filter 只能套预设，这两条可改任意参数）
+    "filter.get": _cmd_filter_get,
+    "filter.set": _cmd_filter_set,
     "stage.effect": _cmd_stage_effect,
     "transition.set": _cmd_transition_set,
     "bgm.fade": _cmd_bgm_fade,

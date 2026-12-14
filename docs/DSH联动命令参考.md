@@ -25,7 +25,7 @@
 2. [工程与存档](#2-工程与存档)
 3. [轨道与剪辑](#3-轨道与剪辑)
 4. [场景 / 幕 / 分支](#4-场景--幕--分支)
-5. [立绘与角色](#5-立绘与角色)（含 [不透明度 alpha.*](#54-不透明度alpha) / [口型 lip.*](#55-口型lip) / [语音 voice.*](#56-语音voice))
+5. [立绘与角色](#5-立绘与角色)（含 [不透明度 alpha.*](#54-不透明度alpha) / [口型 lip.*](#55-口型lip) / [语音 voice.*](#56-语音voice) / [滤镜 filter.*](#565-滤镜filter--filmfilter))
 6. [台词](#6-台词)
 7. [运镜（多段路径）](#7-运镜多段路径)
 8. [氛围光效](#8-氛围光效)
@@ -356,6 +356,14 @@
 > 非法 `keyframes`（非数组 / 少于 2 帧 / 没有任何 x/y/scale/rot 数值 /
 > 通道不是数字）会**被拒绝且不写工程**，回包 `ok=false` 并说明原因。
 
+> ★ **v3.11.1 修复：布局关键帧此前在成片里完全不生效。**
+> 插值机制本身一直是对的（`layout_at(clip, t)` 能正确采样），但导出链
+> 的四处调用全写成 `layout_at(clip)` —— **不传 t**，于是永远拿到静态
+> 布局。表现：工程里能看到关键帧、属性面板也能改，导出不报错、帧数
+> 正确，只是那个动画没动。
+> 现在导出/舞台预览/WebGAL 预览统一走 `layout_at_abs(clip, t_abs)`
+> （内部减 `clip.start`），大小/位置/旋转动画都会进成片。
+
 ### `figure.remove`
 `clip_id`（目标 clip id）。
 
@@ -370,9 +378,6 @@
 
 > ⚠️ 传 `id` 或 `who` 会报「找不到片段: 」（空串），因为代码只读
 > `args["clip_id"]`。要按角色定位请先 `figure.add` 拿回 `clip_id`。
-
-> 动作/表情键名跨角色通用（664 个 Cubism 动作共享）。
-> 传 `catalog.get` 带 `kind=motion` 可列出可用键名。
 
 ### 可用角色清单（slug → 中文名）
 
@@ -827,6 +832,128 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 > （v3.8.2 修的，之前完全没读）。详见 [`export.run`](#12-导出) 的混音说明。
 
 ---
+
+## 5.65 滤镜（filter.* / film.filter）
+
+### 三个命令的分工（**先看这张表再选**）
+
+| 命令 | 用途 | 参数形态 |
+|---|---|---|
+| `film.filter` | 套**预设**（17 个电影感方案，bg/fig 成对自动取） | `name` |
+| `filter.get` | 读某个 clip **当前**的滤镜参数 | `clip_id`（可省，用选中） |
+| `filter.set` | 写**任意参数**（整体替换 / 增量合并 / 清除） | `clip_id`, `params` \| `set` \| `clear` |
+
+### `film.filter`
+`name`（预设名），或 `list: true` 列出全部预设。
+
+```json
+{"cmd": "film.filter", "args": {"list": true}}
+{"cmd": "film.filter", "args": {"name": "晨光"}}
+```
+
+**有选中 clip 就只作用于它；没有选中才作用于整幕所有可见视频 clip。**
+背景层自动取预设的 `bg` 参数、立绘取 `fig` 参数（电影感靠两层配合）。
+
+### `filter.get`
+`clip_id`（可省，省略时用当前选中）。
+
+```json
+{"cmd": "filter.get", "args": {"clip_id": "c21"}}
+```
+
+回包：
+
+```json
+{"ok": true, "msg": "有滤镜（2 个键）",
+ "data": {"clip_id": "c21",
+          "params": {"brightness": 0.68, "gamma": 1.2},
+          "keys": ["brightness", "gamma"]}}
+```
+
+无滤镜时 `params` 为 `null`、`keys` 为空数组。
+
+### `filter.set`
+**一次只能给一种**，混给直接报错（不猜你想干什么）：
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `clip_id` | string | 目标 clip（可省，用选中） |
+| `params` | object | **整体替换**为这个参数表 |
+| `set` | object | **增量合并**：只改给出的键，其余保留 |
+| `clear` | bool | `true` = 删掉滤镜，回到原片观感 |
+
+```json
+// 整体替换
+{"cmd": "filter.set", "args": {"clip_id": "c21",
+  "params": {"brightness": 0.6, "contrast": 1.15}}}
+
+// 增量：只改 gamma，brightness 保留
+{"cmd": "filter.set", "args": {"clip_id": "c21", "set": {"gamma": 1.8}}}
+
+// 清除
+{"cmd": "filter.set", "args": {"clip_id": "c21", "clear": true}}
+```
+
+写入前走 `video_model._sanitize_filter` 的同一套校验：**非法键被丢弃**
+（不是整个拒绝），回包 `data.dropped` 里列出被丢的键：
+
+```json
+{"ok": true, "msg": "已设 c21 的滤镜（2 个键）；忽略无效键：notARealKey",
+ "data": {"clip_id": "c21",
+          "params": {"brightness": 0.6, "gamma": 1.8},
+          "dropped": ["notARealKey"]}}
+```
+
+参数全无效时 `ok=false` 且不写工程。
+
+### 可用参数键
+
+`film.filter list` 的 `fig` 就是完整清单。常用：
+
+| 键 | 范围 | 含义 |
+|---|---|---|
+| `brightness` | 0~2（1=原样） | 亮度倍率 |
+| `contrast` | 0~3（1=原样） | 对比度 |
+| `saturation` | 0~3（1=原样） | 饱和度 |
+| `gamma` | 0.1~5（1=原样） | 伽马 |
+| `sepia` | 0~1 | 褐色调 |
+| `colorRed` / `colorGreen` / `colorBlue` | 0~255（255=原样） | 逐通道色偏 |
+| `blur` | 0~40 | 高斯模糊半径 |
+| `bloom` / `bloomBrightness` / `bloomBlur` | 0~2 / 0.2~2 / 0~40 | 泛光 |
+| `vignetting` / `vignette` | bool / 0~2 | 暗角 |
+| `noise` | 0~1 | 噪点 |
+| `pixelSize` | 1~64 | 像素化 |
+| `bevel` / `bevelThickness` / `bevelRotation` | 0~2 / 0~20 / 0~360 | 边缘光 |
+| `glitchFilm` / `rgbFilm` / `oldFilm` / `dotFilm` | bool | 故障/色散/老电影/点阵 |
+
+> ★ **v3.11.1 修复：滤镜此前在成片里完全不生效。**
+> 数据层（`clip["filter"]`）、UI（套预设）、预览（WebGAL）三处都有，
+> 唯独**导出链从不读它** —— `_active_fx()` 只读 `proj["effects"]`
+> （WebGAL 的 setTransform 时间轴），`clip["filter"]` 从来没被消费。
+> 实测：`{"brightness":0.35}` 导出后逐像素差 **0**。
+> 现在只要本帧任一可见 clip 带 filter 就走分层合成路径（它有完整滤镜链），
+> 背景/立绘/main 三层都会应用；缓存键也带上了滤镜签名（否则换滤镜会被
+> 旧缓存复用）。
+
+### 典型用法：给单个立绘压暗（回忆闪回）
+
+```json
+{"cmd": "filter.set", "args": {"clip_id": "c21",
+  "params": {"brightness": 0.7, "saturation": 0.6}}}
+```
+
+### 典型用法：只让背景有暗角（人物不暗）
+
+```json
+// 先查背景 clip 的 id，再只给它设
+{"cmd": "filter.get", "args": {"clip_id": "bg_01"}}
+{"cmd": "filter.set", "args": {"clip_id": "bg_01",
+  "params": {"vignetting": true, "vignette": 0.8}}}
+```
+
+> 动作/表情键名跨角色通用（664 个 Cubism 动作共享）。
+> 传 `catalog.get` 带 `kind=motion` 可列出可用键名。
+
 
 ## 6. 台词
 

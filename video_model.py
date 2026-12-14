@@ -263,7 +263,8 @@ def layout_at(clip, t=None):
       · t=None                      -> 纯静态（预览/查询场景的默认行为）
 
     t 的口径：**clip 内相对秒**（从 clip.start 起算）。
-    调用方若持有绝对时刻，请传 `t_abs - clip["start"]`。
+    调用方若持有绝对时刻，请用 `layout_at_abs(clip, t_abs)`，
+    或自己传 `t_abs - clip["start"]`。
     """
     if not isinstance(clip, dict): return dict(LAYOUT_DEFAULT)
     base = _sanitize_layout(clip.get("layout"))
@@ -275,6 +276,48 @@ def layout_at(clip, t=None):
         for ch, v in anim.items():
             base[ch] = v
     return base
+
+
+def layout_at_abs(clip, t_abs):
+    """clip 在**绝对时刻** t_abs（时间轴秒）的布局。导出/预览的推荐入口。
+
+    ## 为什么需要这个 wrapper（v3.11.1）
+
+    v3.11.0 把 layout 关键帧的插值做进了 `layout_at(clip, t)`，但**所有
+    导出/预览的调用点都写成 `layout_at(clip)` —— 不传 t**。于是：
+
+        · 机制正确（实测 layout_at(clip, 2.5) 能采样出 scale=1.25）
+        · 但导出走 `layout_at(clip)`，永远拿到静态 layout
+        · 结果：**大小/位置/旋转的关键帧动画在成片里完全不生效**
+
+    这类 bug 极隐蔽：工程里能看到关键帧、预览属性面板也能改，导出不报错、
+    帧数正确、画面里也有东西，只是那个动画没动。
+
+    为了不再让每个调用点各自写 `t - clip["start"]`（漏一次就静默失效），
+    这里提供唯一入口：**传绝对时刻，内部减 start**。
+    取不到 start 时按 0 处理（不抛异常，退化为静态）。
+
+    t_abs 可以是 float，也可以是 None（返回静态，与 layout_at(clip) 一致）。
+    """
+    if not isinstance(clip, dict):
+        return dict(LAYOUT_DEFAULT)
+    if t_abs is None:
+        return layout_at(clip)
+    try:
+        st = float(clip.get("start") or 0.0)
+        tt = float(t_abs) - st
+    except (TypeError, ValueError):
+        return layout_at(clip)
+    # clip 内时刻夹到 [0, dur]：t 落在 clip 外时取端点值，不返回 None
+    try:
+        dur = float(clip.get("dur") or 0.0)
+        if dur > 0:
+            tt = max(0.0, min(tt, dur))
+        else:
+            tt = max(0.0, tt)
+    except (TypeError, ValueError):
+        tt = max(0.0, tt)
+    return layout_at(clip, tt)
 
 
 # ---------------- 构造 ----------------

@@ -215,6 +215,14 @@ seek 一次到位                      已是一次到位：needReload 0/301，
 | **12** | **`crop_png_bytes` 缩略图不是精确 3:4** | 每步 `int(round(...))` 漂 ±1~3px，`abs(have-want)>0.02` 门槛又导致「接近 3:4」的输入根本不补画幅 → 实测 360x481（`1440 != 1443`），卡片画幅不齐 | **v3.11.14 修**：末尾强制取 `k = max(ceil(w/tw), ceil(h/th))` -> `(tw*k, th*k)` 只补透明边、不拉伸内容。扫描 1116 个尺寸 100% 精确 |
 | **13** | **`sanitize_project` 的 clip id 去重从未生效** | `_sanitize_tracks` 把 `seen_ids`（实为**轨道 id** 集合）当 clip id 集合传给 `_sanitize_clip`，却**从不把 clip id 加进去**。于是：① 两条 clip 都叫 `c1` 时原样保留（实测 `['c1','c1']`）② clip id 与轨道 id 撞名时被**清成空串**（实测 `['']`）——比重名更糟，空 id 无法按 id 定位。`_sanitize_clip` 里「让调用方后面重排」的注释指向调用方，但调用方没做 | **v3.11.15 修**：轨道 id / clip id 分两个集合；缺失或重复时按 `c<最小可用编号>` 重排；v2 由调用方传**跨幕共享**集合（`next_clip_id` 要求 clip id 全工程唯一）。反证脚本确认新测试能区分修复前后 |
 | **14** | **静态不透明度 `clip["alpha"]` 从来没被消费** | `alpha_at` 只认关键帧和 `fade_*`，**代码里根本没有 `clip["alpha"]` 分支**；`alpha_enabled` 也不认它。实测 `clip["alpha"]=0.0` 时合成画面亮度仍是 200.00（完全不透明）—— 用户在任何 clip 上拖不透明度滑块到 50%（不建关键帧），**预览和导出都看不到任何变化** | **v3.11.18 修**：`alpha_at` 在 fade 未生效时返回 `_static_alpha(clip)`；`alpha_enabled` 也把静态值算进去。修后实测 0.5→100.00、0.2→40.00、0.0→0.00。**坑中坑**：第一版写成 `clip.get("alpha") or 1.0`，`0.0` 是 falsy 被当成「没设」→ alpha=0 无效；必须显式判 `None` |
+| **15** | **布局关键帧在导出里完全不生效** | 插值机制本身一直正确（`layout_at(clip, t)` 实测 0.5→2.0 采样精确），但导出链**四处调用全写成 `layout_at(clip)`——不传 t**（`video_export.py` 的 `_bg_layer`/`_bg_layer_xform`/`compose/plain`/`compose/分层`），于是永远拿静态布局。表现：工程里看到关键帧、属性面板能改，导出不报错、帧数正确，**只是动画没动**。大小/位置/旋转全中 | **v3.11.1 修**：新增 `layout_at_abs(clip, t_abs)`（内部减 `clip.start`，唯一入口，避免每个调用点各写一遍再漏），导出 4 处 + `stage_view._rect_widget` + `webgal_preview` 全改用。**实测**：有 keyframes 立绘宽 81→169→256→344→432 像素，无 keyframes 恒定 270 |
+| **16** | **`clip["filter"]` 从来没被导出消费** | 数据层（`clip["filter"]` + `_sanitize_filter` 校验 17 个预设键）、UI（`_apply_film_filter`，有选中只作用选中 clip）、预览（`webgal_preview` 读它发 `setFilter`）三处都有，**唯独导出链从不读**。`_active_fx()` 只读 `proj["effects"]`（WebGAL 的 setTransform 时间轴）。实测 `{"brightness":0.35}` 导出后**逐像素差 0** | **v3.11.1 修**：① `_clip_filter_params` / `_clip_fx_applier` 两个辅助；② `compose_frame` 里 `clip["filter"]` 也触发分层路径（原来只判 `if not fx_map` 就走旧逐轨路径，而旧路径**没有任何滤镜逻辑**）；③ bg/fig/main 三层都应用（顺序：clip 滤镜 → 时间轴 effects 覆盖）；④ `_bg_cache_key` 加滤镜签名（否则换滤镜会被旧缓存复用）；⑤ 新增联动命令 `filter.get` / `filter.set`。**坑**：源帧是 4 通道 RGBA 而 `_fx_chain` 只支持 3 通道，直接喂会抛异常；第一版用 `contextlib.suppress` 吞掉异常 → 「代码看着对、画面没变」，极其难查。**静默 except 是这类 bug 的温床** |
+
+> **第 15/16 条是同一类 bug 的两个实例**：机制写好了、数据/UI 都有，
+> **但消费方没接上**。特征完全一致 —— 不报错、帧数正确、画面里有东西，
+> 只是那个效果没发生。排查思路：**先确认「消费方是否真的读了这个字段」**，
+> 再怀疑算法。用「造一个必变的结果 + 量像素」两分钟能定位，
+> 光读代码会一直觉得「看着没问题」。
 
 > **第 7 条值得记住的教训**：v3.9.2 就给 payload 加了 `frame_base`，
 > **注释也写着「子进程用 (frame_base + start + k)/fps」，但代码从来没读过这个字段**。

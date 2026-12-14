@@ -808,7 +808,9 @@ if HAS_WEBENGINE:
                 path = src.get("path") or ""
                 ref = self.register_model_dir(path)
                 slot_id = slots_map.get(cid) or cid
-                lay = VM.layout_at(c)
+                # v3.11.1：传当前时刻，让 layout 关键帧（x/y/scale/rot）
+                # 在 WebGAL 预览里也动起来。原来不传 t -> 永远静态。
+                lay = VM.layout_at_abs(c, t)
                 # 按本槽位取运镜并叠加进 layout（导出侧同一函数，口径一致）
                 if _cam_any:
                     with contextlib.suppress(Exception):
