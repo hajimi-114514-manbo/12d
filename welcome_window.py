@@ -60,7 +60,17 @@ except Exception:                    # 环境缺 git 等极端情况：功能降
 # 本文件与 l2d_rig_qt.py 同级（V2 根目录）；不 import 它（__main__ 双实例坑）
 _V2 = os.path.dirname(os.path.abspath(__file__))
 
-PAGE_SIZE = 10          # 最近列表每页行数
+PAGE_SIZE = 5           # 最近列表每页行数（v3.11.5：10 -> 5）
+# v3.11.5（用户要求「欢迎页工程分页可以加到 5 页」）：
+#   每页 5 行 × 5 页 = 25 条。
+#   
+#   为什么是「缩小每页行数」而不是「放大总数」：
+#     · 总数本来就不缺（RECENT_MAX=100），缺的是**有效条目**
+#       —— 文件里混着大量 Marvis 临时目录（capb_base_proj / proj34b 之类），
+#         它们过不了 is_project_dir，于是 19 条里真正能显示的不多。
+#     · 欢迎页右侧这张表本身不高，10 行会把下面的按钮挤出去；
+#       5 行更像是"最近用过"，翻页也比滚动舒服。
+PAGE_SIZE_MAX = 25      # 总展示条数上限 = PAGE_SIZE * 5（正好 5 页）
 MAX_PER_TYPE = 50       # 每种类型（图片/视频）最多展示工程数
 
 
@@ -538,7 +548,12 @@ class WelcomeWindow(QWidget):
                     it["dir"], it.get("name") or "").casefold()
                 if t not in nm: continue
             out.append((it, vid))
-        return out
+        # ★ v3.11.5：总条数封顶 PAGE_SIZE_MAX（= 25 = 5 页 × 5 行）。
+        #
+        # 为什么在**过滤后**截断而不是只截输入：搜索/页签会进一步缩小集合，
+        # 在这里截才能保证「任何视图都不超过 5 页」这个承诺成立。
+        # 截断取**前 N 条**：`_typed_pool` 已按「新在前」排序，即最近的优先。
+        return out[:PAGE_SIZE_MAX]
 
     def _set_tab(self, key):
         if self._tab == key: return
