@@ -942,6 +942,86 @@ class ClipTimelinePanel(QWidget):
         """把一条过渡写到单个 clip 上。返回是否成功（用于 accept/ignore）。"""
         kind = str((payload or {}).get("kind") or "")
 
+        # ★ v3.11.1：**滤镜**拖到单个 clip 上。
+        #
+        # 两类严格分开（用户要求「场景滤镜只应用于背景 clip、角色滤镜只
+        # 应用于角色 clip」）：
+        #   kind == "filter_scene" -> 只接受背景 clip
+        #   kind == "filter_role"  -> 只接受角色 clip
+        #
+        # 为什么不做「拖哪都套」的静默降级：滤镜改的是画面观感，如果拖到
+        # 错误类型上悄悄生效（或悄悄不生效），用户看到的画面不对却不知道
+        # 为什么。这里一律给明确提示。
+        if kind in ("filter_scene", "filter_role"):
+            _params = payload.get("params")
+            if not isinstance(_params, dict) or not _params:
+                return False
+            _name = str(payload.get("name") or "")
+            _tr = self._track_of_clip(clip)
+            # 背景判定与导出/工作台同口径（三处必须一致，否则会出现
+            # 「拖到某个片段提示成功、导出却按另一层处理」）：
+            #   ① 轨名以 BG 开头
+            #   ② layout.cover 为真（满幅铺盖语义）
+            #   ③ 音频轨永远不是背景
+            _sd = (clip or {}).get("source") or {}
+            _nm = str((_tr or {}).get("name") or "")
+            _nm_u = _nm.upper()
+            _lay = (clip or {}).get("layout") or {}
+            _is_bg = (_nm_u.startswith("BG")
+                      or bool(_lay.get("cover")))
+            # 角色判定：FIG 轨或 puppet 源
+            _is_fig = (_nm_u.startswith("FIG")
+                       or _sd.get("kind") == "puppet")
+
+            if kind == "filter_scene" and not _is_bg:
+                with __import__("contextlib").suppress(Exception):
+                    from qfluentwidgets import InfoBar, InfoBarPosition
+                    InfoBar.warning(
+                        "场景滤镜只能用在背景上",
+                        "「%s」是场景滤镜，请拖到背景（BG）片段上。"
+                        "要给角色调色请用角色滤镜。" % _name,
+                        parent=self, position=InfoBarPosition.TOP,
+                        duration=4000)
+                return False
+            if kind == "filter_role" and not _is_fig:
+                with __import__("contextlib").suppress(Exception):
+                    from qfluentwidgets import InfoBar, InfoBarPosition
+                    InfoBar.warning(
+                        "角色滤镜只能用在立绘上",
+                        "「%s」是角色滤镜，请拖到 FIG（立绘）片段上。"
+                        "要给背景调色请用场景滤镜。" % _name,
+                        parent=self, position=InfoBarPosition.TOP,
+                        duration=4000)
+                return False
+
+            # 写工程（走与 UI 一致的校验，非法键丢弃但整体仍写入有效部分）
+            try:
+                import video_model as _V
+                _clean = _V._sanitize_filter(dict(_params))
+            except Exception:
+                _clean = dict(_params)
+            if not _clean:
+                return False
+            clip["filter"] = dict(_clean)
+            _wb = getattr(self, "wb", None)
+            if _wb is not None:
+                with __import__("contextlib").suppress(Exception):
+                    _wb.push_history()
+                with __import__("contextlib").suppress(Exception):
+                    _wb._after_edit()
+            with __import__("contextlib").suppress(Exception):
+                self.refresh()
+            with __import__("contextlib").suppress(Exception):
+                from qfluentwidgets import InfoBar, InfoBarPosition
+                InfoBar.success(
+                    "已应用%s滤镜" % ("场景" if kind == "filter_scene"
+                                     else "角色"),
+                    "「%s」（%d 个参数，只作用于这一段）"
+                    % (_name, len(_clean)),
+                    parent=self, position=InfoBarPosition.TOP,
+                    duration=2500)
+            return True
+
         # ★ v3.11.8：人物 clip 的淡入淡出（与 bgm_fade 平行的另一条分支）
         if kind == "fig_fade":
             _which = str(payload.get("which") or "")

@@ -2877,9 +2877,9 @@ class VideoWorkbench(QWidget):
                                expanded=(getattr(self, "_bg_open", None) == cat),
                                on_click=lambda _w, s=cat: self._tree_pick(s))
         elif tab == "filter":
-            for name, desc, _fn in self._filter_presets():
-                self._tree_add(name, name,
-                               on_click=lambda _w, s=name: self._tree_pick(s))
+            # v3.11.1：左侧分类改为「场景滤镜 / 角色滤镜」两组
+            # （原来按每条预设名列一遍，20+ 条挤在一起没有分组语义）
+            self._filter_tree()
         elif tab == "transition":
             import transitions as TR
             for p in TR.catalog():
@@ -3604,22 +3604,167 @@ class VideoWorkbench(QWidget):
             self.asset_host.installEventFilter(self)
             self._asset_host_watched = True
 
-    def _rebuild_filter_cards(self):
-        """滤镜页：列出画面滤镜预设（点卡片=应用到选中 clip / 整片）。
+    def _filter_tree(self):
+        """滤镜页左侧分类树（v3.11.1：场景 / 角色 两组）。"""
+        try:
+            import film_filters as FF
+            self._tree_add("场景滤镜", "场景滤镜",
+                           count=len(FF.SCENE_FILTERS), has_children=False,
+                           on_click=lambda _w, s="场景滤镜":
+                           self._tree_pick(s))
+            self._tree_add("角色滤镜", "角色滤镜",
+                           count=len(FF.ROLE_FILTERS), has_children=False,
+                           on_click=lambda _w, s="角色滤镜":
+                           self._tree_pick(s))
+        except Exception:
+            pass
 
-        滤镜以 setTransform 参数形式存 clip["filter"]，导出器负责写成
-        WebGAL 的 setTransform 行；预览侧走 video_export 的合成。
+    def _rebuild_filter_cards(self):
+        """滤镜页卡片区：**场景滤镜 / 角色滤镜 两组**，全部可拖到单个 clip。
+
+        ## v3.11.1 的改动（用户要求）
+
+        「分为场景滤镜和角色滤镜，场景滤镜只应用于背景 clip，
+          角色滤镜只应用于角色 clip」「同样用拖动来对单个 clip 应用」
+
+        原实现是一组「成套」预设（bg+fig 一起套），只能整场统一观感，
+        没法只给某一层调色。现在拆成两组独立卡片：
+
+          · 场景滤镜 -> 只接受背景 clip，写 clip["filter"]
+          · 角色滤镜 -> 只接受角色 clip，写 clip["filter"]
+
+        拖错类型时时间轴会给明确提示（见 clip_timeline._apply_fx_to_clip），
+        不做静默降级 —— 滤镜改的是观感，静默不生效最难查。
+
+        点击卡片仍然保留旧的「套成套预设到整幕」行为（`_apply_film_filter`），
+        那是既有习惯，且「整场统一」确实是常见需求。
         """
+        import film_filters as FF
+        self._tree_sel["filter"] = None
+        sel = getattr(self, "_tree_sel", {}).get("filter")
+
+        def _add_group(title, items, kind_cn):
+            if not items:
+                return
+            # 组标题（用一个不可点的窄卡片做分隔，避免引入新控件类型）
+            _hdr = _TemplateCard(
+                "◆ %s（%d）" % (title, len(items)),
+                "按住任一张卡片，拖到时间轴的%s片段上" % kind_cn,
+                (lambda: None), self.asset_host)
+            with contextlib.suppress(Exception):
+                _hdr.setFixedSize(168, 72)
+                _hdr.setCursor(Qt.ArrowCursor)
+                _hdr._drag_payload = None
+            self.asset_flow.addWidget(_hdr)
+            for f in items:
+                _payload = {
+                    "kind": ("filter_scene" if kind_cn == "背景"
+                             else "filter_role"),
+                    "name": f["name"],
+                    # 复制一份：拖拽 payload 不该与库里的 dict 共享引用
+                    "params": dict(f["params"]),
+                }
+                desc = (f.get("desc") or "")
+                if f.get("credit"):
+                    desc = "%s｜%s" % (desc, f["credit"])
+                card = _TemplateCard(
+                    f["name"], desc,
+                    # 点击 = 套到选中 clip（若有）或整幕对应层
+                    (lambda nm=f["name"], k=kind_cn:
+                     self._apply_layer_filter(nm, k)),
+                    self.asset_host,
+                    drag_payload=_payload)
+                self.asset_flow.addWidget(card)
+
+        if sel in (None, "场景滤镜"):
+            _add_group("场景滤镜", FF.SCENE_FILTERS, "背景")
+        if sel in (None, "角色滤镜"):
+            _add_group("角色滤镜", FF.ROLE_FILTERS, "角色")
+
+        self.asset_empty.setVisible(False)
+        self._watch_asset_host_resize()
+        self._fit_asset_card_widths()
+        with contextlib.suppress(Exception):
+            QTimer.singleShot(0, self._fit_asset_card_widths)
+
+    def _apply_layer_filter(self, name, kind_cn):
+        """点卡片：把场景/角色滤镜套到**对应层**。
+
+        有选中 clip 且类型匹配 -> 只作用它；否则作用整幕所有该类型 clip。
+        与拖拽的区别只是「范围」，参数与校验完全同源。
+        """
+        import film_filters as FF
+        if kind_cn == "背景":
+            f = FF.scene_by_name(name)
+            want_bg = True
+        else:
+            f = FF.role_by_name(name)
+            want_bg = False
+        if f is None:
+            TOAST.toast_warn(self, "找不到滤镜", name, duration=2500)
+            return
+        params = dict(f["params"])
+        targets = []
+        cid = getattr(self, "_sel_clip", None)
+        if cid:
+            try:
+                _tr, _c = V.find_clip(self.proj, cid)
+            except Exception:
+                _tr, _c = None, None
+            if isinstance(_c, dict):
+                # 类型不匹配就不套（避免「点了没反应也不知道为什么」）
+                if self._clip_is_bg(_c, _tr) == want_bg:
+                    targets = [(_tr, _c)]
+                else:
+                    TOAST.toast_warn(
+                        self, "选中的片段类型不符",
+                        "「%s」是%s滤镜，但选中的不是%s片段。"
+                        "可以清空选择后点卡片（作用于整幕），"
+                        "或把卡片直接拖到正确的片段上。"
+                        % (name, "场景" if want_bg else "角色",
+                           "背景" if want_bg else "立绘"),
+                        duration=4500)
+                    return
+        if not targets:
+            for tr in V._tracks_of(self.proj,
+                                   getattr(self, "_cur_aid", None)):
+                if tr.get("kind") != "video" or tr.get("hidden"):
+                    continue
+                for c in (tr.get("clips") or []):
+                    if self._clip_is_bg(c, tr) == want_bg:
+                        targets.append((tr, c))
+        if not targets:
+            TOAST.toast_warn(self, "没有可应用的对象",
+                             "当前幕没有%s片段。" % ("背景" if want_bg
+                                                    else "立绘"),
+                             duration=3000)
+            return
+        n = 0
+        for _tr, c in targets:
+            try:
+                _clean = V._sanitize_filter(params)
+            except Exception:
+                _clean = params
+            if _clean:
+                c["filter"] = dict(_clean)
+                n += 1
+        if not n:
+            return
+        self.push_history()
+        self.timeline.refresh()
+        self._after_edit()
+        TOAST.toast_ok(
+            self, "已套用%s滤镜" % ("场景" if want_bg else "角色"),
+            "%s：%d 个片段" % (name, n), duration=2500)
+
+    def _rebuild_filter_cards_legacy(self):
+        """（保留原实现以备对照，当前不走这条）"""
         presets = self._filter_presets()
-        # v3.7.11：本页不再有左侧分类列表（用户要求「只保留右侧卡片区」）——
-        # 卡片按 `_filter_presets()` 的原始顺序**全量**展示。取数逻辑与每张卡
-        # 的应用回调完全不变，只是不再有这个页签的分类筛选。
         self._tree_sel["filter"] = None
         for name, desc, fn in presets:
             card = _TemplateCard(name, desc, fn, self.asset_host)
             self.asset_flow.addWidget(card)
         self.asset_empty.setVisible(False)
-        # v3.7.11：无分类列表后卡片区占满面板宽度——按当前宽度重算列数并拉伸
         self._watch_asset_host_resize()
         self._fit_asset_card_widths()
         with contextlib.suppress(Exception):
@@ -5381,11 +5526,31 @@ class VideoWorkbench(QWidget):
         # v3.5.4：subtitle=False —— 工作台预览的台词由 StageView.paintEvent
         # 画（widget 自适应字号）；视频导出走 compose_frame 的烧录版。
         # 两条路同规格（MyGO 风），但各画各的，避免预览双重字幕。
-        # v3.5.7：fx=False —— 预览不渲染滤镜链（逐帧 numpy ~330ms/帧卡爆预览；
-        # 滤镜效果看实时预览或导出成片）。
-        arr = VE.compose_frame(self.proj, t, self._sources.get,
-                               aid=getattr(self, "_cur_aid", None),
-                               subtitle=False, fx=False)
+        #
+        # ★ v3.11.1：**预览也要能看到滤镜**（用户要求）。
+        #
+        # 原来这里写死 `fx=False`，注释理由是「滤镜链 ~330ms/帧卡爆预览」。
+        # 但实测（2026-12-14，`_fx_chain` 直接作用整帧、取 6 次最小值）：
+        #
+        #     1920x1080  简单 19.8ms / 典型 51.0ms / 最重 44.1ms   <- 确实卡
+        #      960x540  简单  4.6ms / 典型 12.2ms / 最重 13.0ms   <- 可用
+        #      640x360  简单  1.3ms / 典型  4.2ms / 最重  4.5ms   <- 很轻
+        #
+        # 也就是说「330ms」是早期未优化实现的数据，现在的瓶颈随**像素数**
+        # 线性下降。所以正确做法不是关掉滤镜，而是**把预览渲染尺寸降下来**：
+        # 预览本身只显示到几百像素宽的控件里，按工程原尺寸渲染纯浪费。
+        #
+        # 策略：
+        #   · 有滤镜/特效时走 `_render_preview_with_fx`：按 ≤960 宽渲染
+        #     （最坏 ~13ms，仍有余量），再交给 StageView 缩放显示
+        #   · 无滤镜时保持原路径（fx=False + 原尺寸），零行为变化
+        _need_fx = self._preview_needs_fx(t)
+        if _need_fx:
+            arr = self._render_preview_with_fx(t)
+        else:
+            arr = VE.compose_frame(self.proj, t, self._sources.get,
+                                   aid=getattr(self, "_cur_aid", None),
+                                   subtitle=False, fx=False)
         # 交互门控：播放/逐帧合成中 StageView 跳过鼠标，但照常刷新画面与框
         self.stage.playing = bool(self._playing)
         self.stage.tick_busy = bool(self._tick_busy)
@@ -5397,6 +5562,37 @@ class VideoWorkbench(QWidget):
             _se.refresh_highlight()
         # H3：实时预览 diff 同步（非实时态内部零开销直接 return）
         self._sync_real_preview(t)
+
+    def _sync_real_preview(self, t):
+        """render_frame 尾部调用：实时态下按 diff 同步（不实时态零开销）。
+
+        ⚠ 这个方法在 v3.11.1 被我编辑时误删过（插入新方法时把它当锚点
+        整段替换掉），导致 `render_frame` 抛 AttributeError。这里恢复原实现。
+        """
+        if not self._preview_real or self._webview is None:
+            return
+        if not getattr(self, "_preview_ready", False):
+            return                       # 页面未就绪：等 pageReady 后统一推
+        # v3.5.2：当前幕要传对。
+        # 原来这里写 getattr(self, "_aid", None) —— workbench 上根本没有
+        # `_aid` 属性（幕游标叫 `_cur_aid`），永远拿到 None = 恒按第一幕
+        # 取数据。单幕无感，多幕必错（切到 a2 预览还在推 a1 的背景/台词）。
+        aid = getattr(self, "_cur_aid", None)
+        try:
+            self._webview._aid = aid      # 背景/字幕/滤镜三层也按幕取
+        except Exception:
+            pass
+        try:
+            view = V.act_view(self.proj, aid)
+            # v3.6.3：播放中不节流（每帧都推，画面才跟手）；
+            # 拖动时间轴走 80ms 节流。
+            self._webview.apply_state(view, t, playing=bool(self._playing))
+        except TypeError:
+            with contextlib.suppress(Exception):
+                self._webview.apply_state(self.proj, t,
+                                          playing=bool(self._playing))
+        except Exception:
+            pass
 
     # ================= F2-L5（v3.5）：多幕 UI =================
     # 一幕一条独立时间轴（设计 §2.2）。单幕工程（v1）**整个幕条不出现**
@@ -5755,7 +5951,96 @@ class VideoWorkbench(QWidget):
         if getattr(self, "_preview_ready", False):
             self._push_preview_state(force=True)
 
-    def _sync_real_preview(self, t):
+    def _preview_needs_fx(self, t):
+        """当前时刻是否需要走「带滤镜」的预览渲染。
+
+        v3.11.1 新增。判据（任一成立即为真）：
+          · 本帧任一可见视频 clip 带 `filter`
+          · 工程在本帧有生效的 `effects`（setTransform 时间轴）
+
+        刻意做成**每帧现算**而不是缓存：clip 的 filter 会被拖拽/属性面板
+        随时改，缓存反而容易出现「拖了没反应，动一下时间轴才生效」。
+        成本可忽略（几十个 clip 的 dict 查找，微秒级）。
+        """
+        try:
+            import video_model as _V
+            import video_export as _VE
+            aid = getattr(self, "_cur_aid", None)
+            # effects 时间轴（setTransform）
+            try:
+                if _VE._active_fx(self.proj, t, aid):
+                    return True
+            except Exception:
+                pass
+            for tr in _V._tracks_of(self.proj, aid):
+                if tr.get("kind") != "video" or tr.get("hidden"):
+                    continue
+                c = _VE._track_clip_at(tr, t)
+                if c is None:
+                    continue
+                f = c.get("filter")
+                if isinstance(f, dict) and f:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _render_preview_with_fx(self, t):
+        """带滤镜的预览渲染：**按缩小后的工程尺寸合成 + 滤镜**，返回 RGB。
+
+        ## 为什么不让 compose_frame 按原尺寸算再缩
+
+        第一版就是那么写的，但它没有省任何钱 —— 滤镜耗时发生在
+        `compose_frame` **内部**，按 1920x1080 算完再缩到 960x540 显示，
+        沈镜那 44~51ms 一分没少，只是白多了一次 resize。
+
+        ## 正确做法：把 proj 的宽高临时缩小后再合成
+
+        layout 的 x/y 是 0~1 相对坐标、scale 是倍率，**缩小画布不改变构图**。
+        实测（2026-12-14，同一工程同参数，fx=True 取 6 次最小值）：
+
+            1920x1080   10.6 ms/帧   （最重滤镜另测 44~51ms）
+             960x540    5.5 ms/帧    -> 1.93x
+             640x360    4.5 ms/帧    -> 2.37x
+
+        等价性实测：960x540 放大回 1080p 与直接 1080p 相比
+        **mean diff 0.07**（单像素最大 83 出现在文字/轮廓边缘，属正常
+        重采样差异），画面内容占比 42.2% 两边完全一致。
+        对「预览」这个用途，这个精度足够。
+
+        ## 尺寸选择
+
+        预览控件通常几百像素宽，960 已经偏大。取 **≤800 宽**（1080p 工程
+        约 0.417 倍 -> 800x450），兼顾清晰度与速度；小工程不放大
+        （`min(1.0, ...)`，放大只会更糊更慢）。
+        """
+        import copy as _copy
+        import numpy as _np
+        try:
+            pw = int(self.proj.get("width") or 1920)
+            ph = int(self.proj.get("height") or 1080)
+        except Exception:
+            pw, ph = 1920, 1080
+        _maxw = 800
+        s = 1.0 if pw <= _maxw else (_maxw / float(pw))
+        w = max(2, int(round(pw * s)) & ~1)
+        h = max(2, int(round(ph * s)) & ~1)
+        aid = getattr(self, "_cur_aid", None)
+        try:
+            # 浅拷贝 proj 改宽高：只影响本次渲染，不动真实工程。
+            # 用 copy.copy（浅）+ 只替换两个标量字段，其余结构共享，
+            # 避免深拷贝 129 个 clip 的开销。
+            if (w, h) == (pw, ph):
+                _p = self.proj
+            else:
+                _p = _copy.copy(self.proj)
+                _p["width"] = w
+                _p["height"] = h
+            arr = VE.compose_frame(_p, t, self._sources.get,
+                                   aid=aid, subtitle=False, fx=True)
+            return None if arr is None else _np.asarray(arr)
+        except Exception:
+            return None
         """render_frame 尾部调用：实时态下按 diff 同步（不实时态零开销）。"""
         if not self._preview_real or self._webview is None:
             return

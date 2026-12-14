@@ -247,6 +247,55 @@ FILM_FILTERS = [
                 "bloomBlur": 10, "bevel": 1, "bevelThickness": 15,
                 "bevelRotation": 30},
     },
+    {
+        "name": "黄昏重·室外",
+        "desc": "浓重黄昏（户外），橙红压暗",
+        "credit": CREDIT_MAIN,
+        "bg": {
+            "brightness": 0.9, "contrast": 0.8, "saturation": 0.7,
+            "gamma": 0.5, "colorRed": 255, "colorGreen": 205,
+            "colorBlue": 171, "bloom": 0.7, "bloomBrightness": 0.8,
+            "bloomBlur": 10
+        },
+        "fig": {
+            "brightness": 0.4, "contrast": 1.2, "saturation": 0.7,
+            "gamma": 0.8, "colorRed": 255, "colorGreen": 213,
+            "colorBlue": 176, "bloom": 0.5, "bloomBlur": 10,
+            "bevel": 1, "bevelThickness": 18, "bevelRotation": 30,
+            "bevelRed": 255, "bevelGreen": 204, "bevelBlue": 148
+        },
+    },
+    {
+        "name": "黄昏重·室内",
+        "desc": "浓重黄昏（室内），人物压得更暗",
+        "credit": CREDIT_MAIN,
+        "bg": {
+            "brightness": 0.9, "contrast": 0.8, "saturation": 0.7,
+            "gamma": 0.5, "colorRed": 255, "colorGreen": 203,
+            "colorBlue": 171, "bloom": 0.7, "bloomBrightness": 0.9,
+            "bloomBlur": 10
+        },
+        "fig": {
+            "brightness": 0.5, "contrast": 1.2, "saturation": 0.7,
+            "gamma": 0.8, "colorRed": 255, "colorGreen": 208,
+            "colorBlue": 176, "bloom": 0.5, "bloomBlur": 10,
+            "bevel": 1, "bevelThickness": 18, "bevelRotation": 30,
+            "bevelRed": 255, "bevelGreen": 184, "bevelBlue": 148
+        },
+    },
+    {
+        "name": "淡色黄昏变体",
+        "desc": "淡色黄昏的近亲，多了 blur 1 与 gamma 1.1",
+        "credit": CREDIT_KANAME,
+        "bg": None,
+        "fig": {
+            "blur": 1, "brightness": 1, "contrast": 1,
+            "saturation": 1.1, "gamma": 1.1, "colorRed": 255,
+            "colorGreen": 251, "colorBlue": 217, "bloomThreshold": 10,
+            "bevel": 1, "bevelThickness": 15, "bevelSoftness": 1,
+            "bevelRed": 253, "bevelGreen": 255, "bevelBlue": 181
+        },
+    },
 ]
 
 
@@ -257,16 +306,120 @@ def by_name(name):
     return None
 
 
-def apply_to_clip(clip, preset):
-    """把预设写进 clip：背景层参数给背景 clip、人物层参数给立绘 clip。
+# ══════════════════════════════════════════════════════════════════
+#  按作用层拆分：场景滤镜 / 角色滤镜（v3.11.1）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么要拆
+#
+# `FILM_FILTERS` 是「成套」的：每条同时含 bg + fig 两套参数，应用时必须
+# 同时作用于背景轨和立绘轨。整场统一观感时这是对的，但用户常见的需求
+# 是**只调一层**：
+#
+#     · 只给背景加暗角/压暗，人物保持原色
+#     · 只给某个角色加边缘光，背景不动
+#     · 一场戏两个角色，只给其中一个调色
+#
+# 所以额外提供两个**独立目录**，参数完全同源（从同一份 docx 抽取），
+# 只是按层拆开，便于 UI 分两组展示并支持拖到单个 clip。
+#
+# ## 去重规则（**踩过坑，别改**）
+#
+# 只按**参数签名**去重，**不看名字**。
+#
+# 第一版按「归一化名字」去重，把 `黑暗（有灯光）` 和 `黑暗（无灯光）`
+# 当成重复删掉了一条 —— 它们是**两条不同的滤镜**（有光源 vs 无光源，
+# brightness 0.6 vs 0.4、bevel 1 vs 0.2）。名字去掉括号后相同，
+# 参数却不同。按参数签名去重就不会有这个问题。
+#
+# 名字相同 + 参数也相同 = 真重复（docx 里同一配方换了名字写两遍）。
+# 那种情况保留先出现的，把后一个名字记进 `also` 作为别名。
 
-    返回实际写入的参数 dict（可能为空）。调用方负责判断该 clip 是不是
-    背景/立绘（本模块不碰工程结构）。"""
-    if not isinstance(clip, dict) or preset is None: return {}
-    tr_name = str(preset.get("_kind") or "")
+def _pick(key):
+    """从成套预设抽出一层参数，构造按层拆分的目录。"""
+    out = []
+    seen = {}
+    for f in FILM_FILTERS:
+        p = f.get(key)
+        if not isinstance(p, dict) or not p:
+            continue
+        # 参数签名：只比参数，不比名字（见上方「去重规则」）
+        sig = tuple(sorted(p.items()))
+        if sig in seen:
+            item = seen[sig]
+            if f["name"] not in item["also"] and f["name"] != item["name"]:
+                item["also"].append(f["name"])
+            continue
+        item = {
+            "name": f["name"],
+            "desc": f.get("desc") or "",
+            "credit": f.get("credit") or "",
+            "params": dict(p),
+            "also": [],
+            "note": f.get("note") or "",
+        }
+        seen[sig] = item
+        out.append(item)
+    return out
+
+
+SCENE_FILTERS = _pick("bg")
+ROLE_FILTERS = _pick("fig")
+
+
+def scene_by_name(name):
+    """按名字查场景滤镜（也认别名）。"""
+    for f in SCENE_FILTERS:
+        if f["name"] == name or name in f.get("also", []):
+            return f
+    return None
+
+
+def role_by_name(name):
+    """按名字查角色滤镜（也认别名）。"""
+    for f in ROLE_FILTERS:
+        if f["name"] == name or name in f.get("also", []):
+            return f
+    return None
+
+
+def catalog(kind="both"):
+    """给 UI 用的卡片目录。
+
+    kind: 'scene' / 'role' / 'both'
+    返回 [{kind, name, desc, credit, params, also, note}]
+    """
+    if kind == "scene":
+        return [dict(f, kind="scene") for f in SCENE_FILTERS]
+    if kind == "role":
+        return [dict(f, kind="role") for f in ROLE_FILTERS]
+    return ([dict(f, kind="scene") for f in SCENE_FILTERS]
+            + [dict(f, kind="role") for f in ROLE_FILTERS])
+
+
+def apply_to_clip(clip, preset, kind=None):
+    """把参数写进 clip["filter"]。
+
+    preset 可以是：
+      · 场景/角色目录的条目（带 `params`）—— 直接用
+      · 成套条目（带 bg/fig）—— 按 kind 取对应层
+
+    返回实际写入的 dict（空 = 没写）。调用方负责判断 clip 类型。
+    """
+    if not isinstance(clip, dict) or preset is None:
+        return {}
     filt = None
-    if tr_name == "bg": filt = preset.get("bg")
-    elif tr_name == "fig": filt = preset.get("fig")
-    if not filt: return {}
+    if isinstance(preset.get("params"), dict):
+        filt = preset["params"]
+    else:
+        k = str(kind or preset.get("_kind") or "")
+        if k in ("scene", "bg"):
+            filt = preset.get("bg")
+        elif k in ("role", "fig"):
+            filt = preset.get("fig")
+        else:
+            filt = preset.get("bg")
+    if not isinstance(filt, dict) or not filt:
+        return {}
     clip["filter"] = dict(filt)
     return clip["filter"]
