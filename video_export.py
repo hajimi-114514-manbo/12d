@@ -1797,8 +1797,29 @@ def _fx_dotfilm(rgb, p, ctx):
     np.clip(rgb, 0, 255, out=rgb)
 
 
-def _fx_chain(rgb, p, ctx):
-    """bg 层滤镜链（rgb: float32 0..255，就地修改）。"""
+def _fx_chain(rgb, p, ctx, apply_bevel=None):
+    """滤镜链（rgb: float32 0..255，就地修改）。
+
+    `apply_bevel`：**bevel 是否在本函数里执行**。
+      · None（默认）= 自动判断：只在「3 通道 RGB（背景层）」时执行
+      · True / False = 强制
+
+    ★ v3.11.3（评审 P1）：修 Bevel 双重执行。
+
+    背景层走本函数（纯 RGB、满幅不透明），没有 alpha 轮廓，
+    `_fx_bevel` 改用**亮度梯度**当轮廓源；立绘层走 `_fx_chain_rgba`，
+    它有真实 alpha 轮廓，在外层单独调一次 `_fx_bevel`。
+
+    但 `_fx_chain_rgba` 内部会先调本函数处理 RGB —— 于是立绘的 bevel
+    被执行了**两次**：
+        第 1 次（本函数）：把 RGB 包装成全不透明 RGBA，用亮度梯度算，
+                          于是**人物内部的发丝/眼睛/衣服纹理也被当成轮廓**
+        第 2 次（外层）：用真实 alpha 轮廓再算一遍
+    实测这会在复杂模型上产生不符合预期的亮边。
+
+    现在：本函数只在 3 通道输入（背景）时自动执行 bevel；
+    `_fx_chain_rgba` 显式传 `apply_bevel=False`，自己在外面调一次。
+    """
     import cv2
     px = _fx_num(p.get("pixelSize"))
     # v3.11.1：dotFilm 打开时不做马赛克 —— 两者都吃 pixelSize，
@@ -1851,7 +1872,11 @@ def _fx_chain(rgb, p, ctx):
     #
     # `_fx_bevel` 已改为：没有 alpha 轮廓时用**亮度梯度**当轮廓源，
     # 并且只给颜色键也按默认强度出效果。这里补一个 4 通道包装喂给它。
-    if any(k.startswith("bevel") for k in p):
+    #
+    # ★ v3.11.3（评审 P1）：加 `apply_bevel` 闸门，避免立绘层被执行两次。
+    _do_bevel = (rgb.ndim == 3 and rgb.shape[2] == 3
+                 if apply_bevel is None else bool(apply_bevel))
+    if _do_bevel and any(k.startswith("bevel") for k in p):
         try:
             _rgba = np.dstack([rgb.astype(np.uint8),
                                np.full(rgb.shape[:2], 255, np.uint8)])
@@ -2101,7 +2126,11 @@ def _fx_chain_rgba(frgba, p, ctx):
     """fig 层滤镜（非预乘 RGBA：调色作用于 rgb，alpha 参数乘 alpha 通道）。"""
     import cv2
     rgb = frgba[..., :3].astype(np.float32)
-    _fx_chain(rgb, p, ctx)
+    # ★ v3.11.3（评审 P1）：`apply_bevel=False` —— 立绘的 bevel 由本函数
+    # 在下面用**真实 alpha 轮廓**单独执行一次。若让 _fx_chain 也执行一遍，
+    # 它会拿「亮度梯度」当轮廓（人物内部纹理也被当成边缘），于是立绘吃到
+    # 两次边缘光，实测在复杂模型上产生不符合预期的亮边。
+    _fx_chain(rgb, p, ctx, apply_bevel=False)
     # v3.5.8：饱和转换替代 clip+astype（≤1 灰阶舍入差，见 _gamma_apply）
     frgba[..., :3] = cv2.multiply(rgb, 1.0, dtype=cv2.CV_8U)
     # v3.8.0：边缘光/倒角 —— 必须放在调色之后、alpha 乘法之前：
@@ -4147,8 +4176,32 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             # 整层缓存只在「所有立绘都没有各自滤镜」或「全部签名稳定」时可用
             fsig = (tuple(_fx_sigs) if _fx_sigs and all(
                 s is not None for s in _fx_sigs) else None)
+            # ★ v3.11.3（评审 P2）：缓存键必须**同时**含 clip 自己的滤镜签名。
+            #
+            # 原来只有槽位滤镜 `fsig`，没有 `clip["filter"]`。于是当
+            # 「立绘是静态图」+「槽位有可缓存的时间轴滤镜」+「clip 自己
+            # 又用了不同滤镜」三者同时成立时，换 clip 滤镜会**命中旧缓存**，
+            # 画出上一个滤镜的结果。
+            #
+            # 拿不到签名（含不可哈希值等）就整层禁用缓存，宁可慢也不要错。
+            _clip_sigs = []
+            for _j in fig_jobs:
+                _c = _j[4] if len(_j) > 4 else None
+                _cf = (_c or {}).get("filter") if isinstance(_c, dict) else None
+                if _cf:
+                    # clip 滤镜可能已被继承/合并，先与槽位滤镜合并再取签名
+                    _sl = str(_j[3]) if len(_j) > 3 else ""
+                    _merged = dict(fig_fx_by_slot.get(_sl) or {})
+                    if isinstance(_cf, dict):
+                        _merged.update(_cf)
+                    _clip_sigs.append(_fx_sig(_merged))
+                else:
+                    _clip_sigs.append(_fx_sig(
+                        fig_fx_by_slot.get(str(_j[3]) if len(_j) > 3 else "")))
+            csig = (tuple(_clip_sigs) if _clip_sigs and all(
+                s is not None for s in _clip_sigs) else None)
             fkey = None
-            if fsig is not None and fig_jobs and \
+            if csig is not None and fig_jobs and \
                     all(st for _i, _l, st, *_r in fig_jobs):
                 fkey = tuple(
                     (id(img), round(float(lay["x"]), 6),
@@ -4156,7 +4209,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                      round(float(lay["scale"]), 6),
                      round(float(lay["rot"]), 6))
                     for img, lay, _st, *_r in fig_jobs) \
-                    + (fsig, _job_slots, W, H)
+                    + (csig, _job_slots, W, H)
             if fkey is not None:
                 hit = _fx_cache_get(_FIG_FX_CACHE, fkey)
                 if hit is not None:
@@ -4890,6 +4943,16 @@ def _fade_env(n, sr, fade_in, fade_out):
     return env
 
 
+# v3.11.3：最近一次 mix_audio() 里混失败的配音 [(path, 错误), ...]。
+# 导出结束后读它做汇总告警（见 export_check_summary）。
+_LAST_VOICE_MIX_ERRORS = []
+
+
+def voice_mix_errors():
+    """最近一次混音里失败的配音列表（供导出后汇总告警）。"""
+    return list(_LAST_VOICE_MIX_ERRORS)
+
+
 def proj_uses_pan(proj, aid=None):
     """工程里是否有任何 clip 用了声道（静态 pan != 0 或 pan_keyframes >= 2）。
 
@@ -4904,6 +4967,11 @@ def proj_uses_pan(proj, aid=None):
         return False
     try:
         for tr in V._tracks_of(proj, aid):
+            # ★ v3.11.3（评审 P2）：隐藏轨不参与混音，也不该让导出变立体声。
+            # 原来没判隐藏 -> 一条被隐藏的音频轨用了声道，就会让整条导出
+            # 变成双声道（体积翻倍），而那条轨的声音根本不进成品。
+            if tr.get("hidden"):
+                continue
             for c in (tr.get("clips") or []):
                 if V.pan_enabled(c):
                     return True
@@ -5053,7 +5121,18 @@ def mix_audio(proj, sr=44100, aid=None, channels=1):
             # 无关键帧且静态值为默认时完全不生成包络（零开销）。
             _has_gkf = len(V.gain_keyframes(c)) >= 2
             _has_pkf = len(V.pan_keyframes(c)) >= 2
-            if _has_gkf or _has_pkf:
+            # ★ v3.11.3（评审 P0-1）：**静态 pan 也必须生成声像曲线**。
+            #
+            # 原来只有 `_has_pkf`（>=2 帧关键帧）时才构造 `_parr`，
+            # 静态 `clip["pan"]` 完全没进混音。结果：
+            #   · `proj_uses_pan()` 认得出静态 pan -> 输出变立体声
+            #   · 但左右声道仍按居中分配
+            #   · UI 滑块显示偏右，导出的声音仍然居中
+            # 实测三种 pan（-0.9 / 0 / +0.9）L/R 全是 1.000，即完全没生效。
+            _static_pan = V._sanitize_pan(c.get("pan"))
+            _need_pan = _has_pkf or (_stereo and _static_pan is not None
+                                     and abs(_static_pan) > 1e-6)
+            if _has_gkf or _has_pkf or _need_pan:
                 # clip 内相对秒序列（向量化插值，不做逐样本 Python 循环 ——
                 # 一首 4 分钟的歌有 1000 万样本，循环会慢到不可用）
                 _ms = (np.arange(len(seg), dtype=np.float64)
@@ -5064,6 +5143,10 @@ def mix_audio(proj, sr=44100, aid=None, channels=1):
                     _garr = None
                 if _has_pkf:
                     _parr = _kf_curve_np(V.pan_keyframes(c), _ms, 0.0)
+                elif _need_pan:
+                    # 静态 pan -> 常数曲线（不生成也行，但统一成曲线可让
+                    # 下游只有一条代码路径，避免再漏）
+                    _parr = np.full(len(seg), float(_static_pan), np.float32)
                 else:
                     _parr = None
             else:
@@ -5151,6 +5234,8 @@ def mix_audio(proj, sr=44100, aid=None, channels=1):
     except Exception:
         _vcs = []
     _n_voice = 0
+    # v3.11.3：记录混音失败的配音（不再静默丢弃）
+    _voice_mix_errors = []
     for vc in _vcs:
         try:
             vpath = str(vc.get("path") or "")
@@ -5180,13 +5265,43 @@ def mix_audio(proj, sr=44100, aid=None, channels=1):
             if not len(seg):
                 continue
             take = min(len(seg), total - at)
-            buf[at:at + take] = np.clip(
-                buf[at:at + take].astype(np.int32)
-                + seg[:take].astype(np.int32), -32768, 32767).astype(np.int16)
+            # ★ v3.11.3（评审 P0-2）：立体声模式下必须按 2 通道写入。
+            #
+            # 原来这里是**手写的单声道加法**：
+            #     buf[at:at+take] = np.clip(buf[at:at+take].astype(int32)
+            #                                + seg[:take].astype(int32), ...)
+            # 立体声时 buf 是 (N,2)、seg 是 (N,) -> 广播失败抛 ValueError，
+            # 而这个异常被外层 `except Exception: continue` **静默吞掉**。
+            # 后果：工程里只要有一条音频轨用了声道，**所有 dialogue 配音
+            # 从成品里消失**，且不报错、不告警。
+            #
+            # 实测：立体声 + 有配音 的输出与「只有 BGM 无配音」逐字节相同。
+            if _stereo:
+                # 配音是单声道素材，默认居中（等功率 cos/sin 各 0.707*√2=1.0）
+                _seg2 = np.stack([seg.astype(np.float32),
+                                  seg.astype(np.float32)], axis=1)
+                _seg2 = np.clip(_seg2, -32768, 32767).astype(np.int16)
+                _place_stereo(buf, _seg2[:take], at)
+            else:
+                buf[at:at + take] = np.clip(
+                    buf[at:at + take].astype(np.int32)
+                    + seg[:take].astype(np.int32),
+                    -32768, 32767).astype(np.int16)
             any_a = True
             _n_voice += 1
-        except Exception:
+        except Exception as _ve:
+            # ★ v3.11.3：不再静默。混音是成片音频的唯一来源，
+            # 「某个配音混失败」必须让人知道，否则成片少了台词却无人察觉。
+            _voice_mix_errors.append((str(vc.get("path") or "?"),
+                                      "%s: %s" % (type(_ve).__name__, _ve)))
             continue
+    # v3.11.3：把本次混音的失败记录暴露到模块级，供导出结束汇总告警。
+    #
+    # 为什么不改返回值：`mix_audio` 有 6 处调用方（export_parallel /
+    # export_audio_only / workbench 预览 / 视频导出 2 处），改签名会牵连
+    # 全部；而「混音失败」是诊断信息，不是控制流。
+    global _LAST_VOICE_MIX_ERRORS
+    _LAST_VOICE_MIX_ERRORS = list(_voice_mix_errors)
     return buf if any_a and np.any(buf) else None
 
 

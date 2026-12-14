@@ -428,6 +428,70 @@ def prev_clip_of(track, clip):
     return prev
 
 
+def _effective_state_of(track, clip, _guard=None):
+    """解析 clip 在**它自己结束时刻**的最终有效状态（含跟随链）。
+
+    ★ v3.11.3（评审 P1）：修「连续跟随断链」。
+
+    原实现直接读前驱的**原始**属性：
+        lay = layout_at_abs(prev, t_end)
+        a   = alpha_at(prev, ...)
+        f   = prev.get("filter")
+
+    但前驱自己也可能是「跟随」的 —— 它**实际显示**的值是派生的，
+    而不是它自己存的 layout。于是三段以上连排时链在第二段就断了：
+
+        c1 自己 x=0.2  实际 0.2
+        c2 自己 x=0.8  跟随 c1 -> 实际 0.2
+        c3 自己 x=0.9  跟随 c2 -> 读到 c2 的**原始** 0.8  ← 错！
+
+    正确语义是「继承前驱最终显示的末帧值」，所以要**递归解析**前驱的
+    有效状态。c3 -> 解析 c2 -> c2 跟随 c1 -> 解析 c1 -> c1 用自己的 0.2。
+
+    `_guard` 是防环用的已访问集合（理论上 follow 不可能成环，因为前驱
+    一定更靠前，但数据被手工改坏时可能自引用，必须挡住）。
+
+    返回 (layout, alpha, filter) —— 均为该 clip 在自身末帧的真实值。
+    """
+    if not isinstance(clip, dict):
+        return dict(LAYOUT_DEFAULT), 1.0, None
+    _guard = _guard or set()
+    _key = id(clip)
+    if _key in _guard:
+        # 环（数据异常）-> 断开，退化为用自己的原始值
+        return _own_state_of(clip)
+    _guard.add(_key)
+    try:
+        # 本 clip 自己的静态/关键帧状态（作为「不跟随时的值」）
+        own_lay, own_a, own_f = _own_state_of(clip)
+        if not follow_enabled(clip):
+            return own_lay, own_a, own_f
+        prev = prev_clip_of(track, clip)
+        if prev is None:
+            # 无前驱 -> 保持自己的属性（用户确认的语义）
+            return own_lay, own_a, own_f
+        return _effective_state_of(track, prev, _guard)
+    finally:
+        _guard.discard(_key)
+
+
+def _own_state_of(clip):
+    """clip **不跟随**时的末帧状态：(layout, alpha, filter)。"""
+    try:
+        t_end = float(clip.get("start") or 0.0) + float(clip.get("dur") or 0.0)
+    except (TypeError, ValueError):
+        t_end = float(clip.get("start") or 0.0)
+    lay = dict(layout_at_abs(clip, t_end))
+    lay.pop("keyframes", None)      # 继承的是末帧静态值，不是动画本身
+    try:
+        a = float(alpha_at(clip, max(0.0, t_end - float(
+            clip.get("start") or 0.0))))
+    except Exception:
+        a = 1.0
+    f = clip.get("filter")
+    return lay, a, (dict(f) if isinstance(f, dict) and f else None)
+
+
 def inherited_of(track, clip):
     """「跟随」的继承结果：{layout, alpha, filter} 或 None（未开启/无前驱）。
 
@@ -439,9 +503,8 @@ def inherited_of(track, clip):
     指的是「跟随这件事没东西可跟，所以片段保持自己的属性」——
     **不是**「把属性强制改成居中/100%」。
 
-    第一版按字面实现成「无前驱 -> 返回 LAYOUT_DEFAULT」，结果把第一个
-    clip 自己拖好的 layout（x=0.25/scale=0.5）覆盖成默认值，实测渲染出来
-    x=0.5/scale=1.0 —— 用户的构图被凭空重置，明显是 bug。
+    ★ v3.11.3：改为走 `_effective_state_of`，支持**连续跟随**
+    （c3 跟随 c2、c2 跟随 c1 时，c3 得到 c1 的值，而不是 c2 的原始值）。
     """
     if not follow_enabled(clip):
         return None
@@ -449,22 +512,12 @@ def inherited_of(track, clip):
     if prev is None:
         # 没有前驱 -> 跟随无事可做，保持本 clip 自己的属性
         return None
-    # 前驱的**末帧**时刻 = start + dur
+    # 递归解析前驱的**最终有效状态**（它的跟随链也要解开）
+    lay, a, f = _effective_state_of(track, prev)
     try:
         t_end = float(prev.get("start") or 0.0) + float(prev.get("dur") or 0.0)
     except (TypeError, ValueError):
         t_end = float(prev.get("start") or 0.0)
-    lay = layout_at_abs(prev, t_end)
-    # ★ 继承的是**末帧的静态值**，不能把 prev 的 keyframes 一起带过来 ——
-    # 否则本 clip 会重新播一遍 prev 的动画（而不是"从那个位置开始"）。
-    lay.pop("keyframes", None)
-    # alpha 也取末帧采样（含关键帧/淡出）
-    try:
-        a = float(alpha_at(prev, max(0.0, t_end - float(
-            prev.get("start") or 0.0))))
-    except Exception:
-        a = 1.0
-    f = prev.get("filter")
     return {
         "no_prev": False,
         "layout": dict(lay),
@@ -2302,12 +2355,16 @@ def _kf_value_at(kfs, ms, default):
 def gain_at(clip, t=None):
     """clip 在 t（clip 内相对秒）的线性增益。
 
-    优先级：gain_keyframes(>=2) > gain 静态值 > 1.0。
-    与 alpha_at 同口径 —— 有关键帧时忽略静态值，否则用户改静态看不到效果。
+    优先级：gain_keyframes(**>=2 帧**) > gain 静态值 > 1.0。
+
+    ★ v3.11.3（评审 P2）：必须判 **>=2 帧**。
+    原来写的是 `if kfs and t is not None:` —— 单帧也走插值，
+    而导出侧 `gain_enabled()` 要求 >=2 帧、单帧时用静态值。
+    于是「面板显示 0.25、导出用 1.0」：用户看到滑块变了，成片却没变。
     """
     if not isinstance(clip, dict): return 1.0
     kfs = gain_keyframes(clip)
-    if kfs and t is not None:
+    if len(kfs) >= 2 and t is not None:
         try:
             ms = max(0.0, float(t) * 1000.0)
         except (TypeError, ValueError):
@@ -2318,10 +2375,13 @@ def gain_at(clip, t=None):
 
 
 def pan_at(clip, t=None):
-    """clip 在 t（clip 内相对秒）的声道位置（-1 左 ~ +1 右，0 居中）。"""
+    """clip 在 t（clip 内相对秒）的声道位置（-1 左 ~ +1 右，0 居中）。
+
+    优先级：pan_keyframes(**>=2 帧**) > pan 静态值 > 0.0。理由同 gain_at。
+    """
     if not isinstance(clip, dict): return 0.0
     kfs = pan_keyframes(clip)
-    if kfs and t is not None:
+    if len(kfs) >= 2 and t is not None:
         try:
             ms = max(0.0, float(t) * 1000.0)
         except (TypeError, ValueError):
