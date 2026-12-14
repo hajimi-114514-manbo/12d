@@ -3640,8 +3640,15 @@ class VideoWorkbench(QWidget):
         那是既有习惯，且「整场统一」确实是常见需求。
         """
         import film_filters as FF
-        self._tree_sel["filter"] = None
-        sel = getattr(self, "_tree_sel", {}).get("filter")
+        # ★ 不要在这里重置 _tree_sel["filter"]。
+        #
+        # 原来写的是 `self._tree_sel["filter"] = None` —— 而左侧树的点击
+        # 处理会先把选中项写进 _tree_sel，紧接着调本函数重建卡片。
+        # 于是「点『场景滤镜』」-> 写入 sel -> 本函数立刻清成 None ->
+        # 永远显示两组，筛选完全失效（实测点任一项都返回全部 32 张卡）。
+        #
+        # 正确做法：读当前选中项，有筛选就只出对应组。
+        sel = self._tree_sel.get("filter")
 
         def _add_group(title, items, kind_cn):
             if not items:
