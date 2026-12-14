@@ -4,7 +4,7 @@
 > 配套的极简版：[`AI-30秒上下文.md`](AI-30秒上下文.md)（4.5 KB，可直接粘贴）。
 >
 > **当前状态**：代码 v3.11.0（已发版，2026-12-14 凌晨），commit 见 git log 最新。
-> **发版状态**：`version.json` 已是 **v3.11.0**（25 条 patch）。
+> **发版状态**：`version.json` 已是 **v3.11.0**（26 条 patch，含 3.10.3->3.11.0 一跳）。
 > **代码规模**：核心 11 个文件 31,684 行（`video_workbench.py` 7958 最大、
 > `l2d_rig_qt.py` 6730、`video_export.py` 5756、`remote_control.py` 3712）。
 > 2026-12-13 更新：此前记的 28,885 已是 v3.10.3 发版时的口径；之后累计进
@@ -749,7 +749,7 @@ MuppetStudio-Setup-vX.exe
 VERSION         3.10.1
 commit          543d2e5
 回归            26/26
-更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.11.0, 25 patches)
+更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.11.0, 26 patches)
 导出吞吐        4 进程 2.19x（55 秒区间实测）
 单帧合成        205.31 ms（4话 单立绘 1080p）
 活跃工程        4话（511s / 15331 帧）/ 5话（1198.2s）
