@@ -2022,6 +2022,73 @@ class VideoWorkbench(QWidget):
             al.addWidget(btn)
         rl.addLayout(al)
 
+        # ---- 滤镜组（v3.11.1 新增，用户要求「clip 属性里要有滤镜编辑栏」）----
+        #
+        # 为什么不是一个参数一个滑块：`_FILTER_KEYS` 有 20 个数值键 + 6 个
+        # 布尔键，全铺出来要占半屏，而且绝大多数场景只用得上 3~5 个。
+        #
+        # 这里做成「预设下拉 + 常用参数微调 + 清除」三层：
+        #   ① 下拉：直接选场景滤镜/角色滤镜预设（按 clip 类型自动只列适用的那组）
+        #   ② 微调：亮度/对比度/饱和度/边缘光 4 个最常用滑块，改动实时写入
+        #   ③ 清除：一键回到原片
+        #
+        # 参数全走 `clip["filter"]`，与拖拽卡片、联动命令完全同一份数据。
+        self.fx_group = StrongBodyLabel("滤镜", right)
+        self.fx_group.setVisible(False)
+        rl.addWidget(self.fx_group)
+
+        _fxr = QHBoxLayout()
+        _fxr.setSpacing(6)
+        self.cmb_fx = ComboBox(right)
+        self.cmb_fx.setToolTip(
+            "选择滤镜预设。\n"
+            "背景片段只列「场景滤镜」，立绘片段只列「角色滤镜」——\n"
+            "两类的参数指向不同层，混用会让观感不对。")
+        self.cmb_fx.currentIndexChanged.connect(self._fx_preset_changed)
+        _fxr.addWidget(self.cmb_fx, 1)
+        self.btn_fx_clear = PushButton("清除", right)
+        self.btn_fx_clear.setFixedHeight(26)
+        self.btn_fx_clear.setToolTip("移除该片段的滤镜，回到原片观感")
+        self.btn_fx_clear.clicked.connect(self._fx_clear)
+        _fxr.addWidget(self.btn_fx_clear)
+        rl.addLayout(_fxr)
+
+        # 常用参数微调（4 个滑块，覆盖 90% 的调需求）
+        self.fx_sliders = {}
+        for _lab, _key, _lo, _hi, _init in (
+                ("亮度", "brightness", 0, 200, 100),
+                ("对比度", "contrast", 0, 200, 100),
+                ("饱和度", "saturation", 0, 200, 100),
+                ("边缘光", "bevel", 0, 200, 0)):
+            _row = QHBoxLayout()
+            _row.setSpacing(6)
+            _row.addWidget(CaptionLabel(_lab, right))
+            _sld = Slider(Qt.Horizontal, right)
+            _sld.setRange(_lo, _hi)
+            _sld.setValue(_init)
+            _sld.valueChanged.connect(
+                lambda _v, k=_key: self._fx_slider_changed(k))
+            setattr(self, "sld_fx_" + _key, _sld)
+            _row.addWidget(_sld, 1)
+            _sp = TH.fix_spinbox(SpinBox(right))
+            _sp.setRange(_lo, _hi)
+            _sp.setSuffix(" %")
+            _sp.setValue(_init)
+            _sp.setFixedWidth(78)
+            _sp.valueChanged.connect(
+                lambda _v, k=_key: self._fx_spin_changed(k))
+            setattr(self, "spin_fx_" + _key, _sp)
+            _row.addWidget(_sp)
+            self.fx_sliders[_key] = (_sld, _sp)
+            rl.addLayout(_row)
+            setattr(self, "_fx_row_" + _key, _row)
+
+        # 滤镜摘要（"已应用：火光/爆炸（5 个参数）" / "无滤镜"）
+        self.fx_hint = CaptionLabel("", right)
+        self.fx_hint.setWordWrap(True)
+        self.fx_hint.setVisible(False)
+        rl.addWidget(self.fx_hint)
+
         # ---- puppet 预置动作/表情：下拉 + 预览按钮（C2）----
         self.act_group = StrongBodyLabel("预置动作 / 表情", right)
         self.act_group.setVisible(False)
@@ -6386,6 +6453,222 @@ class VideoWorkbench(QWidget):
             return None
         return tl
 
+    # ============ v3.11.1：clip 属性面板的滤镜编辑栏 ============
+    #
+    # 设计见属性面板构造处的注释（预设下拉 + 4 个常用参数微调 + 清除）。
+    # 所有写入都走 `clip["filter"]`，与拖拽卡片 / 联动命令同一份数据，
+    # 所以「面板改的」和「拖进去的」永远一致。
+
+    def _fx_scope(self, c):
+        """该 clip 该用哪一组滤镜：'scene' / 'role' / None。
+
+        判定与导出/时间轴拖拽同口径（三处必须一致，否则会出现
+        「面板列的预设和拖拽接受的类型不匹配」）。
+        """
+        try:
+            _tr, _c = V.find_clip(self.proj, (c or {}).get("id"))
+        except Exception:
+            _tr, _c = None, c
+        if not isinstance(_c, dict):
+            return None
+        _nm = str((_tr or {}).get("name") or "").upper()
+        _lay = _c.get("layout") or {}
+        _sd = _c.get("source") or {}
+        if _nm.startswith("BG") or bool(_lay.get("cover")):
+            return "scene"
+        if _nm.startswith("FIG") or _sd.get("kind") == "puppet":
+            return "role"
+        return None
+
+    def _fx_current_clip(self):
+        """取当前该编辑滤镜的 clip。
+
+        优先用时间轴的选中项（`_sel_clip_obj`），失败则回退到
+        `self._sel_clip`（属性面板自己的选中 id）。
+
+        为什么要有回退：`_sel_clip_obj` 走 `timeline.selected_clip_id()`，
+        而某些流程（如程序化设置选中、测试、刚落盘还没刷新时间轴）只有
+        `_sel_clip` 有值。只认一条路的话，面板会「看着有控件但改不动」。
+        """
+        c = self._sel_clip_obj()
+        if isinstance(c, dict):
+            return c
+        cid = getattr(self, "_sel_clip", None)
+        if cid:
+            with contextlib.suppress(Exception):
+                _tr, _c = V.find_clip(self.proj, cid)
+                if isinstance(_c, dict):
+                    return _c
+        return None
+
+    def _refresh_fx_ui(self, c=None):
+        """按当前 clip 刷新滤镜栏（下拉列表 + 滑块值 + 摘要）。
+
+        只对**视频轨**的 clip 显示（音频没有画面，滤镜无意义）。
+        """
+        try:
+            import film_filters as FF
+        except Exception:
+            return
+        if c is None:
+            c = self._fx_current_clip()
+        show = isinstance(c, dict) and self._fx_scope(c) is not None
+        for w in (self.fx_group, self.cmb_fx, self.btn_fx_clear,
+                  self.fx_hint):
+            with contextlib.suppress(Exception):
+                w.setVisible(show)
+        for _k, (_sld, _sp) in self.fx_sliders.items():
+            for w in (_sld, _sp):
+                with contextlib.suppress(Exception):
+                    w.setVisible(show)
+            with contextlib.suppress(Exception):
+                getattr(self, "_fx_row_" + _k)
+        if not show:
+            return
+
+        scope = self._fx_scope(c)
+        # ---- 下拉列表：只列适用的那一组 + 一个「无滤镜」 ----
+        self._fx_loading = True
+        try:
+            self.cmb_fx.clear()
+            self.cmb_fx.addItem("（无滤镜）")
+            items = (FF.SCENE_FILTERS if scope == "scene"
+                     else FF.ROLE_FILTERS)
+            self._fx_items = items
+            for f in items:
+                self.cmb_fx.addItem(f["name"])
+        finally:
+            self._fx_loading = False
+
+        # ---- 当前值回填 ----
+        cur = c.get("filter") if isinstance(c.get("filter"), dict) else None
+        idx = 0
+        label = "无滤镜"
+        if cur:
+            # 找参数完全一致的预设（用户可能只改了某几个键，那就对不上）
+            best = None
+            for i, f in enumerate(getattr(self, "_fx_items", []), start=1):
+                if f["params"] == cur:
+                    best = i
+                    break
+            if best is not None:
+                idx = best
+                label = self._fx_items[best - 1]["name"]
+            else:
+                label = "自定义"
+        self._fx_loading = True
+        try:
+            self.cmb_fx.setCurrentIndex(idx)
+        finally:
+            self._fx_loading = False
+
+        # ---- 4 个滑块：按参数回填（百分比化，1.0 = 100%）----
+        specs = (("brightness", 1.0, 100.0), ("contrast", 1.0, 100.0),
+                 ("saturation", 1.0, 100.0), ("bevel", 1.0, 0.0))
+        for key, mul, zero_default in specs:
+            _sld, _sp = self.fx_sliders[key]
+            if cur is None:
+                v = int(round(zero_default))
+            else:
+                raw = cur.get(key)
+                v = (int(round(float(raw) * mul))
+                     if isinstance(raw, (int, float)) else int(round(
+                         zero_default)))
+                v = max(0, min(200, v))
+            for w in (_sld, _sp):
+                with contextlib.suppress(Exception):
+                    w.blockSignals(True)
+                    w.setValue(v)
+                    w.blockSignals(False)
+
+        with contextlib.suppress(Exception):
+            n = len(cur or {})
+            self.fx_hint.setText(
+                ("已应用：%s（%d 个参数）" % (label, n)) if cur
+                else "无滤镜（可在下拉里选，或从左侧滤镜页拖卡片到片段上）")
+            self.fx_hint.setVisible(True)
+
+    def _fx_write(self, params):
+        """把参数写进当前 clip 并刷新（统一入口，保证历史/预览一致）。"""
+        c = self._fx_current_clip()
+        if not isinstance(c, dict):
+            return False
+        try:
+            clean = V._sanitize_filter(dict(params)) if params else None
+        except Exception:
+            clean = dict(params) if params else None
+        if clean:
+            c["filter"] = dict(clean)
+        else:
+            c.pop("filter", None)
+        with contextlib.suppress(Exception):
+            self.push_history()
+        with contextlib.suppress(Exception):
+            self.timeline.refresh()
+        with contextlib.suppress(Exception):
+            self._after_edit()
+        with contextlib.suppress(Exception):
+            self._refresh_fx_ui(c)
+        return True
+
+    def _fx_preset_changed(self, idx):
+        """下拉选了某个预设（0 = 无滤镜）。"""
+        if getattr(self, "_fx_loading", False):
+            return
+        if idx <= 0:
+            self._fx_write(None)
+            return
+        items = getattr(self, "_fx_items", [])
+        if not (1 <= idx <= len(items)):
+            return
+        self._fx_write(dict(items[idx - 1]["params"]))
+
+    def _fx_slider_changed(self, key):
+        """拖滑块改单个参数（百分比 -> 倍率）。"""
+        if getattr(self, "_fx_loading", False):
+            return
+        c = self._fx_current_clip()
+        if not isinstance(c, dict):
+            return
+        _sld, _sp = self.fx_sliders[key]
+        v = _sld.value()
+        with contextlib.suppress(Exception):
+            _sp.blockSignals(True)
+            _sp.setValue(v)
+            _sp.blockSignals(False)
+        cur = c.get("filter")
+        merged = dict(cur) if isinstance(cur, dict) else {}
+        if key == "bevel":
+            # 边缘光：0 表示关闭（删键），否则 0~2 的强度
+            if v <= 0:
+                for k in ("bevel", "bevelThickness", "bevelRotation",
+                          "bevelRed", "bevelGreen", "bevelBlue",
+                          "bevelSoftness"):
+                    merged.pop(k, None)
+            else:
+                merged["bevel"] = round(v / 100.0, 3)
+                merged.setdefault("bevelThickness", 12)
+                merged.setdefault("bevelRotation", 30)
+        else:
+            merged[key] = round(v / 100.0, 3)
+        self._fx_write(merged or None)
+
+    def _fx_spin_changed(self, key):
+        """改数字框（与滑块同步）。"""
+        if getattr(self, "_fx_loading", False):
+            return
+        _sld, _sp = self.fx_sliders[key]
+        v = _sp.value()
+        with contextlib.suppress(Exception):
+            _sld.blockSignals(True)
+            _sld.setValue(v)
+            _sld.blockSignals(False)
+        self._fx_slider_changed(key)
+
+    def _fx_clear(self):
+        """清除当前 clip 的滤镜。"""
+        self._fx_write(None)
+
     def _on_alpha_kf_selected(self, clip_id, t_ms):
         """时间轴上点选了某个不透明度关键帧圆点（v3.11.16）。
 
@@ -6416,6 +6699,10 @@ class VideoWorkbench(QWidget):
     def _refresh_alpha_ui(self, c=None):
         """按当前 clip + 播放头刷新滑块/菱形/提示。"""
         if c is None:
+            # 注意：这里保持 `_sel_clip_obj`（不是 `_fx_current_clip`）。
+            # 不透明度的语义是「严格跟着时间轴选中走」；而 `_fx_current_clip`
+            # 多了 `_sel_clip` 回退，是为滤镜面板在「时间轴还没刷新」时
+            # 仍能工作而加的。两者混用会让 alpha 在边界情况下改错 clip。
             c = self._sel_clip_obj()
         if not isinstance(c, dict):
             return
@@ -6622,6 +6909,19 @@ class VideoWorkbench(QWidget):
                 self._refresh_alpha_ui(c)
             else:
                 self.alpha_kf_hint.setVisible(False)
+        # ★ v3.11.1：滤镜组（只对视频轨的 clip 显示 —— 音频没画面）
+        with contextlib.suppress(Exception):
+            if on:
+                self._refresh_fx_ui(c)
+            else:
+                for _w in (self.fx_group, self.cmb_fx, self.btn_fx_clear,
+                           self.fx_hint):
+                    with contextlib.suppress(Exception):
+                        _w.setVisible(False)
+                for _k, (_sld, _sp) in getattr(self, "fx_sliders", {}).items():
+                    for _x in (_sld, _sp):
+                        with contextlib.suppress(Exception):
+                            _x.setVisible(False)
         # puppet 预置动作组：仅 puppet 片段显示
         is_puppet = bool(on and (c.get("source") or {}).get("kind") == "puppet")
         self.act_group.setVisible(is_puppet)
