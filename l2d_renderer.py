@@ -91,25 +91,53 @@ _RENDERER_LOCK = threading.Lock()
 #
 # ## 取值
 #
-#     （未设/空）  -> twe   保持现状，零风险
-#     twe          -> 强制 QtWebEngine
+#     （未设/空）  -> node（v3.11.1 起默认，见下方崩溃记录）
+#     twe          -> 强制 QtWebEngine（**已知会崩，仅兼容保留**）
 #     node         -> 强制 Node；初始化失败**不自动回退**（便于暴露问题）
 #     auto         -> 优先 Node，失败回退 twe
 #
 # ## 回退
 #
-#     set MUPPET_L2D_BACKEND=twe     立刻回到 QtWebEngine
+#     set MUPPET_L2D_BACKEND=twe     回到 QtWebEngine（不推荐，见下）
 #
+# ## ★ v3.11.1：默认从 twe 改成 node（修「export.run 让进程消失」）
+#
+# 2026-12-14 用户报「调用 export.run 后主进程直接崩溃（连接被 reset，
+# Studio 进程消失）」。用 CrashDumps 里的 minidump 定位到：
+#
+#     python.exe.7980.dmp  00:22:40  BREAKPOINT 0x80000003
+#     python.exe.9436.dmp  00:21:37  BREAKPOINT 0x80000003
+#     两者地址完全相同：Qt6WebEngineCore.dll + 0x492C1B3
+#
+# 也就是说：崩溃发生在 **QtWebEngine 内部**，不是 Python 异常，
+# 所以「连接被 reset」而拿不到任何错误回包 —— 整个进程被带走了。
+# export.run 走的是同进程渲染（wb._start_export -> 主线程预渲染 + 泵），
+# 一旦 WebEngine 断言/崩，Studio 就没了。
+#
+# 同类崩溃还有两次（Qt6Gui / Qt6Quick 的 ACCESS_VIOLATION），
+# 说明这套 WebEngine 在长时导出 + 多线程下的稳定性本来就成问题。
+#
+# Node 后端不走 WebEngine（独立 child_process + headless-gl），
+# 从根上避开这条崩溃路径，且实测比 TWE 快 2.68x（画质 IoU 0.9990）。
+# 所以默认切过去。要回到老行为：set MUPPET_L2D_BACKEND=twe
 _L2D_BACKEND_RAW = str(
     os.environ.get("MUPPET_L2D_BACKEND", "") or "").strip().lower()
-if _L2D_BACKEND_RAW in ("", "twe", "webengine", "qt", "0", "false"):
-    L2D_BACKEND = "twe"
-elif _L2D_BACKEND_RAW in ("node", "gl", "native", "1", "true"):
+if _L2D_BACKEND_RAW in ("", "node", "gl", "native", "1", "true"):
+    # v3.11.1：默认 node（空值也走 node）。
+    # 注意：node 依赖 gl 原生模块 + live2d.min.js，缺任何一项
+    # 由 _node_available() 在首次使用时判定并给出明确原因，
+    # 不会静默失败（v3.11.0 已修过「silently fall back to TWE」）。
     L2D_BACKEND = "node"
+elif _L2D_BACKEND_RAW in ("twe", "webengine", "qt"):
+    L2D_BACKEND = "twe"
+elif _L2D_BACKEND_RAW == "0" or _L2D_BACKEND_RAW == "false":
+    L2D_BACKEND = "twe"
 elif _L2D_BACKEND_RAW == "auto":
     L2D_BACKEND = "auto"
 else:
-    L2D_BACKEND = "twe"          # 未知值一律保守回退
+    # 未知值：保守回退到 node（而不是 twe）—— twe 会崩，
+    # 回退到一个会崩的后端没有意义。
+    L2D_BACKEND = "node"
 
 _NODE_RENDERER = None
 _NODE_LOCK = threading.Lock()
@@ -151,10 +179,18 @@ def _ensure_node_py_dir():
         cands.append(v)
     here = os.path.dirname(os.path.abspath(__file__))
     cands += [
+        # ★ v3.11.1：**仓库内布局**（首选，用于打包分发）
+        # l2d_native/python/node_l2d_renderer.py
+        # 原来只写了 l2d_native（少一层 python），导致打包后
+        # 这里判「不存在」-> 落到开发机兜底路径 -> 用户机上找不到 -> 崩。
+        os.path.join(here, "l2d_native", "python"),
+        # 兼容：万一哪天把 python/ 拉平了
         os.path.join(here, "l2d_native"),
+        # 开发机布局（相对 ../l2d_proto/python）
         os.path.join(here, "..", "l2d_proto", "python"),
         os.path.join(here, "..", "..", "scripts", "temp",
                      "l2d_proto", "python"),
+        # 开发机固定路径（兜底，仅本机有效）
         r"D:\scripts\temp\l2d_proto\python",
     ]
     _NODE_PY_DIR_CACHE["cands"] = list(cands)

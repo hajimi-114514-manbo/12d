@@ -142,6 +142,24 @@ os.chdir(argv["studio"])
 # 离屏下 WebGL 拿不到 GPU 上下文（实测 alpha 全空），必须真窗口（移出屏幕）
 os.environ.pop("QT_QPA_PLATFORM", None)
 
+# ★ v3.11.1：**子进程显式走 node 后端**（不继承父进程的 twe）
+#
+# 为什么必须在这里设：
+#   父进程可能是 twe（用户没设环境变量，或老工程沿用默认），
+#   子进程继承后每个子进程都会拉起**一整套 QtWebEngine**。
+#   实测代价（7话 900 帧，parallel=1）：
+#       compose 119.5 s = 133 ms/帧   ← 同进程只要 9.9 ms/帧
+#   慢 13 倍，而且正是 Qt6WebEngineCore 崩溃的那个组件。
+#
+#   设成 node 后子进程用独立 child_process + headless-gl，
+#   不走 WebEngine，既避开崩溃也快得多。
+#
+# 保留覆盖能力：父进程显式设了 MUPPET_L2D_BACKEND=twe 时不覆盖
+# （便于排查「node 出问题想退回」的场景）。
+_bk = str(os.environ.get("MUPPET_L2D_BACKEND", "") or "").strip().lower()
+if _bk not in ("twe", "webengine", "qt"):
+    os.environ["MUPPET_L2D_BACKEND"] = "node"
+
 import numpy as np
 import cv2
 from PySide6.QtWidgets import QApplication
@@ -255,6 +273,26 @@ def main():
         if animate:
             import l2d_pump as LPM
             LPM.pump().configure(True, fps, workers)
+            # ★ v3.11.1：**告诉泵实际输出尺寸**（原先子进程漏了这一步）
+            #
+            # 主进程的 VideoExportWorker.run() 里有（v3.11.2 加的）：
+            #     if self.l2d_animate:
+            #         _LPM2.pump().set_render_size(W, H)
+            # 而子进程这条路径**没有**，于是子进程一直按模型原始分辨率
+            # （1920x1080）渲染，再由 compose 缩到 720p —— 白算 2.25 倍像素。
+            #
+            # 实测（7话 900 帧，scale=0.6667）：
+            #     子进程 compose 113204 ms / 900 = 125.8 ms/帧
+            #     同进程 compose          10.6 ms/帧
+            # 而这 12 倍差里，prefetch 贡献为 0（node 后端下 prefetch
+            # 一个状态都渲染不出来），真正的原因就是这个。
+            #
+            # L2D 官方口径（见 video_export.py 同处注释）：
+            #     renderFrame 10.88 ms（1920x1080）-> 4.30 ms（960x540）= 2.5x
+            try:
+                LPM.pump().set_render_size(W, H)
+            except Exception:
+                pass          # 老版泵没有这个方法时忽略，行为回到从前
             if not LPM.pump().start():
                 err = "pump start failed"
             else:
@@ -602,7 +640,19 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
     _rsig = SE.range_sig(time_range, fps, full_total)
     # v3.10.4（GPT 审查指出 P1-C）：**渲染配置指纹**。
     # 只有 proj_hash + range_sig 不够 —— 先导 1080p 再导 720p 会复用旧段。
-    _rendsig = SE.render_sig(scale=scale, animate=animate, fps=fps)
+    # ★ v3.11.1：**后端也必须进指纹**。
+    # 实测踩到：默认后端从 twe 切到 node 后重跑同一区间，
+    # check_project 判「配置一致」-> 复用 twe 的旧段 ->
+    # 看起来 612 fps 飞快，实际一帧没渲染；且 twe/node 出图不同
+    # （同段 6 帧比对 mean=21.8、37.8% 像素有差异），复用等于混后端。
+    _bk_now = ""
+    try:
+        import l2d_renderer as _LR
+        _bk_now = str(getattr(_LR, "L2D_BACKEND", "") or "")
+    except Exception:
+        _bk_now = ""
+    _rendsig = SE.render_sig(scale=scale, animate=animate, fps=fps,
+                             backend=_bk_now)
     # 编码档也要进（它影响段文件体积，换档后复用没意义）
     # 注意：run_parallel 没有 codec 参数（子进程写死 mp4v），
     # 所以这里不加 codec，避免写一个不存在的配置进指纹。
@@ -613,17 +663,64 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
     mf.load()
     ok_sig, why = mf.check_project(sig, _rsig, _rendsig)
     if not ok_sig:
-        # 工程变了 / 区间变了：旧段作废
-        with contextlib.suppress(Exception):
+        # ★ v3.11.1：配置变了 -> **归档旧段，不再直接删**
+        #
+        # 用户实测（2026-12-14）：
+        #   「我用它补导段 5（只导 480~600s），结果第七章已完成的 5 段
+        #     （约 136 MB）全部被清掉，manifest 的 out_path 被改写成新任务路径」
+        #
+        # 原来这里直接 `os.remove(part*.mp4)` + 删 manifest。问题在于：
+        #   · 用户可能只是**换区间补导**，旧段仍有价值（另有 out_path 可拼）
+        #   · 136 MB 的重渲染成本可能是几十分钟
+        #   · 删除不可逆，且没有任何提示
+        #
+        # 现在：挪到 seg_dir/_archive_<时间戳>_<原因>/ 下，
+        # 并打印归档路径。磁盘不够时**仍然归档失败就报错**，
+        # 绝不静默删数据。
+        _archived = None
+        try:
+            import time as _time
+            _tag = _time.strftime("%Y%m%d_%H%M%S")
+            # 原因压缩成安全短名（why 可能是中文长句）
+            _why_key = "changed"
+            _wl = str(why or "").lower()
+            if "range" in _wl:
+                _why_key = "range"
+            elif "render" in _wl or "config" in _wl:
+                _why_key = "config"
+            elif "proj" in _wl or "工程" in _wl:
+                _why_key = "proj"
+            _adir = os.path.join(seg_dir, "_archive_%s_%s" % (_tag, _why_key))
+            _moved = 0
+            _targets = []
             for f in os.listdir(seg_dir):
                 if f.startswith("part") and f.endswith(".mp4"):
-                    os.remove(os.path.join(seg_dir, f))
-        with contextlib.suppress(OSError):
-            os.remove(mf.path)
+                    _targets.append(f)
+            if os.path.isfile(mf.path):
+                _targets.append(os.path.basename(mf.path))
+            if _targets:
+                os.makedirs(_adir, exist_ok=True)
+                for f in _targets:
+                    src = os.path.join(seg_dir, f)
+                    if os.path.isfile(src):
+                        os.replace(src, os.path.join(_adir, f))
+                        _moved += 1
+                if _moved:
+                    _archived = _adir
+                    print("[export_parallel] 配置变更(%s)，已归档 %d 个旧段到 %s"
+                          % (why or "?", _moved, _adir), flush=True)
+        except Exception as _e:
+            # 归档失败：宁可中止，也不能删用户数据
+            return (False,
+                    "配置变更需要重建分段，但归档旧段失败：%r。"
+                    "为免误删，本次导出已中止（旧段仍在 %s）"
+                    % (_e, seg_dir), {})
         mf = SE.SegmentManifest(seg_dir, total_frames=total, fps=fps,
                                 segment_frames=segment_frames,
                                 out_path=out_path, proj_sig=sig,
                                 range_sig=_rsig, render_sig=_rendsig)
+        if _archived:
+            mf.data["archived_from"] = os.path.basename(_archived)
     mf.data["total_frames"] = total
     mf.data["fps"] = fps
     mf.data["segment_frames"] = segment_frames

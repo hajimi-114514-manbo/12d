@@ -452,8 +452,8 @@ def count_frames(path):
         return -1
 
 
-def render_sig(scale=None, animate=None, codec=None, fps=None):
-    """渲染配置指纹（v3.10.4，修复 P1-C）。
+def render_sig(scale=None, animate=None, codec=None, fps=None, backend=None):
+    """渲染配置指纹（v3.10.4，修复 P1-C；v3.11.1 加 backend）。
 
     ## 为什么必须有
 
@@ -466,10 +466,23 @@ def render_sig(scale=None, animate=None, codec=None, fps=None):
 
     后果：成品分辨率不对（或 compose 时尺寸不匹配报错）。
 
+    ## ★ v3.11.1：加上 backend（L2D 渲染后端）
+
+    实测踩到：把默认后端从 twe 改成 node 后重跑同一区间，
+    `check_project` 判定「配置一致」-> **复用 twe 渲染的旧段**，
+    于是看起来「612 fps 飞快」，其实一帧都没渲染。
+
+    更糟的是 node 与 twe 的出图**并不相同**（实测同段 6 帧比对
+    mean=21.8、37.8% 像素有差异），复用等于混入另一种后端的画面。
+
+    所以后端必须进指纹。格式追加 `|b<name>`：
+        "s0.6667|a1|f30.0000|bnode"
+
     ## 格式
 
-    `"s1.0000|a1|cmp4v|f30.0000"` —— 各字段值缺省用 `?`，
+    `"s1.0000|a1|cmp4v|f30.0000|bnode"` —— 各字段值缺省时**不出现**，
     参数全给不出来时返回 `""`（不参与比对，退回老行为）。
+    backend 传 None/空 时也不出现，保证老 manifest 仍能命中。
 
     为什么用竖线分隔而不是 json：manifest 是人可能手看/手改的，
     一行可读的字符串比嵌套 json 更好核对。
@@ -484,6 +497,9 @@ def render_sig(scale=None, animate=None, codec=None, fps=None):
             parts.append("c%s" % str(codec).lower())
         if fps is not None:
             parts.append("f%.4f" % float(fps))
+        # v3.11.1：后端进指纹（见 docstring）。空值不加，兼容老 manifest。
+        if backend:
+            parts.append("b%s" % str(backend).strip().lower())
     except (TypeError, ValueError):
         return ""
     return "|".join(parts)
@@ -766,10 +782,51 @@ class SegmentManifest(object):
                                % (old_r, cur_r))
         else:
             # 本次是全片：老 manifest 若记录了区间，说明它是某个区间导出的
-            # 残留，不能当全片用
+            # 残留，不能当全片用。
+            #
+            # ★ v3.11.1：**区分「区间段不能用」和「数据无效」**
+            #
+            # 用户实测（2026-12-14）：
+            #   「manifest 里 range_sig = "0:+18121"（我用 time_range 导的），
+            #     export.resume 直接返回『旧分段属于区间 0:+18121，不是全片；
+            #     全片导出不能复用它』
+            #     但 proj_hash 与 current_hash 相同（bcbe892465c1），
+            #     数据其实完全有效。区间导出的段不该被判定为不可续传。」
+            #
+            # 他的话对了一半：**这些段确实不能当全片用**（区间起点/长度不同），
+            # 但原提示让人误以为「数据坏了，得重导」，于是白白丢掉 136 MB。
+            #
+            # 现在的处理：
+            #   · range_sig 以 "0:+N" 开头（区间就从 0 开始）且 N 与本次
+            #     全片帧数一致  -> 等价于全片，直接放行
+            #   · 否则仍拒绝（段位置确实对不上），但提示改成
+            #     「旧段属于区间 X，只能用于同一区间的续传；本次要导全片，
+            #       请用 export.run 指定相同区间，或让它重新导全片」
+            #     —— 明确「数据没坏、只是用途不同」，并给出可行路径。
             if old_r:
-                return False, ("旧分段属于区间 %s，不是全片；"
-                               "全片导出不能复用它" % old_r)
+                # 形如 "1200:+1650"（起始帧:+段帧数）
+                _import_range = old_r
+                _is_zero_start = False
+                _n_frames = None
+                try:
+                    if ":" in old_r:
+                        _a, _b = old_r.split(":", 1)
+                        _is_zero_start = int(_a) == 0
+                        _n_frames = int(str(_b).lstrip("+"))
+                except (TypeError, ValueError):
+                    _is_zero_start = False
+                    _n_frames = None
+                if _is_zero_start and _n_frames is not None and \
+                        _n_frames == int(self.data.get("total_frames") or -1):
+                    # 0 起点且帧数一致 = 事实上就是全片，放行
+                    pass
+                else:
+                    return False, (
+                        "旧分段属于区间 %s（有效数据，未损坏），但它只能用于"
+                        "**同一区间**的续传；本次要导全片，段的位置对不上。"
+                        "两个选择：① 用 export.run 指定相同的 from_sec/to_sec "
+                        "续在这个目录；② 换一个成品路径导全片（旧段不会被删，"
+                        "会自动归档到 _segments/_archive_*）" % _import_range)
         # ---- v3.10.4（P1-C）：渲染配置比对 ----
         old_rs = str(self.data.get("render_sig") or "")
         cur_rs = str(cur_render or "")
