@@ -25,7 +25,7 @@
 2. [工程与存档](#2-工程与存档)
 3. [轨道与剪辑](#3-轨道与剪辑)（含 [clip 字段速查 / 跟随](#39-clip-字段速查哪些字段能直接写)）
 4. [场景 / 幕 / 分支](#4-场景--幕--分支)
-5. [立绘与角色](#5-立绘与角色)（含 [不透明度 alpha.*](#54-不透明度alpha) / [口型 lip.*](#55-口型lip) / [语音 voice.*](#56-语音voice) / [滤镜（场景/角色）](#565-滤镜filter--filmfilter--场景与角色滤镜))
+5. [立绘与角色](#5-立绘与角色)（含 [不透明度 alpha.*](#54-不透明度alpha) / [**音量声道 audio.***](#545-音量与声道audio) / [**跟随 follow.***](#546-跟随前一个片段follow) / [口型 lip.*](#55-口型lip) / [语音 voice.*](#56-语音voice) / [滤镜（场景/角色）](#565-滤镜filter--filmfilter--场景与角色滤镜))
 6. [台词](#6-台词)
 7. [运镜（多段路径）](#7-运镜多段路径)
 8. [氛围光效](#8-氛围光效)
@@ -283,7 +283,7 @@
 | 字段 | 默认 | 含义 | 改它的方式 |
 |---|---|---|---|
 | `layout` | 居中 1.0 | `{x, y, scale, rot, cover}`，x/y 是 0~1 相对坐标 | `figure.move` / `clip.add` 的 x/y/scale |
-| `layout.keyframes` | 无 | 位置/缩放/旋转关键帧 | 无专用命令，UI 打 |
+| `layout.keyframes` | 无 | 位置/缩放/旋转关键帧 | `figure.move {keyframes}`（见 [§5.3](#53-移动立绘figuremove)） |
 | `alpha` | 1.0 | 静态不透明度 0~1 | `alpha.set {v: 0.5}` |
 | `alpha_keyframes` | 无 | `[{t:毫秒, v:0~1}]`，**≥2 帧才生效** | `alpha.keyframe {t, v}` 单帧 / `alpha.set {keyframes:[...]}` 整组 |
 | `fade_in_ms` / `fade_out_ms` | 0 | 淡入淡出时长（毫秒，>=16 才有效） | `alpha.set {fade_in: 500, fade_out: 300}` |
@@ -292,7 +292,7 @@
 > 四选一，混给会报错）—— 因为「既有关键帧又要静态值」意图不明确。
 > `alpha.keyframe` 的 `t` 是 **clip 内相对秒数**（数据里存毫秒）。
 | `filter` | 无 | 滤镜参数，26 个键 | `filter.set` / `film.filter` |
-| **`follow_prev`** | **`true`** | **跟随前一个片段**（见下） | 无专用命令，UI 开关 |
+| **`follow_prev`** | **`true`** | **跟随前一个片段**（见 [5.46](#546-跟随前一个片段follow)） | `follow.set` |
 | `motion` / `expression` | 空 | Live2D 动作/表情预设 | `motion.set` / `expression.set` |
 | `lip` | 无 | `{voice: "vc:N", gain: 0.5~2.5}` 口型绑定 | `lip.bind` / `lip.auto` |
 
@@ -300,15 +300,15 @@
 
 | 字段 | 默认 | 含义 | 改它的方式 |
 |---|---|---|---|
-| `gain` | 1.0 | 静态线性增益 0~2.0 | 无专用命令，UI 滑块 |
-| **`gain_keyframes`** | 无 | `[{t:毫秒, v:0~2.0}]` 音量关键帧 | 无专用命令，UI ◇ |
-| **`pan`** | 0.0 | 声道 **-1 全左 ~ 0 居中 ~ +1 全右** | 无专用命令，UI 滑块 |
-| **`pan_keyframes`** | 无 | `[{t:毫秒, v:-1~+1}]` 声道关键帧 | 无专用命令，UI ◇ |
+| `gain` | 1.0 | 静态线性增益 0~2.0 | `audio.set {gain}` |
+| **`gain_keyframes`** | 无 | `[{t:毫秒, v:0~2.0}]` 音量关键帧 | `audio.set {gain_keyframes}` |
+| **`pan`** | 0.0 | 声道 **-1 全左 ~ 0 居中 ~ +1 全右** | `audio.set {pan}` |
+| **`pan_keyframes`** | 无 | `[{t:毫秒, v:-1~+1}]` 声道关键帧 | `audio.set {pan_keyframes}` |
 
-> **关于音频字段没有专用命令**：这三个是本版（v3.11.2）刚加的，
-> 目前只在 UI 里可编辑。数据已经落在 `clip` 上，用
-> `project.save` 之后的工程文件可以直接读写；
-> 若需要命令化，可以在 `filter.set` 同款模式上加 `audio.set`。
+> **这四个字段都已有专用命令**（`audio.set` / `audio.get`），
+> 完整说明见 [5.45 音量与声道](#545-音量与声道audio)。
+> 表格里的 `[{t:毫秒, ...}]` 是**数据层**的存储形态；
+> 命令对外统一用「clip 内相对**秒数**」，自己转毫秒，你不用换算。
 
 #### 「跟随」语义（`follow_prev`）
 
@@ -589,6 +589,195 @@
 
 > 时间轴上有关键帧的 clip 会在底部显示小圆点：**空心**=未选中，
 > **实心**=已选中（属性面板正在编辑该帧，可以通过 UI 继续微调）。
+
+---
+
+## 5.45 音量与声道（audio.*）
+
+给**能出声的片段**（`source.kind` 是 `audio` 或 `video`）设音量和声道。
+图片 / 立绘没有音轨，调这些命令会明确报错，不会静默无效。
+
+| 层 | 字段 | 效果 |
+|---|---|---|
+| **音量关键帧** | `clip["gain_keyframes"]` | 逐帧变化（时间轴 ◇） |
+| **音量静态** | `clip["gain"]` | 整段恒定增益 0.0~2.0 |
+| **声道关键帧** | `clip["pan_keyframes"]` | 声音平滑地从左移右 |
+| **声道静态** | `clip["pan"]` | 整段固定声像 |
+
+### 声道取值范围（**必读**）
+
+```
+-1.0 = 全左      0 = 居中      +1.0 = 全右
+```
+
+不是「左声道/右声道」二选一，而是**连续的声像位置**。
+
+> 工程里只要有任何 clip 的 `pan != 0` 或 `pan_keyframes` ≥ 2 帧，
+> 导出就会自动切成**立体声**（`proj_uses_pan` 判定）；
+> 全居中的工程仍输出单声道，体积和以前一样。
+
+### ⚠ 优先级（与 alpha 完全一致）
+
+```
+关键帧(>=2帧)  >  静态值
+```
+
+所以 `audio.set gain`（静态）会**主动清掉** `gain_keyframes`，
+反之设关键帧会清掉静态值 —— 否则你会「设了却没变化」。
+回包的 `effective_source` 告诉你当前真正生效的是哪一层。
+
+### `audio.get`
+
+```json
+{"cmd": "audio.get", "args": {"clip_id": "bgm_01"}}
+```
+
+回包 `data`：
+
+```jsonc
+{
+  "mixable": true,
+  "gain": {
+    "keyframes": [{"t": 0, "v": 0.2}, {"t": 4000, "v": 1.8}],
+    "keyframe_count": 2,
+    "static": 1.0,
+    "effective_source": "keyframes"      // keyframes / static / none
+  },
+  "pan": {
+    "keyframes": [], "keyframe_count": 0,
+    "static": 0.0, "effective_source": "none",
+    "hint": "-1.0 = 全左，0 = 居中，+1.0 = 全右…"
+  },
+  "at_playhead": {"gain": 1.0, "pan": 0.0, "in_clip": 2.0}   // 播放头在片段内时才有
+}
+```
+
+### `audio.set`
+
+**一次只设一个字段**（与 `alpha.set` 同风格），混给会报错。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `clip_id` | string | 必填 |
+| `gain` | number | 0.0~2.0 静态音量（**0 = 静音**，1.0 = 原始） |
+| `gain_keyframes` | array | `[{"t": clip内秒, "v": 0.0~2.0}]`，**≥2 帧**，整组替换 |
+| `pan` | number | -1.0 ~ +1.0 静态声像 |
+| `pan_keyframes` | array | `[{"t": clip内秒, "v": -1.0~+1.0}]`，**≥2 帧**，整组替换 |
+| `clear` | string | `"gain"` / `"pan"` / `"all"` |
+
+> **`t` 用「clip 内相对秒数」**（与 `alpha.set`、`figure.move` 一致），
+> 数据层存毫秒。这是为了避免「你说第 3 秒，它其实指时间轴第 3 秒」。
+
+### 典型用法
+
+```jsonc
+// ① 把 BGM 压低到 40%（配台词时垫底）
+{"cmd": "audio.set", "args": {"clip_id": "bgm_01", "gain": 0.4}}
+
+// ② 淡出：音量从 100% 平滑降到 0（4 秒片段）
+{"cmd": "audio.set", "args": {"clip_id": "bgm_01",
+  "gain_keyframes": [{"t": 0, "v": 1.0}, {"t": 4.0, "v": 0.0}]}}
+
+// ③ 声音从左边移到右边（3 秒）
+{"cmd": "audio.set", "args": {"clip_id": "sfx_03",
+  "pan_keyframes": [{"t": 0, "v": -0.9}, {"t": 3.0, "v": 0.9}]}}
+
+// ④ 语声偏左一点（对话者在画面左侧）
+{"cmd": "audio.set", "args": {"clip_id": "vc:12", "pan": -0.35}}
+
+// ⑤ 全部还原
+{"cmd": "audio.set", "args": {"clip_id": "bgm_01", "clear": "all"}}
+```
+
+### 常见错误
+
+| 现象 | 原因 |
+|---|---|
+| `该片段没有音轨（source.kind=image）` | 图片/立绘没有音轨，音量声道无意义 |
+| `一次只能设一种（收到: gain, pan）` | 混给了多个字段，分多次调用 |
+| `keyframes 至少要 2 帧` | 1 帧等于静态值，没有动画意义 |
+
+---
+
+## 5.46 跟随前一个片段（follow.*）
+
+人物换表情/换动作常被切成多个 clip。手工把每段的位置/大小调一致很麻烦，
+而且**前一段若有关键帧动画**，末帧位置往往不等于它的静态 layout。
+
+**跟随**开启时，本片段自动继承同一轨道上**前一个片段在它结束时刻**的：
+
+- 位置 / 缩放 / 旋转（`layout`）
+- 不透明度（`alpha`）
+- 滤镜（`filter`）
+
+### 默认值（**必读**）
+
+```
+clip["follow_prev"] 缺键 = 开启
+```
+
+**默认开启**，显式写 `false` 才关闭。所以：
+
+- 想知道当前状态，读 `follow.get` 的 `follow_prev`
+- 想确保关闭，必须显式 `{"enabled": false}`（只是删键会变回开启）
+
+### 规则细节
+
+- 前驱会自己按 `start` 排序取，**不要求时间上严丝合缝**
+- 前驱有关键帧时取它**末帧的采样值**（不是它的静态 layout）
+- **不继承前驱的 `keyframes` 本身** —— 否则会重播一遍动画，
+  而不是「从那个位置开始」
+- **无前驱时保持本片段自己的属性**（不强制重置成默认值）
+- 只对**人物轨**（轨名 `FIG` 开头）生效
+- 本片段自己若有 `alpha_keyframes` / `fade_in_ms`，则**自己的动画优先**，
+  不再用继承来的 alpha（位置/缩放/滤镜仍继承）
+
+### `follow.get`
+
+```json
+{"cmd": "follow.get", "args": {"clip_id": "fig_灯_02"}}
+```
+
+回包 `data`：
+
+```jsonc
+{
+  "follow_prev": true,          // 当前是否开启
+  "explicit": false,            // false = 用的是默认值（没显式写过字段）
+  "field": "follow_prev",
+  "track": "FIG-灯",
+  "is_figure_track": true,
+  "prev_clip_id": "fig_灯_01",
+  "inherited": {                // **当前真实继承到的值**（null 表示没继承）
+    "layout": {"x": 0.25, "y": 0.5, "scale": 0.5, "rot": 0.0},
+    "alpha": 0.35,
+    "filter_keys": ["bevel", "brightness"]
+  },
+  "why_none": "…"               // inherited 为 null 时说明原因
+}
+```
+
+### `follow.set`
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `clip_id` | string | 必填 |
+| `enabled` | bool | true 开启 / false 关闭 |
+| `clear` | bool | true 时删掉字段回到默认（= 开启） |
+
+```jsonc
+// 关掉某片段的跟随（让它用自己的 layout）
+{"cmd": "follow.set", "args": {"clip_id": "fig_灯_02", "enabled": false}}
+
+// 恢复默认（跟随开启）
+{"cmd": "follow.set", "args": {"clip_id": "fig_灯_02", "clear": true}}
+```
+
+### 常见错误
+
+| 现象 | 原因 |
+|---|---|
+| `只有人物轨（轨名 FIG 开头）的片段支持跟随` | 背景/音频轨没有「上一段接上去」的语义 |
 
 ---
 

@@ -1001,6 +1001,342 @@ def _cmd_alpha_set(wb, args):
                   % (len(clean), dur)), _alpha_state(V, c)
 
 
+# ══════════════════════════════════════════════════════════════════
+#  音频音量 / 声道（v3.11.2）
+# ══════════════════════════════════════════════════════════════════
+#
+# 数据形状（video_model 唯一真源）：
+#   clip["gain"]            = 静态线性增益 0.0~2.0（无字段 = 1.0）
+#   clip["gain_keyframes"]  = [{"t": <clip 内毫秒>, "v": 0.0~2.0}, ...]
+#   clip["pan"]             = 声道 -1.0(全左) ~ 0(居中) ~ +1.0(全右)
+#   clip["pan_keyframes"]   = [{"t": <clip 内毫秒>, "v": -1.0~+1.0}, ...]
+#
+# **优先级与 alpha 完全一致**：关键帧(>=2帧) > 静态值。
+# 所以回包同样带 `effective_source` —— AI 最容易踩的坑就是
+# 「设了静态值但已有关键帧，看不到变化」。
+
+def _mixable(c):
+    """该 clip 能不能出声（只有 audio/video 源才有音轨）。"""
+    k = ((c or {}).get("source") or {}).get("kind")
+    return k in ("audio", "video")
+
+
+def _audio_state(V, c):
+    """把 clip 的音量/声道状态**完整**描述出来，供回包与 AI 自查。"""
+    try:
+        gkfs = V.gain_keyframes(c)
+    except Exception:
+        gkfs = []
+    try:
+        pkfs = V.pan_keyframes(c)
+    except Exception:
+        pkfs = []
+    try:
+        gstatic = float(c.get("gain")) if c.get("gain") is not None else 1.0
+    except (TypeError, ValueError):
+        gstatic = 1.0
+    try:
+        pstatic = float(c.get("pan")) if c.get("pan") is not None else 0.0
+    except (TypeError, ValueError):
+        pstatic = 0.0
+    gsrc = "keyframes" if len(gkfs) >= 2 else (
+        "static" if abs(gstatic - 1.0) > 1e-6 else "none")
+    psrc = "keyframes" if len(pkfs) >= 2 else (
+        "static" if abs(pstatic) > 1e-6 else "none")
+    return {
+        "mixable": _mixable(c),
+        "gain": {
+            "keyframes": [{"t": round(float(k["t"]), 1),
+                           "v": round(float(k["v"]), 4)} for k in gkfs],
+            "keyframe_count": len(gkfs),
+            "static": round(gstatic, 4),
+            "effective_source": gsrc,
+        },
+        "pan": {
+            "keyframes": [{"t": round(float(k["t"]), 1),
+                           "v": round(float(k["v"]), 4)} for k in pkfs],
+            "keyframe_count": len(pkfs),
+            "static": round(pstatic, 4),
+            "effective_source": psrc,
+            "hint": ("-1.0 = 全左，0 = 居中，+1.0 = 全右"
+                     "（工程里有非居中声道时导出才会走立体声）"),
+        },
+    }
+
+
+def _cmd_audio_get(wb, args):
+    """audio.get{clip_id} -> 读取该片段的音量/声道全状态。
+
+    v3.11.2。供 AI 在改之前先看现状（含 effective_source），
+    避免「设了静态值却没生效」这类误判。
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None: return False, err, None
+    st = _audio_state(V, c)
+    if not st["mixable"]:
+        return False, ("该片段没有音轨（source.kind=%s），音量/声道无意义"
+                       % ((c.get("source") or {}).get("kind"),)), st
+    # 播放头处的采样值，便于对照预览
+    with contextlib.suppress(Exception):
+        t_abs = float(getattr(wb, "_t", 0.0))
+        tl = t_abs - float(c.get("start") or 0.0)
+        if 0.0 <= tl <= float(c.get("dur") or 0.0):
+            st["at_playhead"] = {"gain": round(float(V.gain_at(c, tl)), 4),
+                                 "pan": round(float(V.pan_at(c, tl)), 4),
+                                 "in_clip": round(tl, 3)}
+    return True, ("音量 %d 个关键帧（生效层: %s）／声道 %d 个关键帧（生效层: %s）"
+                  % (st["gain"]["keyframe_count"],
+                     st["gain"]["effective_source"],
+                     st["pan"]["keyframe_count"],
+                     st["pan"]["effective_source"])), st
+
+
+def _parse_kfs(raw, lo, hi, what):
+    """校验外部给的 keyframes 数组 -> (list|None, err)。
+
+    对外统一用 **clip 内秒数**（与 alpha.set / figure.move 一致），
+    内部转成毫秒存储。
+    """
+    if not isinstance(raw, list):
+        return None, "%s 的 keyframes 必须是数组" % what
+    out = []
+    for i, kf in enumerate(raw):
+        if not isinstance(kf, dict):
+            return None, "%s keyframes[%d] 不是对象" % (what, i)
+        try:
+            t = float(kf.get("t"))
+            v = float(kf.get("v"))
+        except (TypeError, ValueError):
+            return None, ("%s keyframes[%d] 需要数字 t（clip 内秒）和 v"
+                          % (what, i))
+        if t < 0:
+            return None, "%s keyframes[%d] 的 t 不能为负" % (what, i)
+        out.append({"t": round(t * 1000.0, 1),
+                    "v": round(min(hi, max(lo, v)), 4)})
+    if len(out) < 2:
+        return None, "%s 的 keyframes 至少要 2 帧（1 帧等于静态值）" % what
+    out.sort(key=lambda x: x["t"])
+    return out, ""
+
+
+def _cmd_audio_set(wb, args):
+    """audio.set{clip_id, gain?|gain_keyframes?|pan?|pan_keyframes?|clear?}
+
+    一次只设一个字段（与 alpha.set 同风格），避免「既要关键帧又要静态值」
+    这种意图不明确的调用。
+
+    args:
+      gain:            0.0~2.0 静态音量（给 0 即静音）
+      gain_keyframes:  [{"t": clip内秒, "v": 0.0~2.0}, ...] 整组替换，>= 2 帧
+      pan:             -1.0 全左 ~ 0 居中 ~ +1.0 全右
+      pan_keyframes:   [{"t": clip内秒, "v": -1.0~+1.0}, ...] 整组替换，>= 2 帧
+      clear:           "gain" / "pan" / "all" -> 清掉对应字段
+
+    注意：设静态值会**清掉同类关键帧**（因为有关键帧时静态值不生效，
+    不清掉会让 AI 困惑「设了怎么没变化」）。反过来设关键帧会清掉静态值。
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None: return False, err, None
+    if not _mixable(c):
+        return False, ("该片段没有音轨（source.kind=%s），不能设音量/声道"
+                       % ((c.get("source") or {}).get("kind"),)), None
+
+    keys = ("gain", "gain_keyframes", "pan", "pan_keyframes", "clear")
+    given = [k for k in keys if args.get(k) is not None]
+    if not given:
+        return False, ("至少要给 %s 之一" % " / ".join(keys)), None
+    if len(given) > 1:
+        return False, ("一次只能设一种（收到: %s）；要多层请分多次调用"
+                       % ", ".join(given)), None
+
+    what = given[0]
+
+    if what == "clear":
+        tgt = str(args.get("clear") or "").strip().lower()
+        if tgt in ("all", "", "true"):
+            for k in ("gain", "gain_keyframes", "pan", "pan_keyframes"):
+                c.pop(k, None)
+            _refresh(wb)
+            return True, "已清除全部音量/声道设置（100% 居中）", _audio_state(V, c)
+        if tgt in ("gain", "volume"):
+            for k in ("gain", "gain_keyframes"):
+                c.pop(k, None)
+            _refresh(wb)
+            return True, "已清除音量（回到 100%）", _audio_state(V, c)
+        if tgt in ("pan", "channel"):
+            for k in ("pan", "pan_keyframes"):
+                c.pop(k, None)
+            _refresh(wb)
+            return True, "已清除声道（回到居中）", _audio_state(V, c)
+        return False, "clear 只能是 gain / pan / all（收到: %s）" % tgt, None
+
+    if what == "gain":
+        try:
+            g = float(args.get("gain"))
+        except (TypeError, ValueError):
+            return False, "gain 必须是数字", None
+        g = V._sanitize_clip_gain(g)
+        if g is None:
+            return False, "gain 非法（范围 %.1f~%.1f）" % (
+                V.CLIP_GAIN_MIN, V.CLIP_GAIN_MAX), None
+        c.pop("gain_keyframes", None)     # 静态值与关键帧互斥
+        if abs(g - 1.0) < 1e-6:
+            c.pop("gain", None)           # 100% = 不写键（老工程口径）
+            msg = "音量 100%（已清除）"
+        else:
+            c["gain"] = g
+            msg = "音量 %.0f%%" % (g * 100)
+        _refresh(wb)
+        return True, msg, _audio_state(V, c)
+
+    if what == "pan":
+        try:
+            p = float(args.get("pan"))
+        except (TypeError, ValueError):
+            return False, "pan 必须是数字", None
+        p = V._sanitize_pan(p)
+        if p is None:
+            return False, ("pan 非法（范围 %.1f 全左 ~ +%.1f 全右）"
+                           % (V.PAN_MIN, V.PAN_MAX)), None
+        c.pop("pan_keyframes", None)
+        if abs(p) < 1e-6:
+            c.pop("pan", None)
+            msg = "声道居中（已清除）"
+        else:
+            c["pan"] = p
+            msg = "声道 %.0f%% %s" % (abs(p) * 100, "右" if p > 0 else "左")
+        _refresh(wb)
+        return True, msg, _audio_state(V, c)
+
+    if what == "gain_keyframes":
+        kfs, e = _parse_kfs(args.get("gain_keyframes"),
+                            V.GAIN_KF_MIN, V.GAIN_KF_MAX, "gain_keyframes")
+        if kfs is None: return False, e, None
+        c["gain_keyframes"] = kfs
+        c.pop("gain", None)
+        _refresh(wb)
+        return True, "已设 %d 帧音量动画" % len(kfs), _audio_state(V, c)
+
+    # pan_keyframes
+    kfs, e = _parse_kfs(args.get("pan_keyframes"),
+                        V.PAN_MIN, V.PAN_MAX, "pan_keyframes")
+    if kfs is None: return False, e, None
+    c["pan_keyframes"] = kfs
+    c.pop("pan", None)
+    _refresh(wb)
+    return True, "已设 %d 帧声道动画" % len(kfs), _audio_state(V, c)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  「跟随前一个片段」（v3.11.2）
+# ══════════════════════════════════════════════════════════════════
+#
+# clip["follow_prev"]：**缺键 = 开启**（用户要求「默认开启」），
+# 显式 false 才关。开启时本片段继承同轨前一个片段**末帧**的
+# layout / alpha / filter（详见 video_model.inherited_of）。
+
+def _follow_state(V, c, tr=None):
+    """描述该片段的跟随状态与**实际继承到了什么**。"""
+    try:
+        enabled = bool(V.follow_enabled(c))
+    except Exception:
+        enabled = True
+    explicit = c.get("follow_prev") if isinstance(c, dict) else None
+    out = {
+        "follow_prev": enabled,
+        "explicit": explicit is not None,   # false = 用的是默认值（开启）
+        "field": "follow_prev",
+        "note": ("缺键 = 开启（默认）。显式写 false 才关闭。"
+                 "只在人物轨（FIG）生效。"),
+    }
+    # 找所在轨道，才能算前驱（tr 由调用方传入，避免重复遍历）
+    if tr is not None:
+        with contextlib.suppress(Exception):
+            prev = V.prev_clip_of(tr, c)
+            out["prev_clip_id"] = (prev or {}).get("id")
+            inh = V.inherited_of(tr, c)
+            if inh is not None:
+                out["inherited"] = {
+                    "layout": {k: (round(v, 4) if isinstance(v, (int, float))
+                                   else v) for k, v in inh["layout"].items()},
+                    "alpha": round(float(inh.get("alpha", 1.0)), 4),
+                    "filter_keys": sorted((inh.get("filter") or {}).keys()),
+                }
+            else:
+                out["inherited"] = None
+                if not enabled:
+                    out["why_none"] = "跟随已关闭"
+                elif prev is None:
+                    out["why_none"] = "同轨前面没有片段（保持自己的属性）"
+    return out
+
+
+def _track_of_clip(proj, clip, aid=None):
+    """找 clip 所在的轨道（找不到返回 None）。"""
+    if not isinstance(proj, dict) or not isinstance(clip, dict):
+        return None
+    with contextlib.suppress(Exception):
+        for tr in _vm()._tracks_of(proj, aid):
+            for c in (tr.get("clips") or []):
+                if c is clip:
+                    return tr
+    return None
+
+
+def _cmd_follow_get(wb, args):
+    """follow.get{clip_id} -> 读取跟随状态 + 实际继承到的值。
+
+    v3.11.2。回包里的 `inherited` 是**当前真实生效的继承结果**，
+    方便 AI 判断「开了跟随到底跟到了什么」。
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None: return False, err, None
+    tr = _track_of_clip(wb.proj, c, getattr(wb, "_cur_aid", None))
+    st = _follow_state(V, c, tr)
+    st["track"] = (tr or {}).get("name")
+    st["is_figure_track"] = bool(
+        str((tr or {}).get("name") or "").upper().startswith("FIG"))
+    if not st["is_figure_track"]:
+        st["note"] = "非人物轨（FIG 开头），跟随对此轨无意义"
+    return True, ("跟随 %s%s" % (
+        "开启" if st["follow_prev"] else "关闭",
+        ("（继承自 %s）" % st["prev_clip_id"]) if st.get("prev_clip_id")
+        else "")), st
+
+
+def _cmd_follow_set(wb, args):
+    """follow.set{clip_id, enabled} -> 开/关跟随。
+
+    args:
+      enabled: true / false（必填）
+      clear:   可选，true 时删掉字段回到默认（= 开启）
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None: return False, err, None
+    tr = _track_of_clip(wb.proj, c, getattr(wb, "_cur_aid", None))
+    if not str((tr or {}).get("name") or "").upper().startswith("FIG"):
+        return False, ("只有人物轨（轨名 FIG 开头）的片段支持跟随；"
+                       "当前轨: %r" % ((tr or {}).get("name"),)), None
+
+    if args.get("clear"):
+        c.pop("follow_prev", None)
+        _refresh(wb)
+        return True, "已恢复默认（跟随开启）", _follow_state(V, c, tr)
+
+    if args.get("enabled") is None:
+        return False, "缺少 enabled（true / false）", None
+    on = bool(args.get("enabled"))
+    c["follow_prev"] = on
+    _refresh(wb)
+    msg = ("跟随已开启：沿用前一片段末帧的位置/大小/透明度/滤镜" if on
+           else "跟随已关闭：本片段用自己的属性")
+    return True, msg, _follow_state(V, c, tr)
+
+
 def _cmd_motion_play(wb, args):
     V = _vm()
     cid = str(args.get("clip_id") or "")
@@ -3377,6 +3713,12 @@ _HANDLERS = {
     "alpha.get": _cmd_alpha_get,
     "alpha.keyframe": _cmd_alpha_keyframe,
     "alpha.set": _cmd_alpha_set,
+    # v3.11.2：音频音量/声道（静态 + 关键帧平滑）
+    "audio.get": _cmd_audio_get,
+    "audio.set": _cmd_audio_set,
+    # v3.11.2：人物「跟随前一个片段」
+    "follow.get": _cmd_follow_get,
+    "follow.set": _cmd_follow_set,
     "motion.play": _cmd_motion_play,
     "motion.set": _cmd_motion_set,
     "expression.set": _cmd_expression_set,
