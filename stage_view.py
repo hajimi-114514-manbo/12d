@@ -257,6 +257,19 @@ class StageView(QWidget):
         # 注意：拖拽起点（mousePressEvent 里的 start_lay）仍用静态值，
         # 否则一拖就会把动画中间值写回 layout，把关键帧冲掉。
         lay = V.layout_at_abs(c, getattr(self, "t", None))
+        # ★ v3.11.2：「跟随前一个 clip」在舞台预览里也要生效，
+        # 否则预览看到的位置和成片不一致（用户会以为跟随坏了）。
+        with contextlib.suppress(Exception):
+            _tr = None
+            for _t in (self._view()["tracks"] or []):
+                if c in (_t.get("clips") or []):
+                    _tr = _t
+                    break
+            if _tr is not None and \
+                    str(_tr.get("name") or "").upper().startswith("FIG"):
+                _inh = V.inherited_of(_tr, c)
+                if _inh is not None:
+                    lay = dict(_inh["layout"])
         src = c.get("source") or {}
         w, h = int(src.get("w") or 0), int(src.get("h") or 0)
         if w <= 0 or h <= 0 or not self.proj: return None

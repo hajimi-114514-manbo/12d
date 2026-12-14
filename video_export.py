@@ -3728,6 +3728,30 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             if img is None or img.size == 0: continue
             # v3.11.1：传绝对时刻，让 layout 关键帧生效
             _lay0 = V.layout_at_abs(clip, t)
+            # ★ v3.11.2：「跟随前一个 clip」—— 只对人物轨（FIG）生效。
+            #
+            # 用户需求：跟随开关默认开启，开启时本 clip 自动应用**前一个
+            # clip 最后一帧**的位置/大小/alpha/滤镜；前面没有 clip 则默认。
+            #
+            # 为什么在渲染时算而不写进工程：跟随是"派生值"。写进去之后
+            # 前一个 clip 一改就要同步所有后继（很容易漏）；渲染时现算
+            # 永远一致。代价是每帧一次 prev 查找（几十个 clip 线性扫描，
+            # 微秒级，可忽略）。
+            _inh = None
+            if str(tr.get("name") or "").upper().startswith("FIG"):
+                with contextlib.suppress(Exception):
+                    _inh = V.inherited_of(tr, clip)
+            if _inh is not None:
+                _lay0 = dict(_inh["layout"])
+                # alpha：clip 自己有关键帧/淡入淡出时**优先自己的**（更具体，
+                # 且用户显式设过），否则用继承值
+                try:
+                    if not V.alpha_enabled(clip):
+                        _ia = _inh.get("alpha", 1.0)
+                        if isinstance(_ia, (int, float)) and _ia < 0.999:
+                            _lay0["alpha"] = float(_ia)
+                except Exception:
+                    pass
             _is_fig0 = str(tr.get("name") or "").startswith("FIG")
             if _is_fig0 and not placeholder_is_known_ok(clip):
                 # v3.8.3：无滤镜路径也要查占位卡（大多数工程走这条）
@@ -3885,6 +3909,20 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # 让 _fig_pass 能给**每个立绘**用它自己的滤镜参数，
                 # 而不是所有立绘共用最后一组。
                 _fkey_slot = _fig_slot_of_track(tr, lay)
+                # ★ v3.11.2：「跟随前一个 clip」—— 与无滤镜路径同一口径。
+                # 这里要额外处理**滤镜继承**：跟随开启且前驱有 filter、
+                # 本 clip 自己没 filter 时，用前驱的。
+                with contextlib.suppress(Exception):
+                    if V.follow_enabled(clip):
+                        _inh2 = V.inherited_of(tr, clip)
+                        if _inh2 is not None:
+                            lay = dict(_inh2["layout"])
+                            _fkey_slot = _fig_slot_of_track(tr, lay)
+                            _if2 = _inh2.get("filter")
+                            if (isinstance(_if2, dict) and _if2
+                                    and not (clip.get("filter") or {})):
+                                clip = dict(clip)
+                                clip["filter"] = dict(_if2)
                 # ★ v3.11.8：人物 clip 的淡入淡出
                 #
                 # 把 alpha 注入 lay，下游 _paste_prep 会按它缩放整块 alpha。
@@ -3899,6 +3937,14 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                         if _fa < 0.999:
                             lay = dict(lay)
                             lay["alpha"] = _fa
+                    elif V.follow_enabled(clip):
+                        # 自己没有 alpha 动画 -> 用跟随继承来的末帧 alpha
+                        _inh3 = V.inherited_of(tr, clip)
+                        if _inh3 is not None:
+                            _ia3 = _inh3.get("alpha", 1.0)
+                            if isinstance(_ia3, (int, float)) and _ia3 < 0.999:
+                                lay = dict(lay)
+                                lay["alpha"] = float(_ia3)
                 fig_jobs.append((img, lay,
                                  bool(getattr(src, "is_static", False)),
                                  _fkey_slot,
@@ -4577,6 +4623,27 @@ class SourceManager:
 
 
 # ---------------- 混音 ----------------
+def _kf_curve_np(kfs, ms_array, default=0.0):
+    """向量化关键帧插值：ms_array(浮点毫秒数组) -> float32 值曲线。
+
+    v3.11.2。为什么单独写一个而不用 `V._kf_value_at` 逐点调：
+    一首 4 分钟的歌在 44.1kHz 下有 1000 万样本，Python 逐点循环
+    要几十秒；用 np.interp 是一次向量化调用（毫秒级）。
+
+    `V._kf_value_at` 与这里语义必须一致（同一份关键帧、同一插值规则）：
+      · 低于首帧 -> 首帧值
+      · 高于末帧 -> 末帧值
+      · 中间 -> 线性插值
+    np.interp 的端点行为正好就是这个（左取首、右取末）。
+    """
+    if not kfs:
+        return np.full(len(ms_array), float(default), np.float32)
+    xs = np.array([float(k["t"]) for k in kfs], np.float64)
+    ys = np.array([float(k["v"]) for k in kfs], np.float64)
+    out = np.interp(np.asarray(ms_array, np.float64), xs, ys)
+    return out.astype(np.float32)
+
+
 def _place(buf, samples, at_sample):
     """把 samples 放到 buf[at_sample:]，饱和截断。"""
     n = len(samples)
@@ -4586,6 +4653,23 @@ def _place(buf, samples, at_sample):
     buf[i0:i0 + take] = np.clip(buf[i0:i0 + take].astype(np.int64)
                                 + samples[:take].astype(np.int64),
                                 -32768, 32767).astype(np.int16)
+
+
+def _place_stereo(buf2d, samples2d, at_sample):
+    """把 (N,2) 立体声放到 buf2d[at_sample:]，饱和截断。
+
+    v3.11.2。与 `_place` 同语义，只是按 2 通道累加。
+    用 int32 中间量（不是 int64）：样本数最多几百万，int32 够用且快一倍。
+    """
+    n = samples2d.shape[0]
+    i0 = max(0, at_sample)
+    if i0 >= buf2d.shape[0]: return
+    take = min(n, buf2d.shape[0] - i0)
+    if take <= 0: return
+    cur = buf2d[i0:i0 + take].astype(np.int32)
+    cur += samples2d[:take].astype(np.int32)
+    np.clip(cur, -32768, 32767, out=cur)
+    buf2d[i0:i0 + take] = cur.astype(np.int16)
 
 
 def extract_audio(path):
@@ -4806,8 +4890,34 @@ def _fade_env(n, sr, fade_in, fade_out):
     return env
 
 
-def mix_audio(proj, sr=44100, aid=None):
+def proj_uses_pan(proj, aid=None):
+    """工程里是否有任何 clip 用了声道（静态 pan != 0 或 pan_keyframes >= 2）。
+
+    v3.11.2。用途：决定混音输出要不要走立体声。
+
+    为什么需要这个判断而不是无条件输出立体声：
+      · 立体声文件体积是单声道 2 倍
+      · 老工程（从没碰过声道）输出会变 —— 违反「零回归」
+    所以只在真的用了声道时才走立体声。
+    """
+    if not isinstance(proj, dict):
+        return False
+    try:
+        for tr in V._tracks_of(proj, aid):
+            for c in (tr.get("clips") or []):
+                if V.pan_enabled(c):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def mix_audio(proj, sr=44100, aid=None, channels=1):
     """整工程混音 -> int16 ndarray（时长=project_duration）。无音频返回 None。
+
+    v3.11.2：`channels` 参数。
+      · 1（默认）-> 一维 int16 单声道，**逐样本与旧版一致**（零回归）
+      · 2        -> (N, 2) int16 立体声，支持 clip 的 pan / pan_keyframes
 
     **每个 clip 只取它自己那一段**（v3.6.1 修 BGM 串音）：
       · 起点 = 素材的 src_in（被 trim 掉的头不要）
@@ -4822,7 +4932,19 @@ def mix_audio(proj, sr=44100, aid=None):
     dur = V.project_duration(proj, aid)
     if dur <= 0: return None
     total = int(dur * sr) + sr // 2
-    buf = np.zeros(total, np.int16)
+    # ★ v3.11.2：立体声输出（声道关键帧需要独立 L/R）
+    #
+    # `channels=1`（默认）保持旧行为 —— 返回一维 int16，
+    # 所有既有调用方（export_parallel / export_audio_only / workbench 预览）
+    # 逐样本不变，零回归。
+    #
+    # `channels=2` 返回 (N, 2) int16。只在工程里**真的用了声道**时才需要，
+    # 由调用方按 `proj_uses_pan(proj, aid)` 决定要不要走这条路。
+    _stereo = int(channels) >= 2
+    if _stereo:
+        buf = np.zeros((total, 2), np.int16)
+    else:
+        buf = np.zeros(total, np.int16)
     any_a = False
     vdur_map = _voice_dur_map(proj, aid)
     # v3.8.2：记录「已从轨道混过的音频(路径,起点的秒)」，避免配音重复混。
@@ -4922,16 +5044,83 @@ def mix_audio(proj, sr=44100, aid=None):
             # 优先级：clip 自己的 fade_in/fade_out > 轨道的 > 工程级 BGM 默认。
             # 未配置 = 全 0（不淡），逐样本与旧版一致（零回归）。
             fi, fo = _fade_of(proj, tr, c)
-            if _g != 1.0 or fi > 0 or fo > 0:
-                if _g <= 0.0:
+            # ★ v3.11.2：音量/声道关键帧（逐样本包络）
+            #
+            # 关键帧必须**逐样本**算，不能按 clip 起点取一次常数 ——
+            # 「平滑切换」正是靠时间上连续变化，取常数就退化成阶跃。
+            #
+            # 包络用线性插值（与 gain_at/pan_at 同一口径）。
+            # 无关键帧且静态值为默认时完全不生成包络（零开销）。
+            _has_gkf = len(V.gain_keyframes(c)) >= 2
+            _has_pkf = len(V.pan_keyframes(c)) >= 2
+            if _has_gkf or _has_pkf:
+                # clip 内相对秒序列（向量化插值，不做逐样本 Python 循环 ——
+                # 一首 4 分钟的歌有 1000 万样本，循环会慢到不可用）
+                _ms = (np.arange(len(seg), dtype=np.float64)
+                       / float(sr) * 1000.0)
+                if _has_gkf:
+                    _garr = _kf_curve_np(V.gain_keyframes(c), _ms, _g)
+                else:
+                    _garr = None
+                if _has_pkf:
+                    _parr = _kf_curve_np(V.pan_keyframes(c), _ms, 0.0)
+                else:
+                    _parr = None
+            else:
+                _garr = None
+                _parr = None
+
+            if _g != 1.0 or fi > 0 or fo > 0 or _garr is not None or _parr is not None:
+                if _g <= 0.0 and _garr is None:
                     any_a = True        # 显式静音也算"有音频"（用户可能就想留静默段）
                     continue
                 f32 = seg.astype(np.float32)
-                if _g != 1.0:
+                if _garr is not None:
+                    f32 *= _garr
+                elif _g != 1.0:
                     f32 *= _g
                 if fi > 0 or fo > 0:
                     f32 *= _fade_env(len(f32), sr, fi, fo)
-                seg = np.clip(f32, -32768, 32767).astype(np.int16)
+                if _stereo and _parr is not None:
+                    # 等功率声像：pan=-1 全左 / 0 居中 / +1 全右
+                    # 用 cos/sin 保证「居中时两边功率和不变」，避免
+                    # 扫过中间时音量忽大忽小（线性声像的典型毛病）。
+                    _ang = (_parr + 1.0) * (np.pi / 4.0)   # 0..pi/2
+                    _lg = (np.cos(_ang) * 1.41421356).astype(np.float32)
+                    _rg = (np.sin(_ang) * 1.41421356).astype(np.float32)
+                    _lr = np.stack([f32 * _lg, f32 * _rg], axis=1)
+                    seg = np.clip(_lr, -32768, 32767).astype(np.int16)
+                else:
+                    seg = np.clip(f32, -32768, 32767).astype(np.int16)
+            # ★ v3.11.2：立体声模式下，**所有** clip 都必须走 _place_stereo。
+            #
+            # 第一版只在 `_parr is not None`（有声道关键帧）时才走立体声分支，
+            # 结果「工程里有 A clip 用声道、B clip 不用」时，B 会拿单声道
+            # seg 去写 (N,2) 的 buf -> `ValueError: operands could not be
+            # broadcast together with shapes (132300,2) (132300,)`。
+            #
+            # 正确做法：只要输出是立体声，没设声道的 clip 就按居中（0）处理。
+            if _stereo:
+                if not isinstance(seg, np.ndarray) or seg.ndim != 2:
+                    _cur_pan = (float(_parr[0]) if (_parr is not None
+                                                    and len(_parr))
+                                else 0.0)
+                    _ang = (_cur_pan + 1.0) * (np.pi / 4.0)
+                    _l = float(np.cos(_ang)) * 1.41421356
+                    _r = float(np.sin(_ang)) * 1.41421356
+                    seg2 = np.stack([seg.astype(np.float32) * _l,
+                                     seg.astype(np.float32) * _r], axis=1)
+                    seg2 = np.clip(seg2, -32768, 32767).astype(np.int16)
+                else:
+                    seg2 = seg
+                take = min(len(seg2), total - at)
+                _place_stereo(buf, seg2[:take], at)
+                any_a = True
+                with contextlib.suppress(Exception):
+                    _mixed_from_tracks.add(
+                        (os.path.normcase(os.path.normpath(str(path))),
+                         round(cstart, 2)))
+                continue
             take = min(len(seg), total - at)
             _place(buf, seg[:take], at)
             any_a = True
@@ -5002,11 +5191,21 @@ def mix_audio(proj, sr=44100, aid=None):
 
 
 def write_wav(path, samples, sr=44100):
+    """写 wav。`samples` 是一维（单声道）或 (N,2)（立体声）。
+
+    v3.11.2：支持二维 —— 声道功能需要真正的双声道 wav，
+    否则 ffmpeg 封装出来的 mp4 还是单声道，声像没有意义。
+    """
+    s = np.asarray(samples)
+    nch = 2 if (s.ndim == 2 and s.shape[1] >= 2) else 1
     with wave.open(path, "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(nch)
         wf.setsampwidth(2)
         wf.setframerate(sr)
-        wf.writeframes(samples.tobytes())
+        if nch == 1:
+            wf.writeframes(s.astype(np.int16).tobytes())
+        else:
+            wf.writeframes(s[:, :2].astype(np.int16).tobytes())
 
 
 # ---------------- 仅音轨导出 / SRT 字幕导出（v3.6.2） ----------------
@@ -5022,7 +5221,9 @@ def export_audio_only(proj, path, sr=44100, fmt=None, aid=None):
 
     返回 (ok, msg, real_path)。无音频轨时 ok=False，不产出空文件。
     """
-    samples = mix_audio(proj, sr=sr, aid=aid)
+    # v3.11.2：工程里用了声道 -> 立体声混音；否则保持单声道（零回归）
+    _ch = 2 if proj_uses_pan(proj, aid) else 1
+    samples = mix_audio(proj, sr=sr, aid=aid, channels=_ch)
     if samples is None or not len(samples): return False, "工程里没有可用的音频轨（或全部静音）", path
     ext = os.path.splitext(str(path))[1].lower()
     want = (fmt or ext.lstrip(".") or "wav").lower()
@@ -5829,7 +6030,10 @@ try:
                     export_progress_set_stage("merging")
                     try:
                         # v3.8.7：用户勾了「不含音轨」就跳过混音
-                        _audio = (mix_audio(self.proj, 44100, self.aid)
+                        # v3.11.2：用了声道就走立体声
+                        _ach = 2 if proj_uses_pan(self.proj, self.aid) else 1
+                        _audio = (mix_audio(self.proj, 44100, self.aid,
+                                            channels=_ach)
                                   if self.with_audio else None)
                         _wavp = None
                         if _audio is not None and np.any(_audio):

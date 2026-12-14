@@ -1950,6 +1950,56 @@ class VideoWorkbench(QWidget):
         self.vol_btns.setVisible(False)
         rl.addWidget(self.vol_btns)
 
+        # ---- 声道（v3.11.2 新增）：仅音频/视频片段显示 ----
+        #
+        # 用户需求：「给 bgm 和语音 clip 添加音量和声道的片段属性，
+        #            同时支持关键帧的平滑切换」
+        #
+        # 声道用 -100~+100 表达（左 100% ~ 右 100%），内部映射到 -1.0~+1.0。
+        # 与音量同一套交互：滑块好拖、数字好精调、◇ 在播放头加关键帧。
+        self.pan_group = StrongBodyLabel("声道（左 ← → 右）", right)
+        self.pan_group.setVisible(False)
+        rl.addWidget(self.pan_group)
+        _pr = QHBoxLayout()
+        _pr.setSpacing(6)
+        self.sld_pan = Slider(Qt.Horizontal, right)
+        self.sld_pan.setRange(-100, 100)
+        self.sld_pan.setValue(0)
+        self.sld_pan.setToolTip(
+            "0 = 居中；负值偏左，正值偏右。\n"
+            "点右侧 ◇ 可在播放头位置加声道关键帧（平滑移动）。")
+        self.sld_pan.valueChanged.connect(self._pan_slider_changed)
+        _pr.addWidget(self.sld_pan, 1)
+        self.spin_pan = TH.fix_spinbox(SpinBox(right))
+        self.spin_pan.setRange(-100, 100)
+        self.spin_pan.setSingleStep(5)
+        self.spin_pan.setSuffix(" %")
+        self.spin_pan.setValue(0)
+        self.spin_pan.setFixedWidth(84)
+        self.spin_pan.valueChanged.connect(self._pan_spin_changed)
+        _pr.addWidget(self.spin_pan)
+        # ◇ 声道关键帧
+        self.btn_pan_kf = ToolButton(FluentIcon.ADD, right)
+        self.btn_pan_kf.setFixedSize(28, 28)
+        self.btn_pan_kf.setToolTip(
+            "在播放头位置添加/删除**声道**关键帧\n"
+            "（至少 2 帧才生效，多帧 = 声音平滑地从一边移到另一边）")
+        self.btn_pan_kf.clicked.connect(self._toggle_pan_keyframe)
+        _pr.addWidget(self.btn_pan_kf)
+        # ◇ 音量关键帧（放在声道行，与音量滑块视觉上同组）
+        self.btn_gain_kf = ToolButton(FluentIcon.ADD, right)
+        self.btn_gain_kf.setFixedSize(28, 28)
+        self.btn_gain_kf.setToolTip(
+            "在播放头位置添加/删除**音量**关键帧\n"
+            "（至少 2 帧才生效，多帧 = 音量平滑变化）")
+        self.btn_gain_kf.clicked.connect(self._toggle_gain_keyframe)
+        _pr.addWidget(self.btn_gain_kf)
+        rl.addLayout(_pr)
+        self.pan_hint = CaptionLabel("", right)
+        self.pan_hint.setWordWrap(True)
+        self.pan_hint.setVisible(False)
+        rl.addWidget(self.pan_hint)
+
         # ---- 不透明度组（v3.11.10，参考剪映）----
         #
         # 剪映的交互：滑块改「当前时刻」的不透明度；点 ◇ 在播放头位置
@@ -1994,6 +2044,28 @@ class VideoWorkbench(QWidget):
         self.alpha_group.setVisible(False)
 
         # ---- 布局组：X/Y/Scale/Rot + 六向对齐（A2 StageView）----
+        # ---- 跟随前一个片段（v3.11.2，仅人物轨）----
+        #
+        # 用户需求：「给人物 clip 添加一个'跟随'的开关，默认开启，开启时
+        # 该 clip 自动应用前面一个 clip 最后一帧时的位置和大小和 alpha
+        # 和滤镜属性。若前面没有 clip，则默认属性」
+        #
+        # 数据：clip["follow_prev"]，**缺键 = True**（默认开启）。
+        # 渲染时由 `video_model.inherited_of()` 现算，不写进 clip 本身 ——
+        # 跟随是派生值，写进去之后前驱一改就要同步所有后继，容易漏。
+        self.chk_follow = QCheckBox("跟随前一个片段（位置/大小/透明度/滤镜）",
+                                    right)
+        self.chk_follow.setToolTip(
+            "开启时：本片段自动沿用**同一轨道上前一个片段最后一帧**的\n"
+            "位置、大小、旋转、不透明度、滤镜。\n\n"
+            "前一个片段的这些属性如果有关键帧动画，取的是它**末帧的采样值**，\n"
+            "所以换表情/换动作切出来的多个片段能无缝接上。\n\n"
+            "前面没有片段时用默认属性（居中、100%、无滤镜）。\n"
+            "关闭后本片段用自己的静态值。")
+        self.chk_follow.setVisible(False)
+        self.chk_follow.stateChanged.connect(self._follow_toggled)
+        rl.addWidget(self.chk_follow)
+
         self.lay_group = StrongBodyLabel("布局（舞台）", right)
         self.lay_group.setVisible(False)
         rl.addWidget(self.lay_group)
@@ -6933,6 +7005,15 @@ class VideoWorkbench(QWidget):
         if not is_audio:
             self.sld_gain.setEnabled(False)
             self.spin_gain.setEnabled(False)
+        else:
+            self.sld_gain.setEnabled(True)
+            self.spin_gain.setEnabled(True)
+        # ★ v3.11.2：声道组 + 音量/声道关键帧按钮（同一条件：有音轨的源）
+        with contextlib.suppress(Exception):
+            self._refresh_pan_ui(c if on else None)
+        # ★ v3.11.2：跟随开关（仅人物轨）
+        with contextlib.suppress(Exception):
+            self._refresh_follow_ui(c if on else None)
         self._loading = True
         if on:
             self.clip_info.setText("%s\n%s" % (
@@ -6954,11 +7035,19 @@ class VideoWorkbench(QWidget):
             if is_audio:
                 self.sld_gain.setEnabled(True)
                 self.spin_gain.setEnabled(True)
-                _g = c.get("gain")
+                # ★ v3.11.2：有关键帧时回填**播放头处的采样值**，
+                # 而不是静态值 —— 否则用户拖动播放头，滑块不动，
+                # 看不出「这一刻音量是多少」。
                 try:
-                    _g = 1.0 if _g is None else float(_g)
-                except (TypeError, ValueError):
-                    _g = 1.0
+                    _ms = self._audio_kf_t()
+                    _rel = (_ms / 1000.0) if _ms is not None else None
+                    _g = V.gain_at(c, _rel)
+                except Exception:
+                    _g = c.get("gain")
+                    try:
+                        _g = 1.0 if _g is None else float(_g)
+                    except (TypeError, ValueError):
+                        _g = 1.0
                 self.sld_gain.setValue(int(round(_g * 100)))
                 self.spin_gain.setValue(round(_g, 2))
         else:
@@ -7146,6 +7235,248 @@ class VideoWorkbench(QWidget):
             self.sld_gain.setValue(int(round(float(v) * 100)))
         self._loading = False
         self._apply_clip_gain(v)
+
+    def _follow_toggled(self, state):
+        """跟随开关切换：写 clip["follow_prev"]。
+
+        写 `True`/`False` 都显式落盘（不删键）—— 因为**缺键 = 默认开启**，
+        用户明确关掉时必须留下 False，否则读回来又变成开启。
+        """
+        if getattr(self, "_loading", False):
+            return
+        c = None
+        with contextlib.suppress(Exception):
+            c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            return
+        on = bool(state)
+        c["follow_prev"] = on
+        with contextlib.suppress(Exception):
+            self.push_history()
+        with contextlib.suppress(Exception):
+            self.timeline.refresh()
+        with contextlib.suppress(Exception):
+            self._after_edit()
+        TOAST.toast_ok(
+            self, "跟随前一个片段",
+            "已开启：沿用前一段末帧的位置/大小/透明度/滤镜" if on
+            else "已关闭：本片段用自己的属性", duration=2400)
+
+    def _refresh_follow_ui(self, c=None):
+        """刷新跟随开关的可见性 + 状态。
+
+        只对**人物轨（FIG）**显示：背景/音频没有"上一个片段接上去"的语义。
+        """
+        if c is None:
+            with contextlib.suppress(Exception):
+                c = self._sel_clip_obj()
+        show = False
+        if isinstance(c, dict):
+            with contextlib.suppress(Exception):
+                tr = None
+                for _t in V._tracks_of(self.proj,
+                                       getattr(self, "_cur_aid", None)):
+                    if c in (_t.get("clips") or []):
+                        tr = _t
+                        break
+                _nm = str((tr or {}).get("name") or "").upper()
+                _sd = c.get("source") or {}
+                show = (_nm.startswith("FIG") or _sd.get("kind") == "puppet")
+        with contextlib.suppress(Exception):
+            self.chk_follow.setVisible(show)
+        if not show:
+            return
+        self._loading = True
+        with contextlib.suppress(Exception):
+            self.chk_follow.setChecked(V.follow_enabled(c))
+        self._loading = False
+
+
+    def _apply_clip_pan(self, pan):
+        """把声道位置写进当前选中 clip（-1 左 ~ 0 中 ~ +1 右）。
+
+        与音量同一套口径：只对能出声的源生效；0（居中）时删键保持工程干净。
+        有关键帧时改静态值**不生效**，所以这里主动清关键帧 ——
+        否则用户拖了滑块看不到变化，会以为坏了。
+        """
+        if self._loading or not self._sel_clip:
+            return
+        tr, c = V.find_clip(self.proj, self._sel_clip)
+        if c is None:
+            return
+        kind = (c.get("source") or {}).get("kind")
+        if kind not in ("audio", "video"):
+            return
+        p = V._sanitize_pan(pan)
+        if p is None:
+            return
+        # 有关键帧 -> 拖静态滑块视为「取消关键帧，改用静态值」
+        if V.pan_keyframes(c):
+            c.pop("pan_keyframes", None)
+        if abs(p) < 1e-6:
+            c.pop("pan", None)
+        else:
+            c["pan"] = p
+        self._loading = True
+        with contextlib.suppress(Exception):
+            self.sld_pan.setValue(int(round(p * 100)))
+            self.spin_pan.setValue(int(round(p * 100)))
+        self._loading = False
+        self.push_history()
+        self._mix_key = None
+        with contextlib.suppress(Exception):
+            self.timeline.refresh()
+        self._after_edit()
+        with contextlib.suppress(Exception):
+            self._refresh_pan_ui(c)
+
+    def _pan_slider_changed(self, v):
+        if self._loading:
+            return
+        self._loading = True
+        with contextlib.suppress(Exception):
+            self.spin_pan.setValue(int(v))
+        self._loading = False
+        self._apply_clip_pan(round(float(v) / 100.0, 3))
+
+    def _pan_spin_changed(self, v):
+        if self._loading:
+            return
+        self._loading = True
+        with contextlib.suppress(Exception):
+            self.sld_pan.setValue(int(v))
+        self._loading = False
+        self._apply_clip_pan(round(float(v) / 100.0, 3))
+
+    def _audio_kf_t(self):
+        """当前播放头在该 clip 内的相对毫秒；不在 clip 内返回 None。"""
+        c = None
+        with contextlib.suppress(Exception):
+            c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            return None
+        try:
+            st = float(c.get("start") or 0.0)
+            du = float(c.get("dur") or 0.0)
+            t = float(self._t)
+        except (TypeError, ValueError):
+            return None
+        if not (st - 1e-6 <= t < st + du - 1e-6):
+            return None
+        return (t - st) * 1000.0
+
+    def _toggle_gain_keyframe(self):
+        """在播放头处增/删音量关键帧。"""
+        c = None
+        with contextlib.suppress(Exception):
+            c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            TOAST.toast_warn(self, "先选中片段", "请先在时间轴上选一个音频片段",
+                             duration=2500)
+            return
+        if (c.get("source") or {}).get("kind") not in ("audio", "video"):
+            TOAST.toast_warn(self, "该片段没有声音",
+                             "立绘/图片片段不能加音量关键帧", duration=2500)
+            return
+        ms = self._audio_kf_t()
+        if ms is None:
+            TOAST.toast_warn(self, "播放头不在片段内",
+                             "把播放头移到这个片段的时间范围内再加关键帧",
+                             duration=3000)
+            return
+        # 已有同位置 -> 删；否则用当前滑块值加
+        exist = [k for k in V.gain_keyframes(c) if abs(k["t"] - ms) < 50]
+        if exist:
+            ok, msg = V.remove_gain_keyframe(c, exist[0]["t"])
+        else:
+            v = float(self.sld_gain.value()) / 100.0
+            ok, msg = V.set_gain_keyframe(c, ms, v)
+        if not ok:
+            TOAST.toast_warn(self, "音量关键帧", msg, duration=3000)
+            return
+        self.push_history()
+        self._mix_key = None
+        with contextlib.suppress(Exception):
+            self.timeline.refresh()
+        self._after_edit()
+        with contextlib.suppress(Exception):
+            self._refresh_pan_ui(c)
+        TOAST.toast_ok(self, "音量关键帧", msg, duration=2400)
+
+    def _toggle_pan_keyframe(self):
+        """在播放头处增/删声道关键帧。"""
+        c = None
+        with contextlib.suppress(Exception):
+            c = self._sel_clip_obj()
+        if not isinstance(c, dict):
+            TOAST.toast_warn(self, "先选中片段", "请先在时间轴上选一个音频片段",
+                             duration=2500)
+            return
+        if (c.get("source") or {}).get("kind") not in ("audio", "video"):
+            TOAST.toast_warn(self, "该片段没有声音",
+                             "立绘/图片片段不能加声道关键帧", duration=2500)
+            return
+        ms = self._audio_kf_t()
+        if ms is None:
+            TOAST.toast_warn(self, "播放头不在片段内",
+                             "把播放头移到这个片段的时间范围内再加关键帧",
+                             duration=3000)
+            return
+        exist = [k for k in V.pan_keyframes(c) if abs(k["t"] - ms) < 50]
+        if exist:
+            ok, msg = V.remove_pan_keyframe(c, exist[0]["t"])
+        else:
+            v = float(self.sld_pan.value()) / 100.0
+            ok, msg = V.set_pan_keyframe(c, ms, v)
+        if not ok:
+            TOAST.toast_warn(self, "声道关键帧", msg, duration=3000)
+            return
+        self.push_history()
+        self._mix_key = None
+        with contextlib.suppress(Exception):
+            self.timeline.refresh()
+        self._after_edit()
+        with contextlib.suppress(Exception):
+            self._refresh_pan_ui(c)
+        TOAST.toast_ok(self, "声道关键帧", msg, duration=2400)
+
+    def _refresh_pan_ui(self, c=None):
+        """刷新声道滑块 + 关键帧提示。"""
+        if c is None:
+            with contextlib.suppress(Exception):
+                c = self._sel_clip_obj()
+        show = isinstance(c, dict) and \
+            (c.get("source") or {}).get("kind") in ("audio", "video")
+        for w in (self.pan_group, self.sld_pan, self.spin_pan,
+                  self.btn_pan_kf, self.btn_gain_kf, self.pan_hint):
+            with contextlib.suppress(Exception):
+                w.setVisible(show)
+        if not show:
+            return
+        # 值：优先播放头处的采样（有关键帧时才有意义）
+        ms = self._audio_kf_t()
+        try:
+            rel = (ms / 1000.0) if ms is not None else None
+            p = V.pan_at(c, rel)
+        except Exception:
+            p = 0.0
+        self._loading = True
+        with contextlib.suppress(Exception):
+            self.sld_pan.setValue(int(round(p * 100)))
+            self.spin_pan.setValue(int(round(p * 100)))
+        self._loading = False
+        gk = len(V.gain_keyframes(c))
+        pk = len(V.pan_keyframes(c))
+        parts = []
+        if gk >= 2:
+            parts.append("音量关键帧 %d 个" % gk)
+        if pk >= 2:
+            parts.append("声道关键帧 %d 个" % pk)
+        with contextlib.suppress(Exception):
+            self.pan_hint.setText(
+                ("◆ " + "，".join(parts) + "（拖动播放头可看中间值）")
+                if parts else "")
+            self.pan_hint.setVisible(bool(parts))
 
     def _apply_clip_gain(self, gain):
         """把音量写进当前选中 clip。

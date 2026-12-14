@@ -320,6 +320,161 @@ def layout_at_abs(clip, t_abs):
     return layout_at(clip, tt)
 
 
+# ══════════════════════════════════════════════════════════════════
+#  「跟随」：继承同轨前一个 clip 末帧的属性（v3.11.2）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 用户需求（原话）
+#
+#   「给人物 clip 添加一个'跟随'的开关，放在片段属性中，默认开启，
+#     开启时该 clip 自动应用前面一个 clip 最后一帧时的位置和大小和
+#     alpha 和滤镜属性。若该 clip 前面没有 clip，则默认属性」
+#
+# ## 为什么需要
+#
+# 人物换表情/换动作时会被切成多个 clip。用户手工把这些 clip 的
+# layout 调成一致很麻烦，而且**前一个 clip 若有关键帧动画**，它的末帧
+# 位置往往不是静态 layout —— 复制静态值仍然是错的。所以必须取
+# 「前一个 clip 在**它自己的结束时刻**的采样值」。
+#
+# ## 语义
+#
+#   跟随 = 用 prev 在 `prev.start + prev.dur` 时刻的：
+#     · layout（x / y / scale / rot）—— 含关键帧采样
+#     · alpha（含 alpha_keyframes / fade 采样）
+#     · filter（静态参数，滤镜没有关键帧）
+#
+#   若同轨前面没有 clip -> 全部用默认值（LAYOUT_DEFAULT / alpha 1.0 / 无滤镜）。
+#
+# ## 字段
+#
+#   clip["follow_prev"] = True / False
+#   **缺键 = True**（用户要求「默认开启」）
+#   显式 False 才关。
+#
+#   为什么不写成缺键 = False：那样老工程读回来全是关，而用户期望
+#   新建人物 clip 默认跟随。用缺键 = True 也保证了「已手工调过的 clip」
+#   不会被莫名改掉 —— 因为跟随是**渲染时**计算的，不写进 clip 本身。
+
+FOLLOW_KEY = "follow_prev"
+
+
+def follow_enabled(clip):
+    """该 clip 是否开启「跟随前一个 clip」。
+
+    缺键 = True（默认开启）。显式 False 才关。
+    """
+    if not isinstance(clip, dict):
+        return False
+    v = clip.get(FOLLOW_KEY)
+    if v is None:
+        return True
+    return bool(v)
+
+
+def _track_clips_sorted(track):
+    """同轨 clip 按 start 升序（同 start 按 id 稳定）。"""
+    if not isinstance(track, dict):
+        return []
+    cs = [c for c in (track.get("clips") or []) if isinstance(c, dict)]
+    cs.sort(key=lambda c: (float(c.get("start") or 0.0),
+                           str(c.get("id") or "")))
+    return cs
+
+
+def prev_clip_of(track, clip):
+    """同轨中**紧邻在 clip 之前**的那个 clip（按 start 排序）；没有返回 None。
+
+    「紧邻」的定义：start 小于本 clip 的最大那个。若多个同 start，
+    取排序后位于本 clip 前一位的那个（稳定）。
+    """
+    if not isinstance(clip, dict):
+        return None
+    cs = _track_clips_sorted(track)
+    try:
+        me = float(clip.get("start") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    # ① 先按**对象身份**找（同一份内存里的工程走这条，最快也最准）
+    #
+    # 修过一个 bug：第一版写成
+    #     prev = None
+    #     for c in cs:
+    #         if c is clip: return prev
+    # 循环里**从未给 prev 赋值**，所以永远返回 None —— 跟随功能等于没开。
+    for i, c in enumerate(cs):
+        if c is clip:
+            return cs[i - 1] if i > 0 else None
+    # ② 不是同一对象（例如从磁盘读回来的副本）-> 按 id 找
+    cid = str(clip.get("id") or "")
+    if cid:
+        idx = None
+        for i, c in enumerate(cs):
+            if str(c.get("id") or "") == cid:
+                idx = i
+                break
+        if idx is not None:
+            return cs[idx - 1] if idx > 0 else None
+    # ③ 兜底：按 start 找最近的前一个
+    prev = None
+    for c in cs:
+        try:
+            st = float(c.get("start") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if st < me - 1e-9:
+            if prev is None or st > float(prev.get("start") or 0.0):
+                prev = c
+    return prev
+
+
+def inherited_of(track, clip):
+    """「跟随」的继承结果：{layout, alpha, filter} 或 None（未开启/无前驱）。
+
+    返回 None 表示「不需要继承」，调用方走原路径（零开销）。
+
+    ★ v3.11.2：**无前驱时也返回 None**（而不是套默认值）。
+
+    用户确认的语义（2026-12-14）：「若该 clip 前面没有 clip，则默认属性」
+    指的是「跟随这件事没东西可跟，所以片段保持自己的属性」——
+    **不是**「把属性强制改成居中/100%」。
+
+    第一版按字面实现成「无前驱 -> 返回 LAYOUT_DEFAULT」，结果把第一个
+    clip 自己拖好的 layout（x=0.25/scale=0.5）覆盖成默认值，实测渲染出来
+    x=0.5/scale=1.0 —— 用户的构图被凭空重置，明显是 bug。
+    """
+    if not follow_enabled(clip):
+        return None
+    prev = prev_clip_of(track, clip)
+    if prev is None:
+        # 没有前驱 -> 跟随无事可做，保持本 clip 自己的属性
+        return None
+    # 前驱的**末帧**时刻 = start + dur
+    try:
+        t_end = float(prev.get("start") or 0.0) + float(prev.get("dur") or 0.0)
+    except (TypeError, ValueError):
+        t_end = float(prev.get("start") or 0.0)
+    lay = layout_at_abs(prev, t_end)
+    # ★ 继承的是**末帧的静态值**，不能把 prev 的 keyframes 一起带过来 ——
+    # 否则本 clip 会重新播一遍 prev 的动画（而不是"从那个位置开始"）。
+    lay.pop("keyframes", None)
+    # alpha 也取末帧采样（含关键帧/淡出）
+    try:
+        a = float(alpha_at(prev, max(0.0, t_end - float(
+            prev.get("start") or 0.0))))
+    except Exception:
+        a = 1.0
+    f = prev.get("filter")
+    return {
+        "no_prev": False,
+        "layout": dict(lay),
+        "alpha": a,
+        "filter": dict(f) if isinstance(f, dict) and f else None,
+        "prev_id": prev.get("id"),
+        "prev_end": t_end,
+    }
+
+
 # ---------------- 构造 ----------------
 def new_project(width=1920, height=1080, fps=30):
     """默认一条视频轨 + 一条音频轨。
@@ -2033,6 +2188,252 @@ def _sanitize_clip_gain(raw):
     return round(min(CLIP_GAIN_MAX, max(CLIP_GAIN_MIN, float(n))), 3)
 
 
+# ══════════════════════════════════════════════════════════════════
+#  音频 clip 的音量 / 声道（v3.11.2）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 字段
+#
+#   clip["gain"]            静态线性增益（已有，0~2.0）
+#   clip["gain_keyframes"]  [{"t": 毫秒, "v": 0~2.0}, ...]  音量关键帧
+#   clip["pan"]             声道位置（-1 全左 ~ 0 居中 ~ +1 全右）
+#   clip["pan_keyframes"]   [{"t": 毫秒, "v": -1~+1}, ...]  声道关键帧
+#
+# 语义与 alpha 三层一致（关键帧 >=2 帧 > 静态值），理由也一样：
+# 用户「设了关键帧就不该再吃静态值」，否则改了滑块看不到变化。
+#
+# ## 声道为什么用 -1~+1 而不是 L/R 两个增益
+#
+# -1~+1 是等功率声像（equal-power pan）的标准输入：一个数就能表达
+# 「偏左多少」，且中间值语义清晰。用两个增益表达则要额外约束
+# 「L+R 之和不超过 1」，否则会削波，反而更难用。
+PAN_MIN, PAN_MAX = -1.0, 1.0
+GAIN_KF_MIN, GAIN_KF_MAX = CLIP_GAIN_MIN, CLIP_GAIN_MAX
+_PAN_KF_MIN, _PAN_KF_MAX = PAN_MIN, PAN_MAX
+
+
+def _sanitize_pan(raw):
+    """声道位置校验。None/脏值 -> None（不写键）。"""
+    if raw is None: return None
+    n = _num(raw, None)
+    if n is None: return None
+    if n != n: return None
+    return round(min(PAN_MAX, max(PAN_MIN, float(n))), 4)
+
+
+def _sanitize_kf_list(raw, lo, hi, vkey="v", min_n=2):
+    """通用关键帧列表校验 -> [{"t": 毫秒, "v": 值}] 或 None。
+
+    规则（与 alpha 关键帧一致）：
+      · 非列表 / 少于 min_n 帧 -> None
+      · 逐项要求 t 是有限非负数、v 是数字；脏项丢弃
+      · 按 t 排序并去重（同 t 保留后者）
+      · 值钳到 [lo, hi]
+
+    ★ `min_n` 参数（v3.11.2）：加关键帧的**写入路径**必须允许 1 帧。
+    第一版硬编码「>=2 否则 None」，导致：
+        加第 1 帧 -> 存进 clip["gain_keyframes"]（长度 1）
+        下次读回来 -> _sanitize_kf_list 判 <2 -> 返回 None -> 空列表
+        加第 2 帧 -> 以为列表是空的，只存了它自己 -> 永远只有 1 帧
+    即**第二个关键帧永远加不上**。所以读取用 min_n=1，只有"是否生效"
+    才看 >=2。
+    """
+    if not isinstance(raw, list) or len(raw) < max(1, int(min_n)):
+        return None
+    out = []
+    for kf in raw:
+        if not isinstance(kf, dict): continue
+        t = _num(kf.get("t"), None)
+        v = _num(kf.get(vkey, kf.get("v")), None)
+        if t is None or v is None: continue
+        if t != t or v != v: continue            # NaN
+        if t < 0: continue
+        out.append({"t": round(float(t), 1),
+                    "v": round(min(hi, max(lo, float(v))), 4)})
+    if len(out) < max(1, int(min_n)): return None
+    out.sort(key=lambda x: x["t"])
+    # 同 t 去重（后者胜）
+    dedup = []
+    for kf in out:
+        if dedup and abs(dedup[-1]["t"] - kf["t"]) < 0.05:
+            dedup[-1] = kf
+        else:
+            dedup.append(kf)
+    return dedup if len(dedup) >= max(1, int(min_n)) else None
+
+
+def gain_keyframes(clip):
+    """clip 的音量关键帧列表（无/非法 -> []）。
+
+    `min_n=1`：允许只有 1 帧（用户正在加第一帧的中间状态）。
+    「是否生效」由 `gain_at` 判 >=2，不由这里判。
+    """
+    if not isinstance(clip, dict): return []
+    return _sanitize_kf_list(clip.get("gain_keyframes"),
+                             GAIN_KF_MIN, GAIN_KF_MAX, min_n=1) or []
+
+
+def pan_keyframes(clip):
+    """clip 的声道关键帧列表（无/非法 -> []）。"""
+    if not isinstance(clip, dict): return []
+    return _sanitize_kf_list(clip.get("pan_keyframes"),
+                             _PAN_KF_MIN, _PAN_KF_MAX, min_n=1) or []
+
+
+def _kf_value_at(kfs, ms, default):
+    """在关键帧序列上按 ms 线性插值；超出总时长保持末帧。"""
+    if not kfs:
+        return default
+    if ms <= kfs[0]["t"]:
+        return float(kfs[0]["v"])
+    if ms >= kfs[-1]["t"]:
+        return float(kfs[-1]["v"])
+    for i in range(len(kfs) - 1):
+        a, b = kfs[i], kfs[i + 1]
+        if a["t"] <= ms <= b["t"]:
+            span = b["t"] - a["t"]
+            if span <= 1e-9:
+                return float(b["v"])
+            p = (ms - a["t"]) / span
+            return float(a["v"]) * (1.0 - p) + float(b["v"]) * p
+    return float(kfs[-1]["v"])
+
+
+def gain_at(clip, t=None):
+    """clip 在 t（clip 内相对秒）的线性增益。
+
+    优先级：gain_keyframes(>=2) > gain 静态值 > 1.0。
+    与 alpha_at 同口径 —— 有关键帧时忽略静态值，否则用户改静态看不到效果。
+    """
+    if not isinstance(clip, dict): return 1.0
+    kfs = gain_keyframes(clip)
+    if kfs and t is not None:
+        try:
+            ms = max(0.0, float(t) * 1000.0)
+        except (TypeError, ValueError):
+            ms = 0.0
+        return _kf_value_at(kfs, ms, 1.0)
+    g = _sanitize_clip_gain(clip.get("gain"))
+    return 1.0 if g is None else g
+
+
+def pan_at(clip, t=None):
+    """clip 在 t（clip 内相对秒）的声道位置（-1 左 ~ +1 右，0 居中）。"""
+    if not isinstance(clip, dict): return 0.0
+    kfs = pan_keyframes(clip)
+    if kfs and t is not None:
+        try:
+            ms = max(0.0, float(t) * 1000.0)
+        except (TypeError, ValueError):
+            ms = 0.0
+        return _kf_value_at(kfs, ms, 0.0)
+    p = _sanitize_pan(clip.get("pan"))
+    return 0.0 if p is None else p
+
+
+def gain_enabled(clip):
+    """该 clip 是否有「非默认」音量（静态 != 1.0 或有关键帧）。
+
+    导出用它做**零开销快速路径**判断：没动过音量的 clip 走原来的
+    int16 直通，逐样本与旧版一致（老工程零回归）。
+    """
+    if not isinstance(clip, dict): return False
+    if len(gain_keyframes(clip)) >= 2: return True
+    g = _sanitize_clip_gain(clip.get("gain"))
+    return g is not None and abs(g - 1.0) > 1e-6
+
+
+def pan_enabled(clip):
+    """该 clip 是否有非居中声道。"""
+    if not isinstance(clip, dict): return False
+    if len(pan_keyframes(clip)) >= 2: return True
+    p = _sanitize_pan(clip.get("pan"))
+    return p is not None and abs(p) > 1e-6
+
+
+def set_gain_keyframe(clip, t_ms, v):
+    """在 clip 上增/改一个音量关键帧。返回 (ok, msg)。
+
+    ★ 允许只存 1 帧。第一版写的是「<2 帧就 return False」——
+    那样用户**永远加不了第一个关键帧**（加第 1 个时列表里只有它自己）。
+    正确语义：存下来，但 `gain_at` 只在 >=2 帧时才按关键帧插值
+    （1 帧等价静态，与 alpha 一致）。
+    """
+    if not isinstance(clip, dict): return False, "clip 无效"
+    try:
+        t_ms = float(t_ms)
+        v = float(v)
+    except (TypeError, ValueError):
+        return False, "t/v 必须是数字"
+    if t_ms < 0: return False, "t 不能为负"
+    if not (GAIN_KF_MIN - 1e-9 <= v <= GAIN_KF_MAX + 1e-9):
+        return False, "音量超出范围 %g~%g" % (GAIN_KF_MIN, GAIN_KF_MAX)
+    cur = [dict(k) for k in gain_keyframes(clip)]
+    cur = [k for k in cur if abs(k["t"] - t_ms) >= 0.05]
+    cur.append({"t": round(t_ms, 1),
+                "v": round(min(GAIN_KF_MAX, max(GAIN_KF_MIN, v)), 4)})
+    cur.sort(key=lambda x: x["t"])
+    clip["gain_keyframes"] = cur
+    # 有两帧以上才清静态值；只有一帧时保留，避免"只剩一个孤帧"看起来坏了
+    if len(cur) >= 2:
+        clip.pop("gain", None)
+        return True, "音量关键帧 %d 个（已生效）" % len(cur)
+    return True, "音量关键帧 1 个（再加一个才开始生效）"
+
+
+def remove_gain_keyframe(clip, t_ms):
+    """删掉某时刻的音量关键帧。返回 (ok, msg)。"""
+    if not isinstance(clip, dict): return False, "clip 无效"
+    cur = [dict(k) for k in gain_keyframes(clip)]
+    before = len(cur)
+    cur = [k for k in cur if abs(k["t"] - float(t_ms)) >= 0.05]
+    if len(cur) == before:
+        return False, "该位置没有音量关键帧"
+    if len(cur) < 2:
+        clip.pop("gain_keyframes", None)
+        return True, "关键帧不足 2 个，已清除全部（回到静态音量）"
+    clip["gain_keyframes"] = cur
+    return True, "剩 %d 个音量关键帧" % len(cur)
+
+
+def set_pan_keyframe(clip, t_ms, v):
+    """在 clip 上增/改一个声道关键帧。返回 (ok, msg)。允许只存 1 帧（同音量）。"""
+    if not isinstance(clip, dict): return False, "clip 无效"
+    try:
+        t_ms = float(t_ms)
+        v = float(v)
+    except (TypeError, ValueError):
+        return False, "t/v 必须是数字"
+    if t_ms < 0: return False, "t 不能为负"
+    if not (PAN_MIN - 1e-9 <= v <= PAN_MAX + 1e-9):
+        return False, "声道超出范围 %g~%g" % (PAN_MIN, PAN_MAX)
+    cur = [dict(k) for k in pan_keyframes(clip)]
+    cur = [k for k in cur if abs(k["t"] - t_ms) >= 0.05]
+    cur.append({"t": round(t_ms, 1),
+                "v": round(min(PAN_MAX, max(PAN_MIN, v)), 4)})
+    cur.sort(key=lambda x: x["t"])
+    clip["pan_keyframes"] = cur
+    if len(cur) >= 2:
+        clip.pop("pan", None)
+        return True, "声道关键帧 %d 个（已生效）" % len(cur)
+    return True, "声道关键帧 1 个（再加一个才开始生效）"
+
+
+def remove_pan_keyframe(clip, t_ms):
+    """删掉某时刻的声道关键帧。返回 (ok, msg)。"""
+    if not isinstance(clip, dict): return False, "clip 无效"
+    cur = [dict(k) for k in pan_keyframes(clip)]
+    before = len(cur)
+    cur = [k for k in cur if abs(k["t"] - float(t_ms)) >= 0.05]
+    if len(cur) == before:
+        return False, "该位置没有声道关键帧"
+    if len(cur) < 2:
+        clip.pop("pan_keyframes", None)
+        return True, "关键帧不足 2 个，已清除全部（回到居中）"
+    clip["pan_keyframes"] = cur
+    return True, "剩 %d 个声道关键帧" % len(cur)
+
+
 def lip_bindings(proj, aid=None):
     """全量口型绑定：{figure_clip_id: {"voice","gain"}}（无绑定 = 空 dict）。
 
@@ -2459,6 +2860,22 @@ def _sanitize_clip(c, seen_clip_ids):
         g = _sanitize_clip_gain(c.get("gain"))
         if g is not None and abs(g - 1.0) > 1e-9:
             out["gain"] = g
+        # ★ v3.11.2：音量关键帧 / 声道 / 声道关键帧
+        #
+        # 同样只在能出声的源上收。默认值不写键（保持老工程往返一致）：
+        #   · gain_keyframes 少于 2 帧 -> 不写（1 帧等于静态，见 _sanitize_kf_list）
+        #   · pan == 0（居中）-> 不写
+        _gks = _sanitize_kf_list(c.get("gain_keyframes"),
+                                 GAIN_KF_MIN, GAIN_KF_MAX, min_n=1)
+        if _gks:
+            out["gain_keyframes"] = _gks
+        _pan = _sanitize_pan(c.get("pan"))
+        if _pan is not None and abs(_pan) > 1e-9:
+            out["pan"] = _pan
+        _pks = _sanitize_kf_list(c.get("pan_keyframes"),
+                                 _PAN_KF_MIN, _PAN_KF_MAX, min_n=1)
+        if _pks:
+            out["pan_keyframes"] = _pks
     return out
 
 

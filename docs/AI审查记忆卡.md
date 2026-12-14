@@ -5,7 +5,7 @@
 >
 > **当前状态**：代码 v3.11.1（已发版，2026-12-14 深夜），commit 见 git log 最新。
 > **发版状态**：`version.json` 已是 **v3.11.1**（27 条 patch，含 3.11.0->3.11.1 一跳）。
-> **代码规模**：核心 11 个文件 31,684 行（`video_workbench.py` 7958 最大、
+> **代码规模**：核心 11 个文件 33,378 行（`video_workbench.py` 7958 最大、
 > `l2d_rig_qt.py` 6730、`video_export.py` 5756、`remote_control.py` 3712）。
 > 2026-12-13 更新：此前记的 28,885 已是 v3.10.3 发版时的口径；之后累计进
 > alpha 关键帧 / alpha 联动命令 / 人物淡入淡出 / 背景轨 alpha 对称性 /
@@ -760,11 +760,77 @@ MuppetStudio-Setup-vX.exe
 ## 十一、当前状态摘要
 
 ```
-VERSION         3.10.1
-commit          543d2e5
-回归            26/26
+VERSION         3.11.1
+commit          ccd4fde
+回归            44/45（余 1 项为本卡片自身的行数核对）
 更新链          Gitee / GitHub / ghfast / jsdelivr 四源一致 (v3.11.1, 27 patches)
+核心行数        33378
 导出吞吐        4 进程 2.19x（55 秒区间实测）
 单帧合成        205.31 ms（4话 单立绘 1080p）
 活跃工程        4话（511s / 15331 帧）/ 5话（1198.2s）
 ```
+
+---
+
+## 十二、v3.11.1 之后新增的三块（2026-12-14 深夜，未发版）
+
+均为「用户提需求 -> 发现既有机制没接上或缺失 -> 补全」模式。
+
+### 1. 音频音量/声道 + 关键帧平滑切换
+
+```
+clip["gain"]             静态线性增益 0~2.0（v3.7.0 已有）
+clip["gain_keyframes"]   [{"t": 毫秒, "v": 0~2.0}]   音量关键帧
+clip["pan"]              声道位置 -1 全左 ~ 0 中 ~ +1 全右
+clip["pan_keyframes"]    [{"t": 毫秒, "v": -1~+1}]   声道关键帧
+```
+
+- 语义与 alpha 一致：**关键帧 >= 2 帧就忽略静态值**
+- 混音逐样本插值（`_kf_curve_np` 用 `np.interp` 向量化，
+  1000 万样本也不卡；逐点 Python 循环要几十秒）
+- 等功率声像（`cos/sin`），扫过中间时音量不忽大忽小
+- `mix_audio(..., channels=2)` 输出立体声；`proj_uses_pan()` 判定
+  —— **没用到声道的工程仍输出单声道**（零回归）
+- `write_wav` 支持二维；实测 ffmpeg 封装的 mp4 音轨确为 `stereo`
+
+**关键帧写入的坑**：`_sanitize_kf_list` 一度硬编码「< 2 帧返回 None」，
+导致加第 1 帧存进去、读回来被判无效、加第 2 帧时只存了它自己 ——
+**第二个关键帧永远加不上**。加 `min_n` 参数区分「读取用 1」和
+「生效看 2」。
+
+### 2. 人物「跟随前一个片段」
+
+- 字段 `clip["follow_prev"]`，**缺键 = True**（默认开启），显式 False 才关
+- 继承**同轨前一个 clip 在它结束时刻**的 layout / alpha / filter
+- 前驱有关键帧时取**末帧采样值**（不是它的静态 layout），且不继承
+  `keyframes` 本身（否则会重播一遍动画）
+- **无前驱时返回 None（保持自己的属性）**，不是套默认值 ——
+  第一版按字面理解成「强制居中/100%」，把第一个 clip 用户拖好的构图
+  覆盖掉了（实测 x=0.25 变 0.5），属于把需求理解反了。已与用户确认改回。
+- 在 `compose_frame` 的两条路径（有/无滤镜）+ `stage_view` 三处接入
+- 像素验证：跟随开启时 c2 与 c1 的中心 x 差 **0.0 px**、宽度差 **0.0 px**；
+  关闭时 c2 明显更右更大
+
+### 3. 滤镜效果修复 + clip 属性滤镜栏
+
+见 `tests/test_filter_effects.py` 与 `tests/test_fx_panel.py`。
+要点：白名单缺 5 键（`sepia`/`noise`/`pixelSize`/`vignetting`/
+`vignettingAlpha`）导致**写入即丢弃**；`dotFilm` 从未实现；
+`bevel` 在「只给颜色键」时恒被跳过（背景层还没有 alpha 轮廓可用，
+改用亮度梯度）。
+
+### 本轮踩的坑（给后人）
+
+1. **`edit` 工具不要把「下一行 def」当锚点** —— 本轮又把
+   `# ---- 构造 ----` 和 `def new_project(` 拼成一行，整个函数变成注释，
+   17 个测试同时挂掉（`module 'video_model' has no attribute 'new_project'`）。
+   一次 `edit` 误操作就能让全模块不可用。
+2. **全局字符串替换要按作用域**：把 `_sel_clip_obj` 全局换成
+   `_fx_current_clip`，误伤了 4 个 alpha 函数（测试替身没有新方法）。
+3. **`_track_clips_sorted` 里 `for c in cs: if c is clip: return prev`
+   但循环从不给 prev 赋值** —— 跟随功能等于没开（恒返回 None）。
+4. **测试缓冲区末尾有 `sr//2` 静音填充**，按 `len(buf)` 切段会把填充
+   算进最后一段，得出「最后一段突然很小」的假现象。
+5. **`puppet` 源需要真实 Live2D 模型**，测试里用 png 冒充会渲染全黑；
+   验证渲染逻辑要用 `image` 源。
+
