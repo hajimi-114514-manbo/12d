@@ -19,7 +19,43 @@ const zlib = require('zlib');
 const { StateController } = require('./state_controller.js');
 const { Animator } = require('./animator.js');
 
-const LIB = 'D:\\work\\puppet\\webgal_games\\asset_library\\lib\\live2d.min.js';
+// ★ v3.11.1：live2d.min.js 路径**不再硬编码**（原先写死开发机绝对路径
+//    `D:\work\puppet\webgal_games\asset_library\lib\live2d.min.js`，
+//    换台机器就直接 ENOENT，node 后端整个不可用）。
+//
+// 解析顺序（高 -> 低），与 Python 侧 _find_sdk() 一致：
+//   1. MUPPET_L2D_SDK          完整路径（Python 侧探测到后会注入这个）
+//   2. MUPPET_L2D_ASSET_ROOT   素材库根 -> lib/live2d.min.js
+//   3. 相对本脚本的几种布局     （发行版：与本文件同级 / 上级 / lib 子目录）
+//   4. 开发机固定路径           （兜底，仅本机有效）
+function resolveLib() {
+  const cands = [];
+  const envSdk = (process.env.MUPPET_L2D_SDK || '').trim();
+  if (envSdk) cands.push(envSdk);
+  const root = (process.env.MUPPET_L2D_ASSET_ROOT || '').trim();
+  if (root) {
+    cands.push(path.join(root, 'lib', 'live2d.min.js'));
+    cands.push(path.join(root, 'live2d.min.js'));
+  }
+  // 相对本文件：node/ -> ../lib, ../../lib, 同目录
+  const here = __dirname;
+  for (const d of [here, path.join(here, 'lib'),
+                   path.join(here, '..'), path.join(here, '..', 'lib'),
+                   path.join(here, '..', '..'),
+                   path.join(here, '..', '..', 'lib')]) {
+    cands.push(path.join(d, 'live2d.min.js'));
+  }
+  // 开发机兜底
+  cands.push('D:\\work\\puppet\\webgal_games\\asset_library\\lib\\live2d.min.js');
+  for (const c of cands) {
+    try {
+      if (c && fs.existsSync(c)) return c;
+    } catch (e) { /* ignore */ }
+  }
+  return null;
+}
+
+const LIB = resolveLib();
 const HEADER_SIZE = 34;
 const MAGIC = Buffer.from('MUPF', 'ascii');
 const PROTO_VER = 1;
@@ -82,7 +118,29 @@ function buildEnv(w, h) {
     setTimeout, clearTimeout, setInterval, clearInterval,
     requestAnimationFrame: global.requestAnimationFrame,
   });
+  if (!LIB) {
+    // 明确报错而不是让 readFileSync 抛 "path must be a string"：
+    // 用户看到「找不到 live2d.min.js」才知道该怎么办。
+    throw new Error(
+      'live2d.min.js 未找到。请设置 MUPPET_L2D_SDK 指向该文件，'
+      + '或把 live2d.min.js 放到 node/lib/ 下。'
+      + '（也检查素材库路径是否配置正确）');
+  }
   vm.runInContext(fs.readFileSync(LIB, 'utf8'), ctx, { filename: 'live2d.min.js' });
+  // ★ v3.11.1：SDK 加载后校验关键符号。
+  // live2d.min.js 是混淆过的，不同版本的导出符号可能不同；只要
+  // Live2DModelWebGL 缺失，后面所有渲染都会以难懂的方式失败。
+  // 在这里一次性给出可操作的错误。
+  if (!win.Live2DModelWebGL) {
+    const keys = Object.keys(win).filter((k) => /live|model/i.test(k));
+    throw new Error(
+      'live2d.min.js 里没有找到 Live2DModelWebGL 符号'
+      + '（SDK 版本不兼容）。\n'
+      + '  file: ' + LIB + '\n'
+      + '  window 上相关的键: ' + (keys.length ? keys.join(', ') : '（无）')
+      + '\n  -> 请换用与木偶工作室配套的 live2d.min.js；'
+      + '或用 MUPPET_L2D_SDK 指向正确的文件');
+  }
   return { win, LW: win.Live2DModelWebGL, L2D: win.Live2D };
 }
 
@@ -186,13 +244,37 @@ function _verifyRuntimeHash(runtimePath, expected) {
   const buf = fs.readFileSync(runtimePath);
   const actual = crypto.createHash('sha256').update(buf).digest('hex');
   if (actual !== expected) {
-    throw new Error(
-      'runtime hash mismatch\n' +
-      '  file:     ' + runtimePath + '\n' +
-      '  expected: ' + expected + '\n' +
-      '  actual:   ' + actual + '\n' +
-      '  -> 运行时文件被替换过，内部混淆符号可能已变，拒绝启动');
+    // ★ v3.11.1：**不匹配不再直接拒绝启动**
+    //
+    // 原行为是 throw，理由正当：live2d.min.js 是混淆过的，内部符号
+    // （Live2DModelWebGL / CubismModel 等）依赖具体版本，换一个版本
+    // 符号可能全变，硬跑会得到难以诊断的错。
+    //
+    // 但 live2d.min.js 来自**素材库**（asset_library/lib/），不是我们
+    // 随包分发的文件 —— 其他用户的素材库可能是不同版本，哈希必然不同。
+    // 直接 throw 等于「换个用户就启动不了」，而且报错信息是内部的
+    // hash mismatch，用户完全无从下手。
+    //
+    // 改成：记录警告 + 置 _SDK_HASH_OK = false，继续尝试。
+    //   · 符号仍然存在  -> 正常渲染（多数版本符号是稳定的）
+    //   · 符号变了      -> 后面 buildEnv 里取不到 LW 时会给出
+    //                      「SDK 符号缺失」的明确错误，比 hash 更可诊断
+    // 想强制严格校验：设 MUPPET_L2D_STRICT=1
+    const strict = String(process.env.MUPPET_L2D_STRICT || '').trim();
+    const msg = 'live2d.min.js hash 与预期不同（可能素材库版本不同）\n'
+      + '  file:     ' + runtimePath + '\n'
+      + '  expected: ' + expected + '\n'
+      + '  actual:   ' + actual;
+    if (strict === '1' || strict.toLowerCase() === 'true') {
+      throw new Error(msg + '\n  -> 已设 MUPPET_L2D_STRICT，拒绝启动');
+    }
+    process.stderr.write('[l2d] 警告: ' + msg + '\n'
+      + '[l2d] 继续尝试启动（符号不匹配会另外报错）；'
+      + '要严格校验请设 MUPPET_L2D_STRICT=1\n');
+    global._SDK_HASH_OK = false;
+    return;
   }
+  global._SDK_HASH_OK = true;
 }
 
 // ── 适配器（所有混淆符号都封在这里，业务代码不碰）──────────
