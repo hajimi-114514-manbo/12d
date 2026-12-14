@@ -428,6 +428,67 @@ def prev_clip_of(track, clip):
     return prev
 
 
+# ══════════════════════════════════════════════════════════════════
+#  布局关键帧的通道感知（v3.11.4）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么需要
+#
+# 「跟随」原来是**整体替换** layout：
+#     _lay0 = dict(_inh["layout"])      # 本 clip 自己的采样被丢掉
+# 而 `_inh["layout"]` 来自链首、已 pop 掉 keyframes，于是本 clip 自己
+# 写的位置动画被彻底吞掉。
+#
+# 实测（合成工程，c2 有 x: 0.30→0.90 的 4 秒位移）：
+#     跟随开启 -> c2 位移 0.0 px（卡在前驱的 0.10 一动不动）
+#     跟随关闭 -> c2 位移 333 px
+#
+# ## 修法：按通道合并
+#
+# 「跟随」的语义是「没自己指定时沿用前一段」，所以判定粒度应该是
+# **通道**而不是整个 layout：
+#   · x 有关键帧 -> x 用自己算的
+#   · y 没关键帧 -> y 用继承的
+# 这样「跟随 + 只动 x」能正常工作，而不是二选一。
+
+_LAYOUT_CHANNELS = ("x", "y", "scale", "rot")
+
+
+def _clip_has_kf_channel(clip, ch):
+    """clip 的 layout.keyframes 是否影响通道 ch。
+
+    关键帧的形状是 `[{"duration": ms, "x": .., "y": ..}, ...]`：
+    **只有出现过的键才算该通道有动画**；没出现的通道沿用静态值。
+    """
+    if not isinstance(clip, dict):
+        return False
+    lay = clip.get("layout") or {}
+    kfs = lay.get("keyframes")
+    if not isinstance(kfs, list) or len(kfs) < 2:
+        return False
+    for kf in kfs:
+        if isinstance(kf, dict) and ch in kf:
+            return True
+    return False
+
+
+def merge_layout_with_inherited(own_lay, inh_lay, clip):
+    """把「自己算的 layout」与「继承来的 layout」按通道合并。
+
+    规则：**本 clip 有关键帧的通道优先用自己的**，其余用继承值。
+    返回新 dict（不改入参）。
+    """
+    out = dict(inh_lay or {})
+    if not isinstance(own_lay, dict):
+        return out
+    for ch in _LAYOUT_CHANNELS:
+        if ch not in own_lay:
+            continue
+        if _clip_has_kf_channel(clip, ch):
+            out[ch] = own_lay[ch]
+    return out
+
+
 def _effective_state_of(track, clip, _guard=None):
     """解析 clip 在**它自己结束时刻**的最终有效状态（含跟随链）。
 

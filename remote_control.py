@@ -3713,6 +3713,16 @@ _HANDLERS = {
     "alpha.get": _cmd_alpha_get,
     "alpha.keyframe": _cmd_alpha_keyframe,
     "alpha.set": _cmd_alpha_set,
+    # v3.11.3：欢迎页可用命令（也在 _handle 的 _WELCOME_CMDS 白名单里）
+    "app.state": lambda wb, args: run_welcome_command("app.state", args),
+    "app.ping": lambda wb, args: run_welcome_command("app.ping", args),
+    # ★ v3.11.3：`app.open_project` **不能**在这里注册成欢迎页版本 ——
+    # 它本来就有完整实现（`_cmd_app_open_project`，带未保存改动守卫 /
+    # save / force）。注册成 lambda 会把它覆盖掉、丢掉守卫。
+    # 欢迎页阶段的打开走 `_handle` 里 `_WB is None` 那条分支。
+    "app.new_project": lambda wb, args: run_welcome_command(
+        "app.new_project", args),
+    "app.welcome": lambda wb, args: run_welcome_command("app.welcome", args),
     # v3.11.2：音频音量/声道（静态 + 关键帧平滑）
     "audio.get": _cmd_audio_get,
     "audio.set": _cmd_audio_set,
@@ -3887,6 +3897,168 @@ def _schedule(wb, fn):
     QTimer.singleShot(0, wb, fn)
 
 
+# ══════════════════════════════════════════════════════════════════
+#  欢迎页模式（v3.11.3）
+# ══════════════════════════════════════════════════════════════════
+#
+# 用户要求：「可以在欢迎页就默认开启 dsh 联动，另外把打开工程的命令也加入联动表」
+#
+# 欢迎页阶段还没有 VideoWorkbench（打开工程才建），所以：
+#   · `_WB = None` 也要能把服务跑起来（`start(None)`）
+#   · 少数「不需要工作台」的命令放行（下面 _WELCOME_HANDLERS）
+#   · 打开工程后由主程序 `attach(wb)` 把真实工作台挂上来
+#
+# `_APP_HOOK` 由主程序注入，用来「回到主线程执行」而不持有 wb 引用。
+
+_APP_HOOK = None          # {"schedule": fn(fn_to_run), "welcome": fn(cmd,args)}
+_WELCOME_HANDLERS = {}
+
+
+def set_app_hook(schedule=None, welcome=None, open_project=None,
+                 welcome_back=None, new_project=None):
+    """主程序注入「欢迎页模式」所需的回调（都是可选的）。
+
+    schedule(fn) -> None
+        把 fn 投递回 Qt 主线程执行。欢迎页阶段没有 wb，不能像
+        `_schedule(wb, fn)` 那样拿 wb 当 receiver 上下文，所以单独一条。
+
+    welcome(cmd, args) -> (ok, msg, data) | None
+        在主线程执行「欢迎页能用的命令」。返回 None 表示不认识该命令，
+        由本模块的默认实现兜。
+
+    open_project(dir) -> (ok, msg, data)
+        在欢迎页打开某个工程（切到工作台）。这是 **app.open_project**
+        真正干活的地方 —— 本模块不知道该建哪种窗口。
+
+    new_project(width, height, fps, name) -> (ok, msg, data)
+        在欢迎页新建一个空工程并进工作台（**app.new_project**）。
+
+    welcome_back() -> (ok, msg, data)
+        从工作台回到欢迎页。
+    """
+    global _APP_HOOK
+    _APP_HOOK = {}
+    if schedule is not None:
+        _APP_HOOK["schedule"] = schedule
+    if welcome is not None:
+        _APP_HOOK["welcome"] = welcome
+    if open_project is not None:
+        _APP_HOOK["open_project"] = open_project
+    if welcome_back is not None:
+        _APP_HOOK["welcome_back"] = welcome_back
+    if new_project is not None:
+        _APP_HOOK["new_project"] = new_project
+    return True
+
+
+def _schedule_app(fn):
+    """把 fn 投递回主线程（欢迎页模式）。
+
+    优先用主程序注入的 schedule；没有就退化成 `QTimer.singleShot(0, fn)`
+    （**不带 receiver** —— 那种形式会把定时器绑到调用方线程，而 HTTP 线程
+    没有事件循环，永远不会触发。所以这里明确用带 application 的形式）。
+    """
+    hk = _APP_HOOK or {}
+    sched = hk.get("schedule")
+    if callable(sched):
+        sched(fn)
+        return
+    from PySide6.QtCore import QCoreApplication, QTimer
+    app = QCoreApplication.instance()
+    if app is None:
+        raise RuntimeError("没有 QApplication，无法调度到主线程")
+    QTimer.singleShot(0, app, fn)
+
+
+def run_welcome_command(cmd, args):
+    """在主线程执行一条「欢迎页可用」的命令 -> (ok, msg, data)。
+
+    优先问主程序注入的 welcome 回调（它知道怎么切窗），
+    否则用本模块的默认实现。
+    """
+    hk = _APP_HOOK or {}
+    fn = hk.get("welcome")
+    if callable(fn):
+        try:
+            r = fn(str(cmd or ""), args or {})
+            if r is not None:
+                return r
+        except Exception as e:
+            return False, "欢迎页回调异常: %r" % (e,), None
+    return _welcome_default(cmd, args or {})
+
+
+def _welcome_default(cmd, args):
+    """欢迎页命令的默认实现（主程序没注入时的兜底 + 自检用）。"""
+    if cmd == "app.ping":
+        return True, "pong（欢迎页模式）", {"welcome": True}
+    if cmd == "app.state":
+        return True, ("欢迎页" if not is_bound() else "工作台"), {
+            "welcome": not is_bound(),
+            "bound": is_bound(),
+            "port": _PORT,
+        }
+    if cmd == "app.open_project":
+        d = str(args.get("dir") or args.get("path") or "").strip()
+        if not d:
+            return False, "缺少 dir（工程目录）", None
+        if not os.path.isdir(d):
+            return False, "目录不存在: %s" % d, None
+        hk = _APP_HOOK or {}
+        opener = hk.get("open_project")
+        if not callable(opener):
+            return False, ("主程序未注入「打开工程」回调，无法在欢迎页打开。"
+                           "请在设置里先手动打开一次工程。"), None
+        return opener(d)
+    if cmd == "app.new_project":
+        # 欢迎页新建工程（用户要求「把新建工程的权限也放入联动表」）
+        hk = _APP_HOOK or {}
+        creator = hk.get("new_project")
+        args = args or {}
+        # ★ 注意不能写 `args.get("fps") or 30` —— 那是「falsy 即默认」，
+        # 会把 fps=0 / width=0 这种**明确给了的非法值**悄悄变成默认值，
+        # 于是「传 0 却建出 1920x1080@30」而不是报错。
+        # 这里用 `is None` 判「有没有给」。
+        def _pick(*keys, **kw):
+            default = kw.get("default")
+            for k in keys:
+                if args.get(k) is not None:
+                    return args.get(k), True
+            return default, False
+
+        raw_w, given_w = _pick("width", "w", default=1920)
+        raw_h, given_h = _pick("height", "h", default=1080)
+        raw_fps, given_fps = _pick("fps", default=30)
+        try:
+            w = int(raw_w)
+            h = int(raw_h)
+            fps = float(raw_fps)
+        except (TypeError, ValueError):
+            return False, ("width/height/fps 必须是数字（收到 %r/%r/%r）"
+                           % (raw_w, raw_h, raw_fps)), None
+        if not (16 <= w <= 8192 and 16 <= h <= 8192):
+            return False, "width/height 超出范围 16~8192（收到 %dx%d）" % (w, h), None
+        if not (1.0 <= fps <= 240.0):
+            return False, "fps 超出范围 1~240（收到 %g）" % fps, None
+        if not callable(creator):
+            return False, ("主程序未注入「新建工程」回调，无法在欢迎页新建。"
+                           "请先手动进一次工作台。"), None
+        return creator(w, h, fps, str(args.get("name") or ""))
+    if cmd == "app.welcome":
+        hk = _APP_HOOK or {}
+        back = hk.get("welcome_back")
+        if not callable(back):
+            return False, "主程序未注入「回到欢迎页」回调", None
+        return back()
+    if cmd == "runtime.status":
+        return True, "运行时 %s" % sys.version.split()[0], {
+            "python": sys.version.split()[0],
+            "port": _PORT,
+            "bound": is_bound(),
+        }
+    return False, "欢迎页模式不支持该命令: %s" % cmd, None
+
+
 # ---------------- HTTP ----------------
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -3908,7 +4080,59 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle(self, cmd, args):
         wb = _WB
         if wb is None:
-            self._send(503, {"ok": False, "msg": "未绑定工作台"})
+            # ★ v3.11.3（用户要求「在欢迎页就默认开启 DSH 联动」）：
+            #
+            # 欢迎页阶段还没有 VideoWorkbench（要等打开工程才建）。原来这里
+            # 一律回 503「未绑定工作台」，于是「欢迎页开联动」等于「开了但
+            # 什么都不能做」。
+            #
+            # 现在：**欢迎页也能用的命令**放行，其余仍明确回 503 并说明原因。
+            # 放行的是那些不需要工作台的：
+            #   · app.open_project —— 让 AI 能在欢迎页直接打开某个工程
+            #   · app.state        —— 查当前是欢迎页还是工作台
+            #   · app.welcome      —— 回到欢迎页
+            #   · runtime.status   —— 进程信息
+            _WELCOME_CMDS = ("app.open_project", "app.new_project",
+                             "app.state", "app.welcome",
+                             "runtime.status", "app.ping")
+            if str(cmd or "") in _WELCOME_CMDS:
+                # ★ 分两类，别一律排进主线程：
+                #
+                #   · 纯查询（app.ping / app.state / runtime.status）——
+                #     只读本模块的内部状态，不碰 Qt，**HTTP 线程直接跑**。
+                #     好处：即使 QApplication 还没建（极端启动期、或单元
+                #     测试）也能回包，不会因为「排不进主线程」而假装不可用。
+                #   · 会切窗的（app.open_project / app.new_project /
+                #     app.welcome）—— 必须回主线程。
+                _NEEDS_MAIN = ("app.open_project", "app.new_project",
+                               "app.welcome")
+                if str(cmd or "") not in _NEEDS_MAIN:
+                    try:
+                        ok, msg, data = _welcome_default(str(cmd or ""),
+                                                         args or {})
+                    except Exception as e:
+                        ok, msg, data = False, "欢迎页命令异常: %r" % (e,), None
+                    self._send(200 if ok else 400,
+                               {"ok": ok, "msg": msg, "data": data})
+                    return
+                reply = queue.Queue()
+                try:
+                    _schedule_app(lambda: reply.put(
+                        run_welcome_command(cmd, args)))
+                    ok, msg, data = reply.get(timeout=_REPLY_TIMEOUT)
+                except queue.Empty:
+                    ok, msg, data = (False, "欢迎页命令超时(%gs)"
+                                     % _REPLY_TIMEOUT, None)
+                except Exception as e:
+                    ok, msg, data = False, "欢迎页命令失败: %r" % (e,), None
+                self._send(200 if ok else 400,
+                           {"ok": ok, "msg": msg, "data": data})
+                return
+            self._send(503, {"ok": False,
+                             "msg": "未绑定工作台（当前在欢迎页）。"
+                                    "可用命令：app.open_project / app.state / "
+                                    "app.welcome / runtime.status",
+                             "data": {"welcome": True}})
             return
         reply = queue.Queue()
         # 语音命令（voice_commands）：全部是纯文件系统 / 网络 I/O，**不碰 Qt**，
@@ -4054,7 +4278,40 @@ class _Handler(BaseHTTPRequestHandler):
         self._handle(cmd, args)
 
 
-def start(wb):
+def attach(wb):
+    """把联动服务重新挂到某个工作台（v3.11.3）。
+
+    ## 为什么需要
+
+    欢迎页阶段**还没有 VideoWorkbench**（要等用户打开工程才建）。但用户
+    要求「在欢迎页就默认开启 DSH 联动」—— 那就得允许 `_WB = None`
+    先把服务跑起来，等工程打开后再把真实工作台挂上来。
+
+    原来是 `start(wb)` 时一次性 `_WB = wb`，之后只能靠 `stop()` + 重新
+    `start()` 换（端口会有极短窗口不可用）。这里提供幂等的重挂入口。
+
+    传 None 表示「退回欢迎页模式」（解除绑定，但服务继续跑）。
+
+    返回 (ok, msg)。
+    """
+    global _WB
+    _WB = wb
+    if wb is None:
+        return True, "已解除工作台绑定（欢迎页模式）"
+    return True, "已挂载工作台"
+
+
+def bound_wb():
+    """当前绑定的工作台（未绑定返回 None）。"""
+    return _WB
+
+
+def is_bound():
+    """是否已有工作台可用（欢迎页阶段为 False）。"""
+    return _WB is not None
+
+
+def start(wb=None):
     """启动 DSH 联动服务（模块级单例，幂等）。返回实际端口。
 
     v3.8.2（用户：「8765 只能被一个木偶匹配」）：**启动前先判断端口归属**，

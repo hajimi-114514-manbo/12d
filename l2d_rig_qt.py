@@ -58,10 +58,22 @@ _VIDEO_WINS = []
 
 
 def _register_video_win(win, wb):
-    """登记一个视频窗；窗口销毁时自动注销（防泄漏）。"""
+    """登记一个视频窗；窗口销毁时自动注销（防泄漏）。
+
+    ★ v3.11.3：顺带把 DSH 联动的 `_WB` 挂到新工作台上。
+    欢迎页阶段是 `RC.start(None)`（`_WB = None`），打开工程后必须换成
+    真实工作台，否则所有 `/cmd` 都回 503「未绑定工作台」。
+
+    为什么放在这里而不是每个开窗点：`_open_video_window` 是**唯一**的
+    视频窗创建入口（欢迎页打开 / 新建 / 批量导出 / 菜单打开都经过它），
+    挂在这里不会漏。
+    """
     _VIDEO_WINS.append((win, wb))
     with contextlib.suppress(Exception):
         win.destroyed.connect(lambda *a, w=win: _unregister_video_win(w))
+    with contextlib.suppress(Exception):
+        if RC is not None and RC.is_running():
+            RC.attach(wb)          # 幂等：服务已在跑就只换 _WB
 
 
 def _unregister_video_win(win):
@@ -6495,6 +6507,139 @@ def _welcome_gate():
 
     wel.new_requested.connect(_on_new)
     wel.open_requested.connect(_on_open)
+
+    # ══════════════════════════════════════════════════════════════
+    # v3.11.3（用户要求）：「可以在欢迎页就默认开启 dsh 联动，
+    # 另外把打开工程的命令也加入联动表」
+    # ══════════════════════════════════════════════════════════════
+    #
+    # 欢迎页阶段还没有 VideoWorkbench，所以：
+    #   · `RC.start(None)` 先把服务跑起来（`_WB = None`）
+    #   · 注入三类回调，让 `app.open_project` 能在欢迎页真正切窗
+    #   · 工程打开后由主程序 `RC.attach(wb)` 挂上真实工作台
+    #
+    # 「默认开启」的含义（重要）：**不再依赖上次记忆**。
+    # 原来 `_dsh_link_resume` 里 `if not _dsh_memo_read(): return`，而
+    # 无记录时 `_dsh_memo_read()` 返回 False —— 也就是「新用户第一次
+    # 启动，联动不会自动开」。用户明确要默认开，所以这里不看记忆：
+    # 启动即开；用户若在菜单里关掉，本次进程内不再自动开（由 _dsh_memo
+    # 记录），下次启动按「默认开」重新开。
+    if RC is not None:
+        def _app_schedule(fn):
+            """把 fn 投递回 Qt 主线程（欢迎页阶段没有 wb 可用作 receiver）。"""
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, app, fn)
+
+        def _app_open_project(d):
+            """app.open_project 的真正实现：在欢迎页打开工程并切窗。"""
+            try:
+                if not os.path.isdir(d):
+                    return False, "目录不存在: %s" % d, None
+                if VW.VideoWorkbench.is_video_project(d):
+                    ok = _enter_video(d)
+                    return (True, "已打开视频工程: %s" % os.path.basename(d),
+                            {"dir": d, "kind": "video"}) if ok else \
+                           (False, "打开视频工程失败: %s" % d, None)
+                # 木偶工程（含 layers_meta.json）走 _on_open 同一路径
+                if not find_meta(d):
+                    return (False, "不是可识别的工程目录（既没有 "
+                                   "video_project.json 也没有 layers_meta.json）"
+                            ": %s" % d, None)
+                _on_open(d)
+                return True, "已打开工程: %s" % os.path.basename(d), {
+                    "dir": d, "kind": "muppet"}
+            except Exception as e:
+                return False, "打开工程异常: %r" % (e,), None
+
+        def _app_welcome_back():
+            """app.welcome：从工作台回到欢迎页（同一进程内）。
+
+            顺序：先关当前工作台窗口，再解除联动绑定、把欢迎页显示出来。
+            不做「销毁重建欢迎页」—— wel 对象还在内存里，直接 show
+            更快也不会丢最近工程列表。
+            """
+            try:
+                cur = _current_video_wb()
+                with contextlib.suppress(Exception):
+                    if cur is not None:
+                        cur._sources.close_all()
+                # 关掉除欢迎页以外的主窗
+                for w in list(QApplication.topLevelWidgets()):
+                    if w is wel:
+                        continue
+                    try:
+                        if w.isWindow() and w.isVisible():
+                            w.close()
+                    except Exception:
+                        pass
+                RC.attach(None)           # 退回欢迎页模式
+                wel.show()
+                _show_maximized(wel)
+                return True, "已回到欢迎页", {"welcome": True}
+            except Exception as e:
+                return False, "回到欢迎页失败: %r" % (e,), None
+
+        def _app_welcome_cmd(cmd, args):
+            """欢迎页可用命令的分发（在主线程执行）。
+
+            走 RC 自己的默认实现即可 —— 它已经处理 app.state /
+            app.open_project / app.welcome / runtime.status。
+            这里显式 return None 表示「交给默认实现」，
+            但 open_project 需要主程序注入的 opener，已在 set_app_hook 里。
+            """
+            return None
+
+        def _app_new_project(w, h, fps, name=""):
+            """app.new_project 的真正实现：在欢迎页新建空工程并进工作台。
+
+            等价于用户点欢迎页的「视频编辑」卡片（type_id = video_edit）：
+            建 VideoWindow + 空 VideoWorkbench，然后按给定分辨率重建工程。
+            """
+            try:
+                ok = _enter_video(None)     # 建窗 + 空工程
+                if not ok:
+                    return False, "新建工程失败（窗口创建未成功）", None
+                wb2 = _current_video_wb()
+                if wb2 is None:
+                    return False, "新建后拿不到工作台", None
+                import video_model as _VM
+                with contextlib.suppress(Exception):
+                    wb2._sources.close_all()
+                wb2.proj = _VM.new_project(w, h, fps)
+                wb2.proj["dialogue"] = []
+                with contextlib.suppress(Exception):
+                    wb2._apply_project(None)
+                with contextlib.suppress(Exception):
+                    wb2.push_history()
+                if name:
+                    with contextlib.suppress(Exception):
+                        wb2.setWindowTitle(
+                            "木偶工作室 v%s - %s" % (VERSION, name))
+                # 新建后把联动挂到这个新工作台
+                if RC is not None:
+                    with contextlib.suppress(Exception):
+                        RC.attach(wb2)
+                return True, "已新建工程 %dx%d @%gfps" % (w, h, fps), {
+                    "width": w, "height": h, "fps": fps, "name": name}
+            except Exception as e:
+                return False, "新建工程异常: %r" % (e,), None
+
+        with contextlib.suppress(Exception):
+            RC.set_app_hook(schedule=_app_schedule,
+                            welcome=_app_welcome_cmd,
+                            open_project=_app_open_project,
+                            welcome_back=_app_welcome_back,
+                            new_project=_app_new_project)
+        # 启动即开（不看上次记忆 —— 用户要求默认开启）
+        with contextlib.suppress(Exception):
+            if not _dsh_running():
+                port = RC.start(None)      # 欢迎页模式：_WB = None
+                _dsh_memo(True)
+                with contextlib.suppress(Exception):
+                    TOAST.toast_info(
+                        wel, "DSH 联动已开启",
+                        "127.0.0.1:%d（仅本机）。可用 app.open_project "
+                        "在欢迎页直接打开工程。" % port, duration=3000)
 
     # v3.10.3（用户：「在欢迎页右下角做一个批量导出功能…先导出总时长短的」）
     # 批量导出：欢迎页只负责「勾选 + 设置」，真正的导出发信号到这里 ——

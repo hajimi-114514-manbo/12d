@@ -3771,7 +3771,19 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 with contextlib.suppress(Exception):
                     _inh = V.inherited_of(tr, clip)
             if _inh is not None:
-                _lay0 = dict(_inh["layout"])
+                # ★ v3.11.4（剧本创作实测反馈）：**按通道合并**，不要整体替换。
+                #
+                # 原来写 `_lay0 = dict(_inh["layout"])` —— 本 clip 自己的
+                # layout_at_abs 采样被整个丢掉，于是它自己写的位移/缩放/
+                # 旋转关键帧全失效。实测（合成工程，c2 有 x 0.30→0.90）：
+                #     跟随开启 -> 位移 0.0 px（卡在前驱值一动不动）
+                #     跟随关闭 -> 位移 333 px
+                # 在 8话 上表现为「FIG-爱音 45 个片段 x 全是 0.055」。
+                #
+                # 合并规则：本 clip **有关键帧的通道**用自己算的，
+                # 其余通道用继承值（那才是「跟随」的语义）。
+                _lay0 = V.merge_layout_with_inherited(_lay0, _inh["layout"],
+                                                      clip)
                 # alpha：clip 自己有关键帧/淡入淡出时**优先自己的**（更具体，
                 # 且用户显式设过），否则用继承值
                 try:
@@ -3945,7 +3957,9 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     if V.follow_enabled(clip):
                         _inh2 = V.inherited_of(tr, clip)
                         if _inh2 is not None:
-                            lay = dict(_inh2["layout"])
+                            # ★ v3.11.4：按通道合并（与无滤镜路径同口径）
+                            lay = V.merge_layout_with_inherited(
+                                lay, _inh2["layout"], clip)
                             _fkey_slot = _fig_slot_of_track(tr, lay)
                             _if2 = _inh2.get("filter")
                             if (isinstance(_if2, dict) and _if2
