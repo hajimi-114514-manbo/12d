@@ -2354,8 +2354,28 @@ _FILTER_KEYS = {
     # 高斯模糊（docx 里「特写用 20 / 大场景用 5」）
     "blur": (0.0, 100.0),
     "alpha": (0.0, 1.0),
+    # ★ v3.11.1：补齐 5 个「_fx_chain 能读、但白名单没有」的键。
+    #
+    # 这些键之前被 `_sanitize_filter` **直接丢弃** —— 用户设了 sepia=0.5，
+    # 写进工程后立刻被过滤掉，导出当然没效果。审核脚本实测：
+    #     _sanitize_filter({noise:0.3, pixelSize:4, sepia:0.5,
+    #                       vignetting:True, dotFilm:True, brightness:0.8})
+    #     -> {'brightness': 0.8, 'dotFilm': True}      # 前四个全丢
+    #
+    # 范围按 WebGAL 引擎语义：
+    #   sepia      0~1    褐色调强度（引擎里也是 0~1 的比例）
+    #   noise      0~1    噪点强度
+    #   pixelSize  1~64   像素块大小（引擎默认 1 = 不像素化）
+    #   vignette   0~2    暗角强度（引擎字段名是 vignette，vignetting 是开关）
+    #   vignettingAlpha 0~1  暗角最外圈的 alpha
+    "sepia": (0.0, 1.0),
+    "noise": (0.0, 1.0),
+    "pixelSize": (1.0, 64.0),
+    "vignette": (0.0, 2.0),
+    "vignettingAlpha": (0.0, 1.0),
 }
-_FILTER_BOOL_KEYS = ("glitchFilm", "rgbFilm", "oldFilm", "dotFilm")
+_FILTER_BOOL_KEYS = ("glitchFilm", "rgbFilm", "oldFilm", "dotFilm",
+                     "vignetting")
 
 
 def _sanitize_filter(raw):

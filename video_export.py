@@ -1768,11 +1768,42 @@ def _fx_bloom(rgb, p):
     np.clip(rgb, 0, 255, out=rgb)
 
 
+def _fx_dotfilm(rgb, p, ctx):
+    """dotFilm：网点印刷 / 漫画网点。
+
+    ★ v3.11.1 新增。这个键在白名单里躺了很久（`_FILTER_BOOL_KEYS` 含
+    `dotFilm`），但**渲染侧一次都没实现过** —— 实测 `video_export.py`
+    里 `dotFilm` 出现 0 次。用户传 `dotFilm: true` 的结果是「存进工程了、
+    画面完全没变」，属于典型静默失效。
+
+    实现（按「网点半调」的物理意义，不追求与引擎像素级一致）：
+      · 亮度量化成网点大小：越亮点越小、越暗点越大
+      · 网点间距取自 pixelSize（未给时用 4px，接近印刷网屏）
+      · 网点色沿用原像素色调，只压亮度不改色相
+    """
+    h, w = rgb.shape[:2]
+    spacing = max(2, int(_fx_num(p.get("pixelSize"), 4)))
+    lum = rgb @ np.array([0.299, 0.587, 0.114], np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cx = ((xx % spacing) - (spacing - 1) / 2.0) / max(1.0, spacing / 2.0)
+    cy = ((yy % spacing) - (spacing - 1) / 2.0) / max(1.0, spacing / 2.0)
+    dist = np.sqrt(cx * cx + cy * cy)          # 0=格中心 1=格边缘
+    dark = np.clip(1.0 - lum / 255.0, 0.0, 1.0)
+    radius = 0.15 + 0.85 * dark
+    mask = (dist <= radius).astype(np.float32)[..., None]
+    ink = rgb * 1.08
+    paper = rgb * 0.35
+    rgb[:] = ink * mask + paper * (1.0 - mask)
+    np.clip(rgb, 0, 255, out=rgb)
+
+
 def _fx_chain(rgb, p, ctx):
     """bg 层滤镜链（rgb: float32 0..255，就地修改）。"""
     import cv2
     px = _fx_num(p.get("pixelSize"))
-    if px >= 2:
+    # v3.11.1：dotFilm 打开时不做马赛克 —— 两者都吃 pixelSize，
+    # 先马赛克再网点会把网点糊掉（网点本身已经是网格化）。
+    if px >= 2 and not p.get("dotFilm"):
         k = int(px)
         h, w = rgb.shape[:2]
         small = cv2.resize(rgb, (max(1, w // k), max(1, h // k)),
@@ -1800,7 +1831,34 @@ def _fx_chain(rgb, p, ctx):
     ns = _fx_num(p.get("noise"))
     if ns > 0: _fx_noise(rgb, min(1.0, ns), ctx)
     if p.get("oldFilm"): _fx_oldfilm(rgb, ctx)
-    if p.get("vignetting"): _fx_vignette(rgb, _fx_num(p.get("vignettingAlpha"), 0.5))
+    if p.get("dotFilm"): _fx_dotfilm(rgb, p, ctx)
+    if p.get("vignetting"):
+        # ★ v3.11.1：优先用 `vignette`（引擎里是强度 0~2），
+        # 其次 `vignettingAlpha`（老字段），默认 0.5。
+        # 原来只读 vignettingAlpha —— 而文档/预设写的都是 `vignette`，
+        # 「勾了暗角但强度被忽略」。白名单此前也没有 vignette 键，
+        # 双重失效：参数被丢弃 + 代码不读。
+        _va = p.get("vignette")
+        if _va is None:
+            _va = p.get("vignettingAlpha")
+        _fx_vignette(rgb, _fx_num(_va, 0.5))
+    # ★ v3.11.1：**背景层（3 通道 RGB）也要能出边缘光**。
+    #
+    # 立绘层的 bevel 由 `_fx_chain_rgba` 调（它有真 alpha 轮廓），
+    # 而背景层走的是这里（纯 RGB、满幅不透明）。原来这里完全没调 bevel，
+    # 于是文档里 `火光/爆炸`、`室内暖光` 两条 **bg 配方的 bevel 颜色**
+    # 永远无效 —— 用户看到的背景没有那圈暖光。
+    #
+    # `_fx_bevel` 已改为：没有 alpha 轮廓时用**亮度梯度**当轮廓源，
+    # 并且只给颜色键也按默认强度出效果。这里补一个 4 通道包装喂给它。
+    if any(k.startswith("bevel") for k in p):
+        try:
+            _rgba = np.dstack([rgb.astype(np.uint8),
+                               np.full(rgb.shape[:2], 255, np.uint8)])
+            _fx_bevel(_rgba, p)
+            rgb[:] = _rgba[..., :3].astype(np.float32)
+        except Exception:
+            pass
     np.clip(rgb, 0, 255, out=rgb)
 
 
@@ -1888,15 +1946,50 @@ def _fx_bevel(frgba, p):
     import cv2
     la = _fx_num(p.get("bevel"))
     th = _fx_num(p.get("bevelThickness"))
-    # 两者都接近 0 = 没开（引擎 isDefault 同口径）
-    if la <= 1e-4 and th <= 1e-4:
+    # ★ v3.11.1：**只给了颜色键也要出效果**。
+    #
+    # 原来这里写 `if la <= 1e-4 and th <= 1e-4: return`，而文档里有两条
+    # bg 配方（`火光/爆炸`、`室内暖光`）**只给 bevelRed/Green/Blue、不给
+    # bevel 强度与厚度** —— 于是它们恒被跳过，背景永远没有边缘光。
+    # 用户反馈「滤镜没有还原文档效果」，这是主因之一。
+    #
+    # 现在：只要有任一 bevel 键（强度/厚度/颜色）就按默认值出效果。
+    _has_color = any(p.get(k) is not None
+                     for k in ("bevelRed", "bevelGreen", "bevelBlue"))
+    _has_any = (la > 1e-4 or th > 1e-4 or _has_color
+                or p.get("bevelSoftness") is not None
+                or p.get("bevelRotation") is not None)
+    if not _has_any:
         return
+    if la <= 1e-4:
+        # 只给颜色时给一个温和的默认强度（引擎侧默认 lightAlpha≈1）
+        la = 1.0
+    if th <= 1e-4:
+        th = 12.0
     h, w = frgba.shape[:2]
     if h < 3 or w < 3:
         return
     a = frgba[..., 3].astype(np.float32) / 255.0
-    if not a.any() or a.min() > 0.999:
-        return                      # 全透明 / 全不透明（无轮廓）都跳过
+    _flat_alpha = (not a.any()) or a.min() > 0.999
+    # ★ v3.11.1：**背景层（全不透明）也要能出边缘光**。
+    #
+    # 原来这里是 `if not a.any() or a.min() > 0.999: return` —— 背景满幅
+    # 不透明，alpha 恒 255，直接被跳过。但文档里 `火光/爆炸`、`室内暖光`
+    # 两条 **bg 配方带 bevel 颜色**，用户期望背景画面也有那圈暖光。
+    #
+    # 背景没有 alpha 轮廓可用，改用**亮度梯度**代替：亮暗交界处就是
+    # 画面里的物体边缘（建筑、灯、家具），在那些边上画受光/背光，观感
+    # 与立绘的边缘光一致。
+    if _flat_alpha:
+        if a.any():
+            # 全不透明：用亮度当"轮廓源"
+            _lum = (frgba[..., :3].astype(np.float32)
+                    @ np.array([0.299, 0.587, 0.114], np.float32))
+            a = np.clip(_lum / 255.0, 0.0, 1.0)
+        else:
+            return                  # 全透明（空层），确实没东西可画
+    if a.max() <= 1e-6:
+        return
 
     # ---- ① alpha 梯度 ----
     gx = cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3)
