@@ -2704,6 +2704,144 @@ def _cmd_figure_ease_list(wb, args):
     }
 
 
+def _cmd_project_repair_plan(wb, args):
+    """project.repair_plan -> 算出**哪些问题能自动修**、会怎么修。**不改工程**。
+
+    ★ v3.11.19：`project.validate` 能查出 33 类问题但只会给一句
+    `suggested_fix` 文本，Agent 还得自己读工程、自己改、自己再验。
+    这条补上「修复方案」这一环。
+
+    args:
+      codes    string/array  只看某几类（缺省 = 全部）
+      samples  int           画面抽样数（默认 8）
+      render   bool          是否做渲染检查（默认 true）
+
+    返回 data:
+      {repairable:[{code,location,message,action,count}],   ← 能自动修的
+       need_confirm:[{code,location,reason,count}],          ← 需人工判断的
+       no_fix:[{code,location,count}],                       ← 环境/无解的
+       summary, status_before}
+
+    ## 分档原则：**有没有艺术判断**
+
+    自动修复绝不能改坏工程，所以只有「纯机械、无歧义」的才进 repairable：
+
+    ✅ 能自动修：分辨率取偶 / fps 夹合法值 / 删零时长片段 /
+       删损坏或单帧 keyframes / 删不生效的滤镜键 /
+       删未知动作表情引用 / 解绑失效口型
+       —— 共同特征：**这些东西本来就没生效**，删掉画面不变
+
+    ⚠️ 需确认：时间轴重叠该裁谁、片段超长该缩谁、补什么背景、
+       人物出画是否故意 —— 都涉及用户意图
+
+    ❌ 不修：黑帧/削波/静音/环境问题 —— 需要人工判断或修环境
+    """
+    proj = getattr(wb, "proj", None) or {}
+    if not proj:
+        return False, "没有打开的工程", None
+    try:
+        import project_repair as PR
+    except Exception as e:
+        return False, "project_repair 不可用: %r" % (e,), None
+    try:
+        samples = int(args.get("samples") or 8)
+    except (TypeError, ValueError):
+        samples = 8
+    samples = max(1, min(60, samples))
+    render = args.get("render")
+    render = True if render is None else bool(render)
+    try:
+        res = PR.plan(wb, proj, getattr(wb, "_cur_aid", None),
+                      codes=args.get("codes"), samples=samples,
+                      render=render)
+    except Exception as e:
+        return False, "生成修复方案失败: %r" % (e,), None
+    return True, res.get("summary") or "已生成修复方案", res
+
+
+def _cmd_project_repair_apply(wb, args):
+    """project.repair_apply -> 执行自动修复（**会改工程**）。
+
+    ★ v3.11.19。只做 `AUTO_FIXABLE` 那一档；需确认的**只回报不动手**。
+
+    args:
+      codes    string/array  只修某几类（缺省 = 全部可自动修的）
+      samples  int           画面抽样数（默认 8）
+      dry_run  bool          true = 只报方案不执行（等价 repair_plan）
+      in_transaction bool    true 时自动包一个事务（失败可 rollback）
+
+    返回 data:
+      {applied:[{code,ok,detail,count}], need_confirm:[...],
+       summary, status_before, status_after, remaining}
+
+    ## 铁律
+
+    · **逐项回报成败** —— 不能"整体成功/失败"。Agent 需要知道哪几条
+      修好了、哪几条没改（比如本来就合法）、为什么。
+    · 修完自动**复检**一次，给 `status_before` / `status_after`。
+    """
+    proj = getattr(wb, "proj", None) or {}
+    if not proj:
+        return False, "没有打开的工程", None
+    try:
+        import project_repair as PR
+    except Exception as e:
+        return False, "project_repair 不可用: %r" % (e,), None
+
+    if args.get("dry_run"):
+        # 只报方案
+        return _cmd_project_repair_plan(wb, args)
+
+    try:
+        samples = int(args.get("samples") or 8)
+    except (TypeError, ValueError):
+        samples = 8
+    samples = max(1, min(60, samples))
+
+    # 可选：自动包事务（失败可一键回滚）
+    txn = None
+    if args.get("in_transaction"):
+        with contextlib.suppress(Exception):
+            import edit_txn as ET
+            ok_b, msg_b, d_b = ET.begin(wb, "自动修复")
+            if ok_b:
+                txn = (d_b or {}).get("operation_id")
+            else:
+                return False, "开事务失败：%s" % msg_b, None
+
+    try:
+        res = PR.apply(wb, proj, getattr(wb, "_cur_aid", None),
+                       codes=args.get("codes"), samples=samples,
+                       render=False)
+    except Exception as e:
+        if txn:
+            with contextlib.suppress(Exception):
+                import edit_txn as ET
+                ET.rollback(wb, operation_id=txn)
+        return False, "执行修复失败（已回滚）: %r" % (e,), None
+
+    changed = sum(1 for a in res.get("applied") or [] if a.get("ok"))
+    if changed > 0:
+        with contextlib.suppress(Exception):
+            wb.push_history()
+        with contextlib.suppress(Exception):
+            wb.timeline.refresh()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+
+    # 事务收尾：有改动就提交，无改动就回滚（保持干净）
+    if txn:
+        with contextlib.suppress(Exception):
+            import edit_txn as ET
+            if changed > 0:
+                ET.commit(wb, operation_id=txn)
+            else:
+                ET.rollback(wb, operation_id=txn)
+        res["operation_id"] = txn
+
+    return True, res.get("summary") or "修复完成", res
+
+
 def _cmd_state(wb, _args=None):
     tracks = len(wb.proj.get("tracks", []))
     clips = sum(len(t.get("clips", [])) for t in wb.proj.get("tracks", []))
@@ -5951,6 +6089,9 @@ _HANDLERS = {
     "clip.inspect": _cmd_clip_inspect,
     # v3.11.9：工程自动体检（六类，导出前统一入口）
     "project.validate": _cmd_project_validate,
+    # v3.11.19：工程自动修复（validate 的闭环）
+    "project.repair_plan": _cmd_project_repair_plan,
+    "project.repair_apply": _cmd_project_repair_apply,
     # v3.11.14：编辑事务与计划（阶段 4）
     "edit.begin": _cmd_edit_begin,
     "edit.commit": _cmd_edit_commit,

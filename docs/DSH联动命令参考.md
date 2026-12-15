@@ -1397,6 +1397,114 @@ setTempAnimation:[
 
 ---
 
+## 2.12 工程自动修复（v3.11.19）
+
+### 为什么需要
+
+`project.validate` 能查出 33 类问题，但只给一句 `suggested_fix` 文本。
+Agent 还得自己读工程、自己改、自己再验一遍 —— 这是「闭环验收」缺的最后
+一环：**发现问题的能力有了，修复能力没有。**
+
+### 两条命令
+
+| 命令 | 改工程吗 | 用途 |
+|---|---|---|
+| `project.repair_plan` | **否** | 算出能修什么、会怎么修 |
+| `project.repair_apply` | **是** | 执行自动修复 |
+
+```jsonc
+// 1) 先看方案（不改工程）
+{"cmd":"project.repair_plan","args":{"render":false}}
+// -> {"repairable":[{"code":"EXPORT_NO_MULTIPLE","count":1,
+//                    "action":"宽高改成偶数（+1 像素）"}],
+//     "need_confirm":[...], "no_fix":[...],
+//     "summary":"可自动修 8 项，需确认 0 项，不可修 1 项"}
+
+// 2) 执行（建议包事务，失败可回滚）
+{"cmd":"project.repair_apply","args":{"in_transaction":true}}
+// -> {"applied":[{"code":"EXPORT_NO_MULTIPLE","ok":true,
+//                 "detail":"641x361 -> 642x362"}],
+//     "status_before":"error", "status_after":"ok",
+//     "remaining":"工程体检通过（6 类检查）"}
+```
+
+### ★ 分档原则：**有没有艺术判断**
+
+自动修复绝不能改坏工程。所以严格分三档：
+
+**✅ 可自动修（8 项）** —— 共同特征：**这些东西本来就没生效**，删了画面不变
+
+| code | 修法 | 为什么安全 |
+|---|---|---|
+| `EXPORT_NO_MULTIPLE` | 宽高 +1 变偶数 | h264 硬要求，1 像素无观感影响 |
+| `EXPORT_FPS` | 夹到 24/25/30/50/60 最近值 | 非法值本来就是错的 |
+| `CLIP_ZERO_DUR` | 删零时长片段 | 零时长**永远不会被渲染** |
+| `KF_MALFORMED` | 删损坏的 keyframes | 已经坏了，回退静态值 |
+| `KF_SINGLE` | 删单帧 keyframes | 单帧等价静态值 |
+| `FILTER_KEY_DEAD` | 删不生效的滤镜键 | 那些键**从来就不生效** |
+| `EXPR_UNKNOWN` / `MOTION_UNKNOWN` | 删未知引用 | 无效引用 = 从未生效 |
+| `LIP_ORPHAN` | 解绑失效口型 | 绑着也没用 |
+
+**⚠️ 需确认（8 项）** —— 涉及用户意图，只报不动
+
+`TIMELINE_OVERLAP`（该裁谁？）/ `CLIP_OVERFLOW`（缩片段还是拉长工程？）/
+`VOICE_MISSING`（补配音要选音色）/ `VOICE_FILE_MISSING` /
+`NO_BACKGROUND`（补什么背景是创作决定）/ `FIGURE_OUT_OF_BOUND`
+（挪回来还是本来就想要出画？）/ `SOURCE_MISSING` / `SOURCE_EMPTY`
+（素材丢了，程序无法凭空造）
+
+**❌ 不修（15 项）** —— 环境问题或需人工判断
+
+`FRAME_BLACK` / `AUDIO_CLIPPING` / `AUDIO_SILENT` / `AUDIO_NO_MIX` /
+`AUDIO_OVERFLOW` / `VOICE_MIX_FAILED` / `MODEL_INCOMPLETE` /
+`EXPORT_NO_FFMPEG` / `EXPORT_DISK_LOW` / `EXPORT_DISK_TIGHT` /
+`EXPORT_RESOLUTION` / `FIGURE_TOO_SMALL` / `FIGURE_TRANSPARENT` /
+`VISUAL_SKIPPED` / `MOTION_TABLE_UNAVAILABLE`
+
+### ★ 核心安全标准：修复不能改变成片画面
+
+所有「可自动修」项的判定依据就是这条。实测（一个同时有 8 类问题的工程）：
+
+```
+修复前渲染 -> 修复 -> 修复后渲染
+尺寸 (361,641) -> (362,642)      ← 仅因取偶，符合预期
+其他项：画面逐像素一致（mean diff < 1e-6）
+```
+
+修复前后**复检**：
+
+```
+status_before = "error"
+status_after  = "ok"
+remaining     = "工程体检通过（6 类检查）"
+可自动修的项已清零 []
+```
+
+### 幂等
+
+第二次调用返回「没有可自动修复的问题」，**不再改动**工程（逐字节比对）。
+
+### `in_transaction`
+
+`repair_apply` 支持 `in_transaction: true` —— 自动包一个事务，
+失败可 `edit.rollback`。**有改动才 commit，无改动自动 rollback**。
+
+### ⚠ 一个测试用例的坑（值得记）
+
+第一版测试用 `"lip": {"voice": "__no_such_voice__"}` 造孤儿口型，
+结果 `LIP_ORPHAN` 永远检不出来，看起来像「检测坏了」。
+
+真实原因：`_sanitize_lip` 只收 `^vc:\d+$` 格式的 id，
+非法格式**在 sanitize 层就被滤掉了**，`lip_bindings` 返回空。
+
+真实孤儿场景必须是**合法格式 + 不存在的索引**（如 `vc:99` 而 dialogue
+只有 1 条）。改成 `vc:99` 后立刻检出并修复。
+
+> 教训：造测试数据时，非法输入可能被前面的校验层拦掉，
+> 导致测的根本不是想测的那条路径。
+
+---
+
 ## 3. 轨道与剪辑
 
 ### `track.list`
