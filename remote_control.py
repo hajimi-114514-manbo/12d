@@ -1586,6 +1586,56 @@ def _branch_export_precheck(wb):
     return out
 
 
+def _cmd_project_validate(wb, args):
+    """project.validate -> 工程自动体检（六类，**导出前先跑一遍**）。
+
+    ★ v3.11.9：Agent 想知道「这个工程能不能出片」时的统一入口。
+
+    args:
+      cats     string/array  只跑某几类（素材/时间轴/动画/画面/音频/导出）
+      samples  int           画面抽样点数（默认 8）
+      render   bool          是否做渲染检查（默认 true；false 更快但查不出黑帧）
+      out_dir  string        检查输出盘磁盘空间用哪个目录（默认用户主目录）
+
+    返回统一格式：
+      {status, errors[], warnings[], infos[], repairable_count,
+       checks{类: {errors,warnings,infos,checked}}, duration, summary}
+
+    每条 issue 形状：
+      {code, severity, location, message, suggested_fix}
+
+    与既有命令的关系：
+      · `project.audit_timeline` 只查「该切背景未切」
+      · `assets.check` 只查素材
+      · 本命令是**统一出口**，涵盖六类；不会重复它们已报的问题口径
+    """
+    proj = getattr(wb, "proj", None) or {}
+    if not proj:
+        return False, "没有打开的工程", None
+    try:
+        import project_validate as PV
+    except Exception as e:
+        return False, "project_validate 模块不可用: %r" % (e,), None
+
+    aid = getattr(wb, "_cur_aid", None)
+    cats = args.get("cats")
+    try:
+        samples = int(args.get("samples") or 8)
+    except (TypeError, ValueError):
+        samples = 8
+    samples = max(1, min(60, samples))
+    render = args.get("render")
+    render = True if render is None else bool(render)
+    out_dir = str(args.get("out_dir") or "").strip() or None
+
+    try:
+        res = PV.validate(wb, proj, aid, cats=cats, samples=samples,
+                          render=render, out_dir=out_dir)
+    except Exception as e:
+        return False, "体检异常: %r" % (e,), None
+    return True, res.get("summary") or "体检完成", res
+
+
 def _cmd_state(wb, _args=None):
     tracks = len(wb.proj.get("tracks", []))
     clips = sum(len(t.get("clips", [])) for t in wb.proj.get("tracks", []))
@@ -4458,6 +4508,8 @@ _HANDLERS = {
     "project.summary": _cmd_project_summary,
     "dialogue.inspect": _cmd_dialogue_inspect,
     "clip.inspect": _cmd_clip_inspect,
+    # v3.11.9：工程自动体检（六类，导出前统一入口）
+    "project.validate": _cmd_project_validate,
     # G4：assets.query 主线程兜底入口（正常走 _handle 的 HTTP 线程专用分支，
     # 这里保证 run_command 直调/D2 面板等场景同样可用——纯读，无 Qt）
     "assets.query": lambda wb, args: _assets_query(args),
