@@ -1,5 +1,12 @@
 # -*- coding: utf-8 -*-
-"""验证欢迎页分页：每页 5 行，最多 5 页（25 条）。"""
+"""验证欢迎页分页：每页 8 行，总条数上限 25（4 页）。
+
+⚠ `PAGE_SIZE` 与 `PAGE_SIZE_MAX` 是**独立**的两个数：
+   · v3.11.5 曾要求「5 页」-> 5 行 x 5 页
+   · v3.11.6 用户说「5 行有点少」-> 每页 8 行，**上限不变**仍是 25
+   所以页数从 5 变成 4。这里按「每页行数」和「总上限」各自断言，
+   不再写死页数 —— 那样一改每页行数测试就会误报。
+"""
 import os
 import sys
 
@@ -26,9 +33,12 @@ def main():
     print("=" * 72)
     print("① 常量")
     print("=" * 72)
-    check("PAGE_SIZE = 5", WW.PAGE_SIZE == 5, str(WW.PAGE_SIZE))
+    check("PAGE_SIZE = 8", WW.PAGE_SIZE == 8, str(WW.PAGE_SIZE))
     check("PAGE_SIZE_MAX = 25", WW.PAGE_SIZE_MAX == 25, str(WW.PAGE_SIZE_MAX))
-    check("5 页 × 5 行 = 25", WW.PAGE_SIZE_MAX == WW.PAGE_SIZE * 5)
+    # 两者解耦：改每页行数不该让总上限跟着漂
+    check("上限与每页行数解耦（不是 PAGE_SIZE*5）",
+          WW.PAGE_SIZE_MAX != WW.PAGE_SIZE * 5,
+          "%d vs %d" % (WW.PAGE_SIZE_MAX, WW.PAGE_SIZE * 5))
 
     print()
     print("=" * 72)
@@ -56,7 +66,7 @@ def main():
     app.processEvents()
     n0 = wel.table.rowCount()
     print("  第 1 页 table.rowCount() = %d" % n0)
-    check("首页 5 行（或不足 5 行时是全部）",
+    check("首页 %d 行（或不足时是全部）" % WW.PAGE_SIZE,
           n0 == min(WW.PAGE_SIZE, len(rows)), "%d" % n0)
     check("页码文字正确",
           wel.page_lbl.text() == "第 1 / %d 页" % pages,
@@ -96,7 +106,14 @@ def main():
         print("  给 40 条 -> _filtered() %d 条" % got)
         check("截断到 25", got == 25, "%d" % got)
         p2 = max(1, (got + WW.PAGE_SIZE - 1) // WW.PAGE_SIZE)
-        check("正好 5 页", p2 == 5, "%d 页" % p2)
+        # 25 条 / 每页 8 行 = 4 页（8+8+8+1）
+        want_pages = (25 + WW.PAGE_SIZE - 1) // WW.PAGE_SIZE
+        print("  页数 = ceil(25/%d) = %d" % (WW.PAGE_SIZE, p2))
+        check("页数与每页行数一致", p2 == want_pages,
+              "%d vs %d" % (p2, want_pages))
+        check("末页行数正确（25 - 3*8 = 1）",
+              got - (p2 - 1) * WW.PAGE_SIZE == 1,
+              "%d" % (got - (p2 - 1) * WW.PAGE_SIZE))
     else:
         print("  跳过（找不到 %s）" % base)
 
