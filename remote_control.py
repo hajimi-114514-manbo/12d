@@ -1826,6 +1826,177 @@ def _find_track_of(proj, clip):
     return None
 
 
+# ══════════════════════════════════════════════════════════════════
+#  编辑事务与计划（v3.11.14，阶段 4）
+# ══════════════════════════════════════════════════════════════════
+#
+# 为什么需要：Agent 完成「一个镜头调整」通常要调 5~8 条命令。第 5 条失败时，
+# 前 4 条已写进工程 —— 要么手工反做（得记住所有原值），要么留半成品。
+#
+# 详见 edit_txn.py 的模块说明。
+
+def _cmd_edit_begin(wb, args):
+    """edit.begin{label?, expected_revision?} -> 开事务（拍快照）。
+
+    `expected_revision`：你读到的版本号。与当前不符则拒绝 ——
+    这是两个 Agent 同时改一个工程时的保护。
+    """
+    try:
+        import edit_txn as ET
+    except Exception as e:
+        return False, "edit_txn 不可用: %r" % (e,), None
+    return ET.begin(wb, label=args.get("label"),
+                    expected_revision=args.get("expected_revision"))
+
+
+def _cmd_edit_commit(wb, args):
+    """edit.commit{operation_id?, idempotency_key?, note?} -> 提交事务。
+
+    会把事务前的状态推进历史栈 —— 人工 Ctrl+Z 也能一步退回。
+    """
+    try:
+        import edit_txn as ET
+    except Exception as e:
+        return False, "edit_txn 不可用: %r" % (e,), None
+    return ET.commit(wb, operation_id=args.get("operation_id"),
+                     idempotency_key=args.get("idempotency_key"),
+                     note=args.get("note"))
+
+
+def _cmd_edit_rollback(wb, args):
+    """edit.rollback{operation_id?, to_depth?} -> 回滚事务。
+
+    `to_depth`：回滚到还剩几层（0 = 全退）。默认只退最内层。
+    """
+    try:
+        import edit_txn as ET
+    except Exception as e:
+        return False, "edit_txn 不可用: %r" % (e,), None
+    return ET.rollback(wb, operation_id=args.get("operation_id"),
+                       to_depth=args.get("to_depth"))
+
+
+def _cmd_edit_status(wb, args):
+    """edit.status -> 事务状态（在不在事务里、几层、版本号）。"""
+    try:
+        import edit_txn as ET
+    except Exception as e:
+        return False, "edit_txn 不可用: %r" % (e,), None
+    return ET.status(wb)
+
+
+def _cmd_edit_plan(wb, args):
+    """edit.plan{steps[]} -> **只读预演**：这些步骤会改什么，不真改工程。
+
+    ★ 这是「Agent 不该一上来就调 20 条命令」的落地方式。
+
+    args:
+      steps   array  必填。每项 {cmd, args}（也可以 [{cmd:...}, ...] 简写）
+      stop_on_error  bool  默认 true：遇到第一个会失败的步骤就停
+
+    做法：**在工程深拷贝上真跑一遍**，然后对比前后快照。
+    这样计划结果与真实执行完全一致（不是靠静态分析猜）。
+
+    返回 data:
+      {ok, steps:[{i,cmd,ok,msg}], diff:{added,removed,tracks,…},
+       summary, failed_at}
+    """
+    steps = args.get("steps")
+    if not isinstance(steps, (list, tuple)) or not steps:
+        return False, "steps 必须是非空数组", None
+    proj = getattr(wb, "proj", None)
+    if not isinstance(proj, dict):
+        return False, "没有打开的工程", None
+
+    try:
+        import edit_txn as ET
+        import video_model as _V
+    except Exception as e:
+        return False, "依赖不可用: %r" % (e,), None
+
+    stop_on_error = args.get("stop_on_error")
+    stop_on_error = True if stop_on_error is None else bool(stop_on_error)
+
+    # ---- 深拷贝工程，在副本上跑 ----
+    before = _V.clone_project(proj)
+    results = []
+    failed_at = -1
+    try:
+        wb.proj = _V.clone_project(proj)
+        for i, st in enumerate(steps):
+            if not isinstance(st, dict):
+                results.append({"i": i, "cmd": None, "ok": False,
+                                "msg": "步骤必须是对象 {cmd, args}"})
+                failed_at = i
+                if stop_on_error:
+                    break
+                continue
+            cmd = str(st.get("cmd") or "")
+            sargs = st.get("args") or {}
+            if not isinstance(sargs, dict):
+                results.append({"i": i, "cmd": cmd, "ok": False,
+                                "msg": "args 必须是对象"})
+                failed_at = i
+                if stop_on_error:
+                    break
+                continue
+            # 只允许**非事务类**命令（嵌套事务在计划里没意义）
+            if cmd.startswith("edit.") or cmd in ("project.save",
+                                                  "project.load"):
+                results.append({"i": i, "cmd": cmd, "ok": False,
+                                "msg": "计划里不能包含 %s" % cmd})
+                failed_at = i
+                if stop_on_error:
+                    break
+                continue
+            fn = _HANDLERS.get(cmd)
+            if fn is None:
+                results.append({"i": i, "cmd": cmd, "ok": False,
+                                "msg": "未知命令 %r" % cmd})
+                failed_at = i
+                if stop_on_error:
+                    break
+                continue
+            try:
+                ok, msg, _d = fn(wb, sargs)
+                ok = bool(ok)
+            except Exception as e:
+                ok, msg = False, "异常: %s: %s" % (type(e).__name__, e)
+            results.append({"i": i, "cmd": cmd, "ok": ok,
+                            "msg": str(msg)[:200]})
+            if not ok:
+                failed_at = i
+                if stop_on_error:
+                    break
+        after = _V.clone_project(wb.proj)
+    finally:
+        # ★ 无论成败都恢复原工程 —— 这是「只读预演」的保证
+        wb.proj = before
+        with contextlib.suppress(Exception):
+            wb.timeline.refresh()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+
+    diff = ET.diff_snapshots(before, after)
+    summary = ET.summarize_diff(diff)
+    ok_all = all(r["ok"] for r in results) and failed_at < 0
+    data = {
+        "ok": ok_all,
+        "steps": results,
+        "diff": diff,
+        "summary": summary,
+        "failed_at": failed_at,
+        "planned": len(steps),
+        "executed": len(results),
+        "note": "已在工程副本上真实执行过，结果即真实效果；原工程未改",
+    }
+    msg = "预演 %d 步%s：%s" % (
+        len(results),
+        "全部可行" if ok_all else ("在第 %d 步失败" % (failed_at + 1)),
+        summary)
+    return True, msg, data
+
+
 def _cmd_state(wb, _args=None):
     tracks = len(wb.proj.get("tracks", []))
     clips = sum(len(t.get("clips", [])) for t in wb.proj.get("tracks", []))
@@ -5006,6 +5177,12 @@ _HANDLERS = {
     "clip.inspect": _cmd_clip_inspect,
     # v3.11.9：工程自动体检（六类，导出前统一入口）
     "project.validate": _cmd_project_validate,
+    # v3.11.14：编辑事务与计划（阶段 4）
+    "edit.begin": _cmd_edit_begin,
+    "edit.commit": _cmd_edit_commit,
+    "edit.rollback": _cmd_edit_rollback,
+    "edit.status": _cmd_edit_status,
+    "edit.plan": _cmd_edit_plan,
     # v3.11.11：画幅预设（21:9 等）
     "aspect.list": _cmd_aspect_list,
     # G4：assets.query 主线程兜底入口（正常走 _handle 的 HTTP 线程专用分支，

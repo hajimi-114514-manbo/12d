@@ -816,6 +816,106 @@ clip["filter_keyframes"] = [
 
 ---
 
+## 2.8 编辑事务与计划（v3.11.14）
+
+### 为什么需要
+
+Agent 完成「一个镜头调整」通常要调 5~8 条命令：
+
+```
+人物布局 + 运镜关键帧 + 背景滤镜 + 淡入淡出 + 音乐衔接
+```
+
+如果第 5 条失败，前 4 条**已经写进工程了** —— Agent 要么手工反向调用
+撤销（它需要记住所有原值），要么留个半成品。
+
+### 五条命令
+
+| 命令 | 作用 |
+|---|---|
+| `edit.begin` | 开事务（拍快照 + 记 revision） |
+| `edit.plan` | **只读预演**，报将改什么，不写工程 |
+| `edit.commit` | 提交（进历史栈，人工 Ctrl+Z 也能退） |
+| `edit.rollback` | 回滚（恢复快照） |
+| `edit.status` | 查在不在事务里、几层、版本号 |
+
+### 标准用法
+
+```jsonc
+// 1) 先预演（不写工程）
+{"cmd": "edit.plan", "args": {"steps": [
+  {"cmd": "filter.set", "args": {"clip_id": "bg1", "params": {"brightness": 0.5}}},
+  {"cmd": "clip.rapidcut", "args": {"clip_id": "bg1", "count": 3}}
+]}}
+// -> {"ok": true, "msg": "预演 2 步全部可行：新增 2 个片段、修改 1 个片段",
+//     "diff": {"added": ["c1","c2"], "tracks": [{"clip_id":"bg1", ...}]}}
+
+// 2) 确认后开事务、执行、提交
+{"cmd": "edit.begin", "args": {"label": "背景快切", "expected_revision": 3}}
+{"cmd": "filter.set", "args": {"clip_id": "bg1", "params": {"brightness": 0.5}}}
+{"cmd": "clip.rapidcut", "args": {"clip_id": "bg1", "count": 3}}
+{"cmd": "edit.commit", "args": {"idempotency_key": "job-42-step-1"}}
+
+// 3) 中途失败就回滚
+{"cmd": "edit.rollback", "args": {"operation_id": "0bec06a3a325"}}
+```
+
+### `edit.plan` 的实现：**在深拷贝上真跑一遍**
+
+不是靠静态分析猜。所以：
+
+- 预演结果**与真实执行完全一致**（同一个 handler、同一份逻辑）
+- 原工程**一点没动**（跑完 `finally` 里恢复）
+- 任何一步失败都能准确报出是第几步、什么原因
+
+实测：
+
+```
+预演 2 步全部可行：新增 2 个片段、修改 1 个片段
+steps: [0] filter.set    ok=True  已设 bg1 的滤镜（1 个键）
+       [1] clip.rapidcut ok=True  已切成 3 段（2 刀）；均分 3 段
+diff:  added=['c1','c2']  tracks=[{clip_id:"bg1"}]
+原工程: 未被修改 ✓
+```
+
+默认 `stop_on_error: true` —— 遇到第一个会失败的步骤就停，不继续
+（继续执行基于错误状态的后续步骤没有意义）。
+
+**计划里不能包含** `edit.*` 自身、`project.save`、`project.load`
+（嵌套事务和存盘在预演里没有意义）。
+
+### 三个 ID
+
+| 字段 | 谁给 | 用途 |
+|---|---|---|
+| `project_revision` | 系统自增 | 每次 commit/rollback +1。让 Agent 发现「我读到的是旧版」 |
+| `operation_id` | `edit.begin` 返回 | commit/rollback 时带上，防串事务 |
+| `idempotency_key` | **调用方**给 | 网络重试不重复执行；同 key 返回首次结果 |
+
+**`expected_revision` 是乐观锁**：
+
+```jsonc
+{"cmd": "edit.begin", "args": {"expected_revision": 3}}
+// 若当前 rev 已是 5 -> 拒绝
+// {"ok": false, "msg": "工程已变化（当前 rev=5，你读到的是 3）；请重新读取后再改"}
+```
+
+两个 Agent 同时改一个工程时，后到的会发现并停手，而不是互相覆盖。
+
+### 嵌套
+
+支持嵌套（`begin` 两次、`rollback` 一次只退最内层）。理由：Agent 可能
+先开外层事务，调用子流程时子流程自己又开一层。
+
+`rollback` 的 `to_depth` 可以一次退到指定层（0 = 全退）。
+
+### 与 undo 的关系
+
+`commit` 时**仍会 `push_history`** —— 所以人工 `Ctrl+Z` 也能一步退回
+事务前。事务不是替代撤销，是补上「一组改动的原子性」。
+
+---
+
 ## 3. 轨道与剪辑
 
 ### `track.list`
