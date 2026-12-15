@@ -257,16 +257,97 @@ def _track_by_name(wb, name):
 
 # ---------------- 命令实现（全部在主线程执行） ----------------
 def _cmd_project_new(wb, args):
+    """project.new{width?,height?,fps?,aspect?} -> 新建空白工程。
+
+    ★ v3.11.11：支持按**画幅名**建工程（参考片是 21:9 宽银幕）。
+
+    args:
+      aspect   string  画幅名：16:9 / 21:9 / 9:16 / 4:3 / 1:1 /
+                       2.39:1 / 2.35:1 / 1.85:1 / 2:1 / 854:360
+                       也认别名（宽银幕 / cinema / 竖屏 / 1080p / square…）
+      width    int     画布宽（给了 aspect 时可省）
+      height   int     画布高
+      fps      number  帧率（默认 30）
+      height_hint int  配 aspect 用：指定高度，宽度按比例算
+                       例：{"aspect":"21:9","height_hint":720} -> 1680x720
+
+    优先级：aspect+height_hint > aspect > width/height > 默认 1920x1080。
+    """
     V = _vm()
-    w = int(args.get("w") or 1920)
-    h = int(args.get("h") or 1080)
-    fps = float(args.get("fps") or 30)
-    with contextlib.suppress(Exception): wb._sources.close_all()
+    aspect = str(args.get("aspect") or "").strip()
+    try:
+        w = int(args.get("width") or args.get("w") or 0)
+        h = int(args.get("height") or args.get("h") or 0)
+        hh = int(args.get("height_hint") or 0)
+        fps = float(args.get("fps") or 30)
+    except (TypeError, ValueError):
+        return False, "width/height/fps 必须是数字", None
+
+    # 画幅解析
+    if aspect:
+        try:
+            import aspect_presets as AP
+            w2, h2, desc = AP.resolve(aspect, height=hh or None,
+                                      width=w or None)
+        except ValueError as e:
+            return False, str(e), None
+        w, h = w2, h2
+        msg_extra = "（%s：%s）" % (aspect, desc)
+    else:
+        msg_extra = ""
+        if not w or not h:
+            w, h = 1920, 1080
+        # 宽高必须是偶数（h264 要求）
+        if w % 2 or h % 2:
+            w = w if w % 2 == 0 else w + 1
+            h = h if h % 2 == 0 else h + 1
+
+    if w < 16 or h < 16:
+        return False, "画布尺寸太小（%dx%d）" % (w, h), None
+    if w > 8192 or h > 8192:
+        return False, "画布尺寸太大（%dx%d，上限 8192）" % (w, h), None
+
+    with contextlib.suppress(Exception):
+        wb._sources.close_all()
     wb.proj = V.new_project(w, h, fps)
     wb.proj["dialogue"] = []
-    with contextlib.suppress(Exception): wb._apply_project(None)
-    with contextlib.suppress(Exception): wb.push_history()
-    return True, "已新建工程 %dx%d @%gfps" % (w, h, fps), {"width": w, "height": h, "fps": fps}
+    with contextlib.suppress(Exception):
+        wb._apply_project(None)
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    return True, "已新建工程 %dx%d @%gfps%s" % (w, h, fps, msg_extra), {
+        "width": w, "height": h, "fps": fps,
+        "aspect": aspect or None,
+        "ratio": round(w / float(h), 4),
+    }
+
+
+def _cmd_aspect_list(wb, args):
+    """aspect.list -> 可用画幅预设清单。
+
+    Agent 想知道「能做哪些画幅」时用。含每个预设的宽高、
+    实际比例、说明，以及**当前工程的画幅**（如果匹配得上）。
+    """
+    import aspect_presets as AP
+    proj = getattr(wb, "proj", None) or {}
+    cur_w = int(proj.get("width") or 0)
+    cur_h = int(proj.get("height") or 0)
+    cur = None
+    if cur_w and cur_h:
+        cur = {
+            "width": cur_w, "height": cur_h,
+            "ratio": round(cur_w / float(cur_h), 4),
+            "closest": AP.closest((cur_w, cur_h)),
+        }
+    items = AP.describe_all()
+    return True, "共 %d 种画幅%s" % (
+        len(items), ("，当前 %dx%d" % (cur_w, cur_h)) if cur else ""), {
+        "presets": items,
+        "current": cur,
+        "usage": ("project.new {\"aspect\":\"21:9\"} 或 "
+                  "project.new {\"aspect\":\"21:9\",\"height_hint\":720}"),
+    }
+
 
 
 def _cmd_project_load(wb, args):
@@ -3509,10 +3590,23 @@ def _cmd_filter_set(wb, args):
     msg = "已设 %s 的滤镜（%d 个键）" % (c.get("id"), len(clean))
     if dropped:
         msg += "；忽略无效键：%s" % ", ".join(dropped)
+    # ★ v3.11.11：有些键能存进工程、但**视频导出不读**（引擎特有）。
+    # 这类最坑：命令返回 ok、数据也写进去了，导出画面却没那个效果。
+    _deadhint = ""
+    try:
+        import filter_support as _FS
+        _di = _FS.check_params(clean)
+        if _di.get("dead"):
+            _deadhint = _di.get("hint") or ""
+            msg += "；⚠ %d 个键导出不生效" % len(_di["dead"])
+    except Exception:
+        _di = None
     return True, msg, {
         "clip_id": c.get("id"), "params": dict(clean),
         "dropped": dropped,
         "effect": _eff,
+        "dead_keys": (_di or {}).get("dead") or [],
+        "dead_hint": _deadhint,
     }
 
 
@@ -4581,6 +4675,8 @@ _HANDLERS = {
     "clip.inspect": _cmd_clip_inspect,
     # v3.11.9：工程自动体检（六类，导出前统一入口）
     "project.validate": _cmd_project_validate,
+    # v3.11.11：画幅预设（21:9 等）
+    "aspect.list": _cmd_aspect_list,
     # G4：assets.query 主线程兜底入口（正常走 _handle 的 HTTP 线程专用分支，
     # 这里保证 run_command 直调/D2 面板等场景同样可用——纯读，无 Qt）
     "assets.query": lambda wb, args: _assets_query(args),
@@ -4861,13 +4957,15 @@ def _welcome_default(cmd, args):
         return opener(d)
     if cmd == "app.new_project":
         # 欢迎页新建工程（用户要求「把新建工程的权限也放入联动表」）
-        hk = _APP_HOOK or {}
-        creator = hk.get("new_project")
-        args = args or {}
+        #
         # ★ 注意不能写 `args.get("fps") or 30` —— 那是「falsy 即默认」，
         # 会把 fps=0 / width=0 这种**明确给了的非法值**悄悄变成默认值，
         # 于是「传 0 却建出 1920x1080@30」而不是报错。
         # 这里用 `is None` 判「有没有给」。
+        hk = _APP_HOOK or {}
+        creator = hk.get("new_project")
+        args = args or {}
+
         def _pick(*keys, **kw):
             default = kw.get("default")
             for k in keys:
@@ -4875,18 +4973,38 @@ def _welcome_default(cmd, args):
                     return args.get(k), True
             return default, False
 
-        raw_w, given_w = _pick("width", "w", default=1920)
-        raw_h, given_h = _pick("height", "h", default=1080)
-        raw_fps, given_fps = _pick("fps", default=30)
-        try:
-            w = int(raw_w)
-            h = int(raw_h)
-            fps = float(raw_fps)
-        except (TypeError, ValueError):
-            return False, ("width/height/fps 必须是数字（收到 %r/%r/%r）"
-                           % (raw_w, raw_h, raw_fps)), None
+        # ★ v3.11.11：优先按画幅名（与 project.new 同口径）
+        aspect = str(args.get("aspect") or "").strip()
+        if aspect:
+            try:
+                import aspect_presets as AP
+                _hint = args.get("height_hint")
+                w, h, _desc = AP.resolve(
+                    aspect, height=int(_hint) if _hint else None)
+            except ValueError as e:
+                return False, str(e), None
+            except Exception as e:
+                return False, "画幅解析失败: %r" % (e,), None
+            try:
+                fps = float(args.get("fps") if args.get("fps") is not None
+                            else 30)
+            except (TypeError, ValueError):
+                return False, "fps 必须是数字", None
+        else:
+            raw_w, _gw = _pick("width", "w", default=1920)
+            raw_h, _gh = _pick("height", "h", default=1080)
+            raw_fps, _gf = _pick("fps", default=30)
+            try:
+                w = int(raw_w)
+                h = int(raw_h)
+                fps = float(raw_fps)
+            except (TypeError, ValueError):
+                return False, ("width/height/fps 必须是数字（收到 %r/%r/%r）"
+                               % (raw_w, raw_h, raw_fps)), None
+
         if not (16 <= w <= 8192 and 16 <= h <= 8192):
-            return False, "width/height 超出范围 16~8192（收到 %dx%d）" % (w, h), None
+            return False, ("width/height 超出范围 16~8192（收到 %dx%d）"
+                           % (w, h)), None
         if not (1.0 <= fps <= 240.0):
             return False, "fps 超出范围 1~240（收到 %g）" % fps, None
         if not callable(creator):

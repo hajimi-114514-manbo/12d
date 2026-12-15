@@ -410,7 +410,7 @@ def check_audio(V, proj, aid, bag, dur):
 # ══════════════════════════════════════════════════════════════════
 
 def check_export(V, proj, aid, bag, dur, out_dir=None):
-    """ffmpeg / 分辨率 / 帧率 / 磁盘空间。"""
+    """ffmpeg / 分辨率 / 帧率 / 磁盘空间 / **滤镜键支持度**。"""
     import shutil
     import video_export as VE
     bag.mark("导出")
@@ -446,6 +446,28 @@ def check_export(V, proj, aid, bag, dur, out_dir=None):
             bag.add("导出", "EXPORT_DISK_TIGHT", WARN, "%s" % d,
                     "输出盘剩余 %.1f GB，估计需要 %.0f MB"
                     % (free_gb * 1024, est_mb), "预留更多空间")
+
+    # ★ v3.11.11：滤镜键支持度 —— 抓「写了但导出不生效」的键
+    with contextlib.suppress(Exception):
+        import filter_support as FS
+        seen = set()
+        for tr in V._tracks_of(proj, aid):
+            for c in (tr.get("clips") or []):
+                if not isinstance(c, dict):
+                    continue
+                f = c.get("filter")
+                if not isinstance(f, dict) or not f:
+                    continue
+                info = FS.check_params(f)
+                for k in info["dead"]:
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    bag.add("导出", "FILTER_KEY_DEAD", WARN,
+                            "%s / %s" % (tr.get("name"), c.get("id")),
+                            "滤镜键 %r 在视频导出里不生效（%s）"
+                            % (k, FS.explain(k)),
+                            "换用 colorRed/colorBlue 等导出认识的键")
     return True
 
 

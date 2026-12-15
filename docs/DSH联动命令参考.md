@@ -676,6 +676,146 @@ clip["filter_keyframes"] = [
 
 ---
 
+## 2.6 画幅预设（v3.11.11）
+
+参考片是 **854x360（21:9 宽银幕）**。以前只能用 `width`/`height` 手算像素，
+还容易算错（21:9 在 1080 高时是 **2520** 宽，不是 2560）。
+
+### `aspect.list`
+
+列出所有画幅预设，含每个的宽高、实际比例、说明，以及**当前工程**的画幅。
+
+```json
+{"cmd": "aspect.list", "args": {}}
+```
+
+```jsonc
+{
+  "presets": [
+    {"name": "16:9", "width": 1920, "height": 1080, "ratio": 1.778,
+     "desc": "标准宽屏（B站/YouTube 默认）"},
+    {"name": "21:9", "width": 2520, "height": 1080, "ratio": 2.333,
+     "desc": "宽银幕（参考片用的这个比例）"},
+    ...
+  ],
+  "current": {"width": 1280, "height": 720, "ratio": 1.778,
+              "closest": "16:9"}
+}
+```
+
+**可用画幅**（10 种）：
+
+| 名字 | 默认宽高 | 比例 | 说明 |
+|---|---|---|---|
+| `16:9` | 1920x1080 | 1.778 | 标准宽屏（B站/YouTube） |
+| `9:16` | 1080x1920 | 0.562 | 竖屏（短视频） |
+| `4:3` | 1440x1080 | 1.333 | 传统电视 |
+| `1:1` | 1080x1080 | 1.000 | 方形 |
+| `21:9` | 2520x1080 | 2.333 | **宽银幕（参考片）** |
+| `2.39:1` | 2520x1054 | 2.391 | 变形宽银幕 Anamorphic |
+| `2.35:1` | 2520x1072 | 2.351 | 经典宽银幕 |
+| `1.85:1` | 1920x1038 | 1.850 | 北美院线 Flat |
+| `2:1` | 2160x1080 | 2.000 | Univisium |
+| `854:360` | 854x360 | 2.372 | 参考片原始尺寸 |
+
+**别名**：`宽银幕`/`cinema`/`widescreen` → 21:9；`竖屏`/`vertical`/`shorts` →
+9:16；`1080p`/`hd` → 16:9；`方形`/`square` → 1:1；`21x9`（用 x 代替 :）也行。
+
+### `project.new` 支持 `aspect`
+
+| 参数 | 说明 |
+|---|---|
+| `aspect` | 画幅名（见上表，也认别名） |
+| `height_hint` | 配 `aspect` 用：指定高度，宽度按比例算 |
+| `width` / `height` | 不用 aspect 时直接给（老写法不变） |
+
+```jsonc
+// 21:9 全尺寸 -> 2520x1080
+{"cmd": "project.new", "args": {"aspect": "21:9"}}
+
+// 21:9 但只做 720p 高度 -> 1680x720（省渲染）
+{"cmd": "project.new", "args": {"aspect": "21:9", "height_hint": 720}}
+
+// 竖屏短视频
+{"cmd": "project.new", "args": {"aspect": "9:16"}}
+```
+
+> **宽高自动取偶数** —— h264 要求宽高是 2 的倍数。预设值已经都是偶数，
+> 按 `height_hint` 缩放时也会向上取到偶数。
+>
+> **`app.new_project` 同样支持 `aspect`**（欢迎页也能直接建 21:9 工程）。
+
+---
+
+## 2.7 滤镜键支持度（v3.11.11）
+
+`stage_effects` 有 206 条预置特效，其中一部分用了**视频导出链不认识的键**
+（WebGAL 引擎特有效果）。这类最坑：命令返回成功、数据也存进去了，
+**导出画面却没有那个效果**，而且不报错。
+
+### 实测分类（206 条）
+
+| 分类 | 数量 | 占比 | 说明 |
+|---|---|---|---|
+| ✓ 完全生效 | 47 | 23% | 纯滤镜键，导出全认 |
+| ~ 走运镜通道 | 149 | 72% | `setTempAnimation`，**导出支持**（运镜模块） |
+| △ 部分降级 | 8 | 4% | 一部分键没人读 |
+| ✗ 完全空操作 | 2 | 1% | 滤镜键全不认 |
+
+**有效率 95%**。
+
+> ⚠ 这个数字我算了**三遍**才对：
+> ① 只解析 `setTransform` → 把 149 条 `setTempAnimation` 全判死（得 155 条空操作）
+> ② 又把 `position`/`scale`/`x`/`y` 当滤镜键 → 镜头动画也判死
+> ③ 才搞清 `video_export` **支持** `setTempAnimation`（1345 行起有专门模块）
+>
+> 教训：判定「空操作」必须同时知道 **(a) 指令类型 (b) 该类型走哪条消费通道**。
+
+### 完全不生效的键（13 个）
+
+| 键 | 含义 | 出现次数 |
+|---|---|---|
+| `reflectionFilm` | 倒影/水面滤镜 | 3 |
+| `godrayFilm` | 丁达尔体积光 | 2 |
+| `vignettingBlur` | 暗角模糊量 | 2 |
+| `shockwaveFilter` | 冲击波 | 1 |
+| `shakePower` / `shakeSpeed` | 镜头震动强度/频率 | 各 1 |
+| `radiusAlphaFilter` | 圆形遮罩 | 1 |
+| `lightX` / `lightY` / `lightAngle` / `lightIntensity` | 打光参数 | 各 1 |
+| `red` / `blue` | 用了 `red`/`blue`，导出认 `colorRed`/`colorBlue` | 各 1 |
+
+**完全空操作的两条**：
+
+- `水下/波光粼粼` —— 全靠 `reflectionFilm`
+- `黑化·深渊模式` —— 全靠 `radiusAlphaFilter`
+
+### 怎么被发现的
+
+两条路径，分工明确：
+
+| 场景 | 拦截方式 |
+|---|---|
+| **新写入**死键 | `filter.set` 直接**丢弃**（不在白名单），回包 `dropped` 列表里有 |
+| **老工程**里已有死键 | `project.validate` 报 `FILTER_KEY_DEAD` |
+
+```jsonc
+// filter.set 写 dead key 的返回
+{"ok": true,
+ "msg": "已设 bg1 的滤镜（1 个键）；忽略无效键：reflectionFilm",
+ "data": {"dropped": ["reflectionFilm"], "dead_keys": []}}
+
+// project.validate 报的（老工程）
+{"code": "FILTER_KEY_DEAD", "severity": "warning", "category": "导出",
+ "location": "BG / bg1",
+ "message": "滤镜键 'godrayFilm' 在视频导出里不生效（丁达尔体积光（引擎特有））",
+ "suggested_fix": "换用 colorRed/colorBlue 等导出认识的键"}
+```
+
+> **为什么老工程能存下死键**：白名单是 v3.11.1 才补齐的，更早的工程
+> （或用 `filter.set` 之外的方式写的）可能带着这些键。所以两个入口都要查。
+
+---
+
 ## 3. 轨道与剪辑
 
 ### `track.list`
