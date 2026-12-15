@@ -794,8 +794,26 @@ if HAS_WEBENGINE:
                 import video_export as VE
                 _cam_any = VE.camera_at(proj, t, None)
             # clip id -> 所属轨道（建一次索引；逐帧线性查找太慢）
+            #
+            # ★ v3.11.26：**不能只在有运镜时建**
+            #
+            # 原来写 `if _cam_any:` —— 只有工程里有运镜效果才建索引。
+            # 但「跟随」也需要用它找轨道，于是没有运镜的工程里
+            # `_tr_of_clip` 是空 dict -> 跟随静默不生效，且**不报错**。
+            #
+            # 这类「某结构的构建被绑在无关条件上」今天已经踩到第 5 次
+            # （前四次：缓存键漏 alpha / 漏 filter / 漏 t、
+            # _effective_state_of 丢弃 own keyframes）。
+            # 条件改成「需要运镜 **或** 有参与跟随的立绘」，两者都不需要
+            # 时仍零成本（不遍历轨道）。
             _tr_of_clip = {}
-            if _cam_any:
+            _need_idx = bool(_cam_any)
+            if not _need_idx:
+                with contextlib.suppress(Exception):
+                    _need_idx = any(VM.follow_enabled(_x)
+                                    for _x in figs
+                                    if isinstance(_x, dict))
+            if _need_idx:
                 with contextlib.suppress(Exception):
                     for _t2 in VM._tracks_of(proj):
                         for _c2 in (_t2.get("clips") or []):
@@ -811,6 +829,21 @@ if HAS_WEBENGINE:
                 # v3.11.1：传当前时刻，让 layout 关键帧（x/y/scale/rot）
                 # 在 WebGAL 预览里也动起来。原来不传 t -> 永远静态。
                 lay = VM.layout_at_abs(c, t)
+                # ★ v3.11.26：**实时预览也要应用跟随**
+                #
+                # 用户报「跟随属性好像没有生效」时，工作台开着「实时预览」，
+                # 走的是本文件而不是 video_export 的合成路径。这里原来只取
+                # `layout_at_abs`（本 clip 自己的），完全没有 inherited_of ——
+                # 于是实时预览里跟随**从来没工作过**，而导出是对的。
+                #
+                # 与导出同口径：按通道合并（自己有关键帧的通道优先）。
+                with contextlib.suppress(Exception):
+                    _tr_f = _tr_of_clip.get(cid)
+                    if isinstance(_tr_f, dict) and VM.follow_enabled(c):
+                        _inh_a = VM.inherited_of(_tr_f, c)
+                        if isinstance(_inh_a, dict):
+                            lay = VM.merge_layout_with_inherited(
+                                lay, _inh_a.get("layout") or {}, c)
                 # 按本槽位取运镜并叠加进 layout（导出侧同一函数，口径一致）
                 if _cam_any:
                     with contextlib.suppress(Exception):
@@ -1073,6 +1106,22 @@ if HAS_WEBENGINE:
                     if tr.get("kind") != "video": continue
                     for c in (tr.get("clips") or []):
                         f = c.get("filter")
+                        # ★ v3.11.26：自己没滤镜时，若开着跟随 -> 用前一段的
+                        #
+                        # 原来这里 `if not f: continue` 直接跳过，于是
+                        # 「自己没有滤镜、靠跟随继承前一段」的 clip 根本
+                        # 进不来 —— 跟随滤镜在实时预览里**永不生效**。
+                        # 注意 inherited_of 返回的 filter 在「自己非空」时
+                        # 就是自己的值（_effective_state_of 已按此语义实现），
+                        # 所以这里只在「自己为空」时才去取，避免多余计算。
+                        if not (isinstance(f, dict) and f):
+                            with contextlib.suppress(Exception):
+                                if VM.follow_enabled(c):
+                                    _inh_b = VM.inherited_of(tr, c)
+                                    if isinstance(_inh_b, dict):
+                                        _if_b = _inh_b.get("filter")
+                                        if isinstance(_if_b, dict) and _if_b:
+                                            f = _if_b
                         if not isinstance(f, dict) or not f: continue
                         try:
                             s0 = float(c.get("start") or 0.0)
