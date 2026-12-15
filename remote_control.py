@@ -1330,11 +1330,34 @@ def _cmd_follow_set(wb, args):
     if args.get("enabled") is None:
         return False, "缺少 enabled（true / false）", None
     on = bool(args.get("enabled"))
+    # ★ v3.11.8：跟着开/关时，**最终生效的 layout 应该变**（若不变说明
+    # 跟随没有实际作用 —— 比如本片段所有通道都有关键帧，跟随被完全覆盖）。
+    # 这个探针直接对应今天修的「follow 吞掉 keyframes」那个 bug。
+    _lv = str(args.get("verify") or "sample").strip().lower()
+    _t_abs = float(getattr(wb, "_t", 0.0) or 0.0)
+    _before = {}
+    with contextlib.suppress(Exception):
+        import effect_verify as _EV
+        _before = _EV.catch_before(wb, c, tr, _t_abs, level=_lv) or {}
     c["follow_prev"] = on
     _refresh(wb)
+    _eff = None
+    with contextlib.suppress(Exception):
+        import effect_verify as _EV
+        _eff = _EV.build(c, tr, _t_abs,
+                         before_data=_before.get("data"),
+                         before_eff=_before.get("eff"),
+                         before_frame=_before.get("frame"),
+                         level=_lv, wb=wb)
     msg = ("跟随已开启：沿用前一片段末帧的位置/大小/透明度/滤镜" if on
            else "跟随已关闭：本片段用自己的属性")
-    return True, msg, _follow_state(V, c, tr)
+    # 开了跟随但最终 layout 没变 -> 大概率是「本片段所有通道都有
+    # 关键帧」（跟随被完全覆盖）。这不是错误，但要让人知道。
+    if on and _eff is not None and not (_eff.get("sample") or {}).get("changed"):
+        msg += "（注：本片段的通道都有关键帧，跟随实际未改变画面）"
+    _st = _follow_state(V, c, tr)
+    _st["effect"] = _eff
+    return True, msg, _st
 
 
 def _cmd_motion_play(wb, args):
@@ -3331,6 +3354,21 @@ def _cmd_filter_set(wb, args):
     if not clean:
         return False, ("参数全部无效（可用键见 film.filter list / "
                        "FILM_FILTERS 的 fig 参数）"), None
+    # ★ v3.11.8：改前抓基线，改后给 effect（让 Agent 能自证生效）
+    #
+    # ⚠ `_before` 必须**先初始化成 {}** 再进 suppress。
+    # 如果只在 suppress 里赋值，探针一抛异常它就 NameError ——
+    # 而下面 `_before.get(...)` 在另一个 suppress 里，
+    # 那会变成一个被吞掉的 NameError，等于 effect 静默消失。
+    # （今天已经因为「suppress 掩盖未定义名」栽过 4 次，这里不再犯。）
+    _lv = str(args.get("verify") or "sample").strip().lower()
+    _t_abs = float(getattr(wb, "_t", 0.0) or 0.0)
+    _tr, _ = V.find_clip(wb.proj, c.get("id"))
+    _eff = None
+    _before = {}
+    with contextlib.suppress(Exception):
+        import effect_verify as _EV
+        _before = _EV.catch_before(wb, c, _tr, _t_abs, level=_lv) or {}
     c["filter"] = clean
     # 手动写工程后刷新 UI（与 alpha.set 的做法一致）
     if callable(getattr(wb, "_after_edit", None)):
@@ -3338,6 +3376,14 @@ def _cmd_filter_set(wb, args):
             wb.push_history()
             wb.timeline.refresh()
             wb._after_edit()
+    with contextlib.suppress(Exception):
+        import effect_verify as _EV
+        _eff = _EV.build(c, _tr, _t_abs,
+                         before_data=_before.get("data"),
+                         before_eff=_before.get("eff"),
+                         before_frame=_before.get("frame"),
+                         intended=dict(merged), key="filter",
+                         level=_lv, wb=wb)
     dropped = sorted(set(merged) - set(clean))
     msg = "已设 %s 的滤镜（%d 个键）" % (c.get("id"), len(clean))
     if dropped:
@@ -3345,6 +3391,7 @@ def _cmd_filter_set(wb, args):
     return True, msg, {
         "clip_id": c.get("id"), "params": dict(clean),
         "dropped": dropped,
+        "effect": _eff,
     }
 
 

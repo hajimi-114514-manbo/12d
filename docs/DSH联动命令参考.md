@@ -422,6 +422,85 @@
 > `inspect` 给「这个片段自己存了什么」（原始）；`sample` 给「某时刻最终
 > 呈现什么」（合并后）。**改之前 inspect 看原貌，改之后 sample 验结果。**
 
+
+### `effect` 字段：写命令的「效果自证」（v3.11.8）
+
+**背景**：曾经修过 5 个**静默失效** bug，全都是「命令返回 ok:true、
+数据写进工程了、但导出/预览里没生效」：
+
+| bug | Agent 会看到 |
+|---|---|
+| 滤镜白名单缺 5 个键 | `filter.set` 成功，参数被校验丢掉 |
+| `dotFilm` 未实现 | 键存进去了，渲染侧从没实现 |
+| `bevel` 恒被跳过 | 参数生效了，但两条 bg 配方被 `if bevel<=0` 跳过 |
+| `follow` 吞掉 keyframes | `follow.set` 成功，本片段位移动画被覆盖 |
+| 立体声吞掉配音 | `audio.set pan` 成功，所有配音从成片消失 |
+
+**Agent 无法自证** —— 只能看 `ok:true` 然后继续，直到成片错了才发现。
+
+现在 `filter.set` / `follow.set` 的返回里带 `effect`，三层探针：
+
+| 层 | 代价 | 抓什么 |
+|---|---|---|
+| `data` | 微秒 | 字段真的变了吗（含 **sanitize 丢键**） |
+| `sample` | 亚毫秒 | **最终生效值**变了吗（调导出同一套采样函数） |
+| `pixel` | ~26 ms | 画面真的变了吗（小尺寸渲染 diff，**需要显式开**） |
+
+```json
+// 默认只跑 data + sample
+{"cmd": "filter.set", "args": {"clip_id": "c2", "params": {"brightness": 0.3}}}
+
+// 要像素级验证就显式开
+{"cmd": "filter.set", "args": {"clip_id": "c2", "params": {"brightness": 1.8},
+                               "verify": "pixel"}}
+```
+
+返回示例（**参数被丢弃**的场景，最重要的一个）：
+
+```jsonc
+{
+  "ok": true,
+  "msg": "已设 c2 的滤镜（1 个键）；忽略无效键：__nonsense__",
+  "data": {
+    "dropped": ["__nonsense__"],
+    "effect": {
+      "level": "sample", "changed": true, "verified": true,
+      "notes": ["数据层：filter 变了",
+                "★ 这些键没存进工程：['__nonsense__']"],
+      "sanitize": {"ok": false, "dropped": ["__nonsense__"],
+                   "note": "这些键请求写入但没有存进工程（被校验丢弃或夹值了）"},
+      "data": {"changed": true, "changed_keys": ["filter"]},
+      "sample": {"changed": false, "changed_keys": []}
+    }
+  }
+}
+```
+
+`verify: "pixel"` 时多一个：
+
+```jsonc
+"pixel": {"ok": true, "changed": true,
+          "mean_diff": 180.13, "changed_pct": 100.0}
+```
+
+**怎么读它**：
+
+| 你看到 | 含义 |
+|---|---|
+| `effect.changed: true` + `sample.changed: true` | 确实生效了 |
+| `sanitize.dropped` 非空 | ★ **请求的键被丢了**，改参数或换命令 |
+| `effect.changed: true` 但 `sample.changed: false` | 只改了数据，最终呈现没变（可能被关键帧/跟随覆盖） |
+| `pixel.changed: false`（显式开 pixel 时） | ★ **画面没变** —— 这个改动没进渲染 |
+
+> **`follow.set` 的特殊提示**：开跟随但 `sample.changed=false` 时，`msg`
+> 会明确说「本片段的通道都有关键帧，跟随实际未改变画面」。
+> 这不是错误 —— 跟随只在**没有关键帧的通道**上起作用（见 §3.4.1 按通道合并）。
+
+> ⚠ **pixel 层为什么需要「预热」**：Live2D 源的 `frame()` 是有状态的，
+> 每调一次推进内部状态。中间插一次渲染会导致后续帧不同。所以
+> `render_probe` 会连续渲染 2 次取最后一次（settle），把状态推到稳定。
+> 实测不做这一步会得到 mean 4.08 / 6.5% 的**假差异**。
+
 ---
 
 ## 3. 轨道与剪辑
