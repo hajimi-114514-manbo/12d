@@ -42,8 +42,10 @@ Agent 完成一个"镜头调整"通常要调 5~8 条命令：
 理由：Agent 可能先开外层事务，调用子流程时子流程自己又开一层。
 """
 
+import contextlib
 import copy
 import json
+import os
 import threading
 import time
 import uuid
@@ -139,8 +141,16 @@ def idem_put(key, ok, msg, data):
 def begin(wb, label="", expected_revision=None):
     """开一个事务 -> (ok, msg, data)。
 
-    `expected_revision`：调用方读到的版本号。与当前不符则拒绝
-    （两个 Agent 同时改一个工程时，后到的会发现"我拿到的是旧版"）。
+    `expected_revision`：调用方读到的版本号。与当前不符则拒绝。
+
+    ★ P0-1：冲突返回**统一**为 `msg="revision_conflict"`，
+    并带 `reason` / `expected` / `current` / `project_id`。
+
+    为什么改成统一文案：原来这里是「工程已变化（当前 rev=2，你读到的是
+    1）」这种人话。人看着舒服，但 **Agent 需要机器可判的码** ——
+    拿人话去做字符串匹配的 Agent 一定会写错条件。
+
+    人话保留在 `hint` 里，两边都满足。
     """
     with _LOCK:
         cur = revision(wb)
@@ -148,12 +158,18 @@ def begin(wb, label="", expected_revision=None):
             try:
                 exp = int(expected_revision)
             except (TypeError, ValueError):
-                return False, "expected_revision 必须是整数", None
+                return False, "expected_revision 必须是整数", {
+                    "reason": "bad_expected", "current": cur}
             if exp != cur:
-                return False, ("工程已变化（当前 rev=%d，你读到的是 %d）；"
-                               "请重新读取后再改" % (cur, exp)), {
-                    "project_revision": cur,
+                return False, "revision_conflict", {
+                    "reason": "revision_conflict",
                     "expected": exp,
+                    "current": cur,
+                    "project_revision": cur,
+                    "project_id": project_id(wb),
+                    "hint": ("工程已变化（当前 rev=%d，你读到的是 %d）；"
+                             "请重新读取 project.revision 后再改"
+                             % (cur, exp)),
                 }
         proj = getattr(wb, "proj", None)
         if not isinstance(proj, dict):
@@ -367,3 +383,181 @@ def summarize_diff(d):
     if d.get("effects_delta"):
         parts.append("特效 %+d" % d["effects_delta"])
     return "、".join(parts) if parts else "无变化"
+
+
+# ══════════════════════════════════════════════════════════════════
+#  P0-1：工程 revision 一致性 + 原子提交
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 要解决的问题
+#
+#     T0  Agent 读 project.revision = 5
+#     T1  用户拖动 clip（push_history，revision 仍是 5）
+#     T2  Agent 带 expected_revision=5 提交
+#     T3  「成功」—— 但用的是 T0 的整份快照
+#         -> T1 的用户改动被覆盖，无人知晓
+#
+# 不需要第二个 Agent，用户一边看一边改就中招，而且**静默**。
+#
+# ## revision 语义
+#
+#     revision = 该工程自「创建/加载」以来被成功提交的修改次数
+#
+#     I1  单调不减（撤销也不减 —— 撤销是一次修改）
+#     I2  任何让 proj 内容变化并**已生效**的操作完成后，revision 必须 +1
+#     I3  revision 变化后，之前读到的 revision 全部失效
+#     I4  加载/新建工程时重置为 1（0 表示「未知」，不当成有效版本）
+#
+# 为什么是计数器不是内容哈希：Agent 需要知道「我读的东西有没有变」，
+# 不是「内容是否等价」。计数器 O(1)，内容哈希要每次算 400KB JSON。
+# 代价：撤销回同一状态后 revision 变了 -> Agent 会要求重读。
+# 这是**安全侧误报**，可接受。
+
+_PROJ_LOCK = threading.RLock()
+
+# guard 嵌套深度（同线程重入时不必重复置 _proj_locked）
+_GUARD_DEPTH = threading.local()
+
+
+def project_id(wb):
+    """工程身份（用于幂等键隔离，P0-3 用）。
+
+    优先工程目录名，其次工程里的 id 字段，都没有返回 ""。
+    """
+    for attr in ("proj_dir", "proj_path"):
+        p = getattr(wb, attr, None)
+        if p:
+            try:
+                return os.path.basename(str(p).rstrip("\\/")) or ""
+            except Exception:
+                pass
+    proj = getattr(wb, "proj", None)
+    if isinstance(proj, dict):
+        pid = proj.get("id") or proj.get("name")
+        if pid:
+            return str(pid)
+    return ""
+
+
+def reset_revision(wb, value=1):
+    """载入/新建工程时重置版本号（I4）。
+
+    为什么是 1 不是 0：0 表示「未知」，不能被当成有效版本参与比较。
+    """
+    with _PROJ_LOCK:
+        try:
+            wb._proj_rev = int(value)
+        except Exception:
+            return 0
+        return int(value)
+
+
+def revision_info(wb):
+    """读 revision 详情（`project.revision` 命令的返回体）。"""
+    rev = revision(wb)
+    out = {
+        "revision": rev,
+        "project_id": project_id(wb),
+        "dirty": False,
+        "hist_index": -1,
+        "hist_len": 0,
+        "locked": bool(getattr(wb, "_proj_locked", False)),
+    }
+    with contextlib.suppress(Exception):
+        out["dirty"] = bool(wb.project_dirty())
+    with contextlib.suppress(Exception):
+        out["hist_index"] = int(getattr(wb, "_hist_i", -1))
+        out["hist_len"] = len(getattr(wb, "_hist", []) or [])
+    return out
+
+
+def _depth():
+    try:
+        return int(getattr(_GUARD_DEPTH, "n", 0))
+    except Exception:
+        return 0
+
+
+def _set_depth(n):
+    with contextlib.suppress(Exception):
+        _GUARD_DEPTH.n = n
+
+
+def revision_guard(wb, expected_revision=None, mutator=None):
+    """**原子提交**：检查 revision + 执行修改 + 推进，三步不可分。
+
+    参数：
+        expected_revision  调用方读到的版本号；None = 不检查（内部调用）
+        mutator            无参函数，返回 (ok, msg, data)
+
+    返回：
+        (ok, msg, data)
+        冲突时 ok=False，msg="revision_conflict"，
+        data 带 expected / current / project_id，**且 mutator 不会被执行**
+
+    ## 为什么这样就够（单进程 + 主线程模型）
+
+    危险不是多线程竞争，而是：
+      ① 跨请求：Agent 的 check 和 write 是两次独立请求
+      ② 主线程内交错：用户事件插在 check 和 write 之间
+
+    这个函数把三步合成一个块，且块内**禁止 processEvents**
+    （靠 `_proj_locked` 让 push_history 响亮失败），
+    所以「检查时的 revision」一直有效到「写入完成」。
+    """
+    if not callable(mutator):
+        return False, "内部错误：mutator 必须是可调用对象", None
+
+    depth = _depth()
+    with _PROJ_LOCK:
+        cur = revision(wb)
+        if expected_revision is not None:
+            try:
+                exp = int(expected_revision)
+            except (TypeError, ValueError):
+                return False, "expected_revision 必须是整数", {
+                    "reason": "bad_expected", "current": cur}
+            if exp != cur:
+                return False, "revision_conflict", {
+                    "reason": "revision_conflict",
+                    "expected": exp,
+                    "current": cur,
+                    "project_id": project_id(wb),
+                    "hint": "工程已被修改，请重新读取 project.revision 后再试",
+                }
+
+        # 进入临界区：标记锁定（最外层才置，重入不重复）
+        try:
+            if depth == 0:
+                wb._proj_locked = True
+            _set_depth(depth + 1)
+            ok, msg, data = mutator()
+        finally:
+            _set_depth(depth)
+            try:
+                if depth == 0:
+                    wb._proj_locked = False
+            except Exception:
+                pass
+
+        if ok:
+            rev = bump_revision(wb)
+            if isinstance(data, dict):
+                data.setdefault("project_revision", rev)
+            else:
+                data = {"project_revision": rev}
+        return bool(ok), msg, data
+
+
+def note_mutation(wb, label=""):
+    """**记录一次已发生的修改**（用于 push_history 等既有入口）。
+
+    与 revision_guard 的分工：
+      revision_guard  包住「还没发生」的修改（能拒绝）
+      note_mutation   标记「已经发生」的修改（只能记录）
+
+    `push_history` 走这条：它的早退已经保证了「入栈 == 内容变了」，
+    所以入栈后就该推进 revision。
+    """
+    with _PROJ_LOCK:
+        return bump_revision(wb)

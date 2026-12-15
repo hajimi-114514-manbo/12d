@@ -1920,6 +1920,29 @@ def _cmd_edit_status(wb, args):
     return ET.status(wb)
 
 
+def _cmd_project_revision(wb, args):
+    """读工程版本号（Agent 填 expected_revision 用）。
+
+    ## 为什么必须是独立命令
+
+    Agent 要"乐观锁"就必须能读当前版本，否则 `expected_revision`
+    无从填 —— 而 edit.begin 里那个参数一直存在却没人能读到值。
+
+    ## 返回里带 hist_index / hist_len
+
+    这不是给 Agent 用的，是**排查用**：撤销/重做会推进 revision，
+    但 `_hist_i` 会变。两者一起看能区分"真的改了内容"和"只是撤销"。
+    """
+    try:
+        import edit_txn as ET
+    except Exception as e:
+        return False, "事务模块不可用：%s" % e, None
+    info = ET.revision_info(wb)
+    return True, ("当前 project_revision = %d（工程 %r%s）"
+                  % (info.get("revision", 0),
+                     info.get("project_id") or "未命名",
+                     "，有未保存改动" if info.get("dirty") else "")), info
+
 def _cmd_edit_plan(wb, args):
     """edit.plan{steps[]} -> **只读预演**：这些步骤会改什么，不真改工程。
 
@@ -6394,6 +6417,7 @@ _HANDLERS = {
     # v3.11.7：工程语义采样（Agent「理解工程」的核心入口）
     "timeline.sample": _cmd_timeline_sample,
     "project.summary": _cmd_project_summary,
+    "project.revision": _cmd_project_revision,
     "dialogue.inspect": _cmd_dialogue_inspect,
     "clip.inspect": _cmd_clip_inspect,
     # v3.11.9：工程自动体检（六类，导出前统一入口）

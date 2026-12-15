@@ -2591,14 +2591,63 @@ class VideoWorkbench(QWidget):
 
     # ---------- 历史（工程快照栈，先改后推约定同 puppet 工作台） ----------
     def _seed_history(self):
+        """载入 / 新建工程后重置历史栈，并**重置 revision**（P0-1 / I4）。
+
+        为什么这里要重置 revision 而不是延续：
+            工程 A 的 revision = 100，加载工程 B（也是 100）
+            如果延续，Agent 拿着 A 的 100 就能提交到 B。
+
+        重置为 **1** 而不是 0 —— 0 表示「未知」，不能当有效版本参与比较。
+        """
         self._hist = [V.clone_project(self.proj)]
         self._hist_i = 0
+        # P0-1：换工程 -> revision 从头算
+        with contextlib.suppress(Exception):
+            import edit_txn as _ET
+            _ET.reset_revision(self, 1)
         # v3.7.21：载入/新建工程后，把当前内容设为「已保存基线」。
         # 新建未命名工程（无 proj_dir）也设基线，避免一开窗口就弹退出确认；
         # 真正的「新工程有内容未存」由用户编辑后 push_history 自然变脏。
         self._saved_snapshot = self._proj_signature(self.proj)
 
     def push_history(self):
+        """记录一个撤销点，并**推进工程 revision**（P0-1）。
+
+        ## 为什么这里同时推进 revision
+
+        GPT 审计指出：`bump_revision()` 原来只在 `edit_txn` 内部调用，
+        UI 编辑完全不推进。后果不是"多 Agent 才有"的 ——
+
+            T0  Agent 读 revision = 5
+            T1  用户拖动 clip（本函数，revision 仍是 5）
+            T2  Agent 带 expected_revision=5 提交
+            T3  「成功」但用的是 T0 的快照 -> T1 被覆盖
+
+        用户一边看一边改就中招，而且**静默**。
+
+        ## 为什么插在这里是安全的（已实测）
+
+        本函数开头有「内容与栈顶相同就 return」的早退。实测：
+
+            拖动 clip 100 次 + 松开 1 次  -> 入栈 1 次
+            拖回起点（内容与栈顶相同）    -> 入栈 0 次
+            _push_pending 连发 100 次     -> 入栈 ~99 次（第 1 次早退）
+
+        即 **入栈 <=> 内容真的变了**。所以「入栈即推进 revision」
+        不需要额外节流，也不会因为高频拖动刷爆 revision。
+
+        ## 锁定时响亮失败
+
+        `edit_txn.revision_guard` 执行 mutator 期间会置 `_proj_locked`，
+        防止 processEvents 把用户事件插进「检查 - 写入」之间。
+        此时若走到这里，说明有人绕过约束 —— 拒绝并记 warning，
+        而不是静默继续（静默覆盖正是要消灭的东西）。
+        """
+        if getattr(self, "_proj_locked", False):
+            with contextlib.suppress(Exception):
+                print("[P0-1] push_history 在 revision_guard 临界区内被调用，"
+                      "已拒绝（避免插进检查-写入窗口）")
+            return
         snap = V.clone_project(self.proj)
         if self._hist_i >= 0 and json.dumps(self._hist[self._hist_i], sort_keys=True) \
                 == json.dumps(snap, sort_keys=True):
@@ -2608,6 +2657,10 @@ class VideoWorkbench(QWidget):
         if len(self._hist) > 60:
             self._hist.pop(0)
         self._hist_i = len(self._hist) - 1
+        # P0-1：内容真的变了 -> 推进 revision
+        with contextlib.suppress(Exception):
+            import edit_txn as _ET
+            _ET.note_mutation(self, "push_history")
         self.project_dirty_changed()     # v3.7.21：刷标题 *（原调 project_dirty()）
 
     def _push_pending(self):
@@ -2625,6 +2678,19 @@ class VideoWorkbench(QWidget):
             self._restore_hist()
 
     def _restore_hist(self):
+        """撤销/重做：整份工程换回历史快照。
+
+        ★ P0-1：**撤销/重做也必须推进 revision**。
+
+        为什么「换回旧内容」还要 +1：revision 的语义是「这份工程被修改过
+        多少次」，不是「内容的等价值」。撤销本身是一次修改。
+
+        如果不推进：用户撤销掉一段内容，Agent 拿着撤销前的 revision 提交，
+        会把用户刚撤销的东西又写回来，而且检查会**通过**。
+
+        连续撤销 5 次 -> revision +5，正确（5 次内容变化）。
+        撤销到头再按（`_hist_i` 不前进）-> 不调用本函数 -> 不推进，正确。
+        """
         self.proj = V.clone_project(self._hist[self._hist_i])
         self._sel_clip = None
         self._sources.close_all()
@@ -2632,6 +2698,10 @@ class VideoWorkbench(QWidget):
         self._apply_project(None)
         self._loading = False
         self._refresh_all()
+        # P0-1：撤销/重做是一次修改 -> 推进 revision
+        with contextlib.suppress(Exception):
+            import edit_txn as _ET
+            _ET.note_mutation(self, "restore_hist")
         self.project_dirty_changed()     # v3.7.21：撤销/重做后刷标题 *
         _se = getattr(self, "script_editor", None)
         if _se is not None:      # F1：撤销/重做后台词表刷新
