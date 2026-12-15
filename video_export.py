@@ -3206,10 +3206,20 @@ def fit_paste(canvas, img):
                        cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
     x, y = (W - nw) // 2, (H - nh) // 2
     canvas[y:y + nh, x:x + nw] = r
-    if _PROF_ON and _t_all0 is not None:
-        with contextlib.suppress(Exception):
-            _EPF_MOD.record("compose.TOTAL",
-                            (time.perf_counter() - _t_all0) * 1000.0)
+    # ★ 删掉了这里原来的 `_t_all0` 记录。
+    #
+    # 原来写的是：
+    #     if _PROF_ON and _t_all0 is not None:
+    #         _EPF_MOD.record("compose.TOTAL",
+    #                         (time.perf_counter() - _t_all0) * 1000.0)
+    # 但 `_t_all0` 是 `compose_frame()` 的**局部变量**，而 `fit_paste`
+    # 是模块级独立函数，作用域里根本没有这个名字 —— 只要开启 profiling
+    # （`_PROF_ON=True`）就会抛 `NameError: name '_t_all0' is not defined`，
+    # 而这条路径平时不跑，所以一直没暴露。
+    #
+    # 「compose.TOTAL」的计时本来就在 compose_frame 里做（4395 行附近），
+    # 这里再记一次是重复且口径错误（只包住 fit+resize，不是整帧），
+    # 所以直接删掉，而不是补一个虚假的变量。
     return canvas
 
 

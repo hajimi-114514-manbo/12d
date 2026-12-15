@@ -6526,9 +6526,28 @@ def _welcome_gate():
     # 记录），下次启动按「默认开」重新开。
     if RC is not None:
         def _app_schedule(fn):
-            """把 fn 投递回 Qt 主线程（欢迎页阶段没有 wb 可用作 receiver）。"""
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(0, app, fn)
+            """把 fn 投递回 Qt 主线程（欢迎页阶段没有 wb 可用作 receiver）。
+
+            ⚠ 这里**不能写 `app`** —— `_welcome_gate()` 不收 app 参数，
+            那个名字在本作用域里不存在。第一版写成
+            `QTimer.singleShot(0, app, fn)`，于是每次 `app.open_project`
+            都抛 `NameError: name 'app' is not defined`，而且被
+            `contextlib.suppress` 之外的外层吞成一句「命令失败」。
+
+            正确做法：`QTimer.singleShot(0, fn)` 就够 —— 调用方
+            （HTTP 线程）不是主线程，Qt 会用**当前线程的事件循环**；
+            但 without-receiver 的形式会绑到「调用线程」，而 HTTP 线程
+            没有事件循环，定时器永不触发。
+
+            所以必须拿到「主线程的 QObject」当 receiver：
+            这里用 `QCoreApplication.instance()`，它永远存活在创建它的
+            线程（=主线程）。比传 app 更稳，也不依赖参数。
+            """
+            from PySide6.QtCore import QCoreApplication, QTimer
+            inst = QCoreApplication.instance()
+            if inst is None:
+                raise RuntimeError("没有 QCoreApplication，无法调度到主线程")
+            QTimer.singleShot(0, inst, fn)
 
         def _app_open_project(d):
             """app.open_project 的真正实现：在欢迎页打开工程并切窗。"""
@@ -6831,7 +6850,11 @@ def run_app():
                     _show_maximized(_win)
                     # 工作台要在主线程起联动服务后才有命令通道
                     with contextlib.suppress(Exception):
-                        _rc_start(_win._wb)
+                        # ⚠ 原来是 `_rc_start(_win._wb)` —— 那个名字不存在，
+                        # 会抛 NameError 并被 suppress 吞掉，于是「自动打开
+                        # 工程」这条路径上联动服务永远起不来（静默失效）。
+                        # 正确入口是 `RC.start(wb)`（幂等）。
+                        RC.start(_win._wb)
                     sys.exit(app.exec())
         except SystemExit:
             raise

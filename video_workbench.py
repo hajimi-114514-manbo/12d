@@ -4210,10 +4210,16 @@ class VideoWorkbench(QWidget):
         if not isinstance(effs, list) or not effs:
             return
         n = len(effs)
-        box = MessageBox("清空所有特效",
-                         "确定删除当前幕的全部 %d 条特效指令吗？\n"
-                         "（可用撤销恢复）" % n, self)
-        if not box.exec():
+        # ⚠ 原来写 `MessageBox(...)` —— 那个类既没 import 也没定义，
+        # 是 qfluentwidgets 里没有、本项目也没封装的空名字，调用必抛
+        # `NameError: name 'MessageBox' is not defined`。
+        # 本文件其他地方（如 5495 行）一律用 `QMessageBox`，这里统一。
+        if QMessageBox.question(
+                self, "清空所有特效",
+                "确定删除当前幕的全部 %d 条特效指令吗？\n"
+                "（可用撤销恢复）" % n,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
             return
         effs.clear()
         self.push_history()
@@ -4233,10 +4239,13 @@ class VideoWorkbench(QWidget):
         if not hits:
             return
         n = len(hits)
-        box = MessageBox("清空所有滤镜",
-                         "确定删除 %d 个片段上的滤镜吗？\n"
-                         "（可用撤销恢复）" % n, self)
-        if not box.exec():
+        # 同 `_clear_effects`：`MessageBox` 不存在，统一用 QMessageBox
+        if QMessageBox.question(
+                self, "清空所有滤镜",
+                "确定删除 %d 个片段上的滤镜吗？\n"
+                "（可用撤销恢复）" % n,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
             return
         for c in hits:
             c.pop("filter", None)

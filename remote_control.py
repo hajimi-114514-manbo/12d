@@ -3954,9 +3954,15 @@ def set_app_hook(schedule=None, welcome=None, open_project=None,
 def _schedule_app(fn):
     """把 fn 投递回主线程（欢迎页模式）。
 
-    优先用主程序注入的 schedule；没有就退化成 `QTimer.singleShot(0, fn)`
-    （**不带 receiver** —— 那种形式会把定时器绑到调用方线程，而 HTTP 线程
-    没有事件循环，永远不会触发。所以这里明确用带 application 的形式）。
+    优先用主程序注入的 schedule；没有就自己用 QCoreApplication 当 receiver。
+
+    ⚠ **必须带 receiver**：`QTimer.singleShot(0, fn)`（不带 receiver）
+    会把定时器绑到**调用方线程**，而调用方是 HTTP 线程 —— 它没有事件
+    循环，定时器永远不触发，命令就一直是「超时」。
+
+    ⚠ **不要用 `app` 这个名字**：本模块里没有 `app` 变量，写了就是
+    `NameError`（`l2d_rig_qt._welcome_gate` 里踩过一次）。
+    用 `QCoreApplication.instance()`：它永远存活在创建它的线程（主线程）。
     """
     hk = _APP_HOOK or {}
     sched = hk.get("schedule")
@@ -3964,10 +3970,10 @@ def _schedule_app(fn):
         sched(fn)
         return
     from PySide6.QtCore import QCoreApplication, QTimer
-    app = QCoreApplication.instance()
-    if app is None:
-        raise RuntimeError("没有 QApplication，无法调度到主线程")
-    QTimer.singleShot(0, app, fn)
+    inst = QCoreApplication.instance()
+    if inst is None:
+        raise RuntimeError("没有 QCoreApplication，无法调度到主线程")
+    QTimer.singleShot(0, inst, fn)
 
 
 def run_welcome_command(cmd, args):
