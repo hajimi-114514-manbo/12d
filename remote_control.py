@@ -3845,6 +3845,8 @@ def _cmd_assets_check(wb, args):
 def _cmd_camera_apply(wb, args):
     """应用一段多段运镜（写 proj["effects"] 的 setTempAnimation）。
 
+    ★ v3.11.18：支持缓动（速度曲线）—— 原来运镜在成片里是**匀速**的。
+
     args:
       preset: 模板名（缓慢推进/缓慢拉远/向左取景/…/恢复全部运镜）
       keyframes: 直接给关键帧数组（优先于 preset），形如
@@ -3852,7 +3854,26 @@ def _cmd_camera_apply(wb, args):
                   {"duration":800,"scale":{"x":1.15,"y":1.15}}]
       target: "bg-main"（背景/整个舞台）| "fig-center"（立绘）| "both"
       t: 生效时刻（秒），默认当前播放头
+      ease: 缓动曲线名（v3.11.18）
+            固定曲线：linear / easeIn / easeOut / easeInOut /
+                      backOut / bounceOut / elasticOut / …
+            自定义：  "bezier(0.4,0,0.2,1)"（CSS 语法，可过冲）
+      ease_all: true = 所有段同一曲线（默认 true）
+      index: 只给第几段设缓动（配 ease 用，与 ease_all 互斥）
+
     返回 data 里带上生成的指令，便于 AI 校验。
+
+    ## 为什么以前是匀速（一个被注释误导的 bug）
+
+    `camera_path.sample_at` 的旧注释写着：
+    「引擎 setTempAnimation 的 ease 由引擎负责，这里的采样只用于
+      编辑器预览与校验，不需要实现缓动曲线」。
+
+    **但视频导出没有引擎** —— `video_export.camera_at()` 直接调那个
+    函数。所以成片里的运镜从头到尾都是线性插值。
+
+    这条注释"看起来对"（WebGAL 引擎确实有 ease），但它假设了「本函数
+    只服务预览」。一旦导出也走这条路，假设就破了。
     """
     import camera_path as CP
     import video_model as V  # noqa: F401
@@ -3865,6 +3886,44 @@ def _cmd_camera_apply(wb, args):
 
     kfs = args.get("keyframes")
     preset = str(args.get("preset") or "")
+    # ★ v3.11.18：缓动（速度曲线）
+    #
+    # 之前运镜是**匀速**的 —— 原因在 camera_path.sample_at 的旧注释：
+    # 「引擎 setTempAnimation 的 ease 由引擎负责」，但**视频导出没有引擎**，
+    # 导出端直接调那个函数，所以成片里运镜一直是线性。
+    # 现在 sample_at 认 ease，这里把 ease 写进每一帧。
+    ease = args.get("ease")
+    ease_all = args.get("ease_all")     # true = 所有段同一曲线
+    if ease is not None:
+        try:
+            import easing as EZ
+        except Exception:
+            return False, "easing 模块不可用", None
+        if not EZ.is_valid(ease):
+            return False, ("未知缓动 %r。可用固定曲线: %s；或自定义 "
+                           "bezier(x1,y1,x2,y2)"
+                           % (ease, ", ".join(EZ.EASES.keys()))), None
+        ease = EZ.norm(ease)
+
+    def _with_ease(arr):
+        """把 ease 写进关键帧（起点帧携带该段曲线）。"""
+        if not ease:
+            return arr
+        out = [dict(k) for k in arr]
+        # 最后一帧后面没有段，不需要 ease
+        for k in out[:-1]:
+            k["ease"] = ease
+        if not ease_all and len(out) > 2 and args.get("index") is not None:
+            # 只改指定段
+            try:
+                i = int(args.get("index"))
+            except (TypeError, ValueError):
+                i = -1
+            for j, k in enumerate(out[:-1]):
+                if j != i:
+                    k.pop("ease", None)
+        return out
+
     paths = []
     # target 归一：both=两层都写；bg-main/fig-center 只写那一层
     if target in ("both", "", None): want_layers = ("stage", "fig")
@@ -3878,6 +3937,8 @@ def _cmd_camera_apply(wb, args):
         if not use:
             return False, "找不到模板: %s（可用：%s）" % (
                 preset, ", ".join(CP.TEMPLATE_NAMES)), None
+        # ★ 缓动在这里注入（在 total_ms 判断之前，保持一致）
+        use = _with_ease(use)
         if CP.total_ms(use) <= 0 and preset != "恢复全部运镜": continue
         paths.append({"level": layer, "target": tgt,
                       "cmd": CP.build_cmd(use, target=tgt),
@@ -3894,11 +3955,14 @@ def _cmd_camera_apply(wb, args):
     wb.push_history()
     wb._after_edit()
     QApplication.processEvents()
-    return True, "已应用运镜：%s（%.2fs，%d 条路径）" % (
-        preset or "自定义关键帧", t, len(paths)), {
-            "t": t, "paths": [{"level": p["level"], "target": p["target"],
-                               "cmd": p["cmd"], "total_ms": p["total_ms"]}
-                              for p in paths]}
+    return True, "已应用运镜：%s（%.2fs，%d 条路径）%s" % (
+        preset or "自定义关键帧", t, len(paths),
+        ("，缓动 %s" % ease) if ease else ""), {
+            "t": t, "ease": ease or None,
+            "paths": [{"level": p["level"], "target": p["target"],
+                       "cmd": p["cmd"], "total_ms": p["total_ms"],
+                       "keyframes": p["keyframes"]}
+                      for p in paths]}
 
 
 def _cmd_light_apply(wb, args):

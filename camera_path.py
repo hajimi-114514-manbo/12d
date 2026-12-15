@@ -56,7 +56,13 @@ def _num(v, d=0.0):
 
 
 def _clean_kf(kf):
-    """把单个关键帧归一成 {duration, <channel>: <值>}；脏通道丢弃。"""
+    """把单个关键帧归一成 {duration, <channel>: <值>}；脏通道丢弃。
+
+    ★ v3.11.18：额外保留 `ease`（速度曲线），并规范化成标准写法
+    （`bezier(0.40,0,.2,1)` -> `bezier(0.4,0,0.2,1)`）。
+    非法/不认识的 ease **直接删掉**（回到线性），而不是留着让
+    sample_at 静默退化 —— 那会变成「设了缓动但不生效」。
+    """
     if not isinstance(kf, dict): return None
     out = {"duration": max(0.0, _num(kf.get("duration"), 0.0))}
     for ch in CHANNELS:
@@ -74,6 +80,15 @@ def _clean_kf(kf):
                 out["position"] = {"x": _num(raw.get("x"), 0.0),
                                    "y": _num(raw.get("y"), 0.0)}
         else: out[ch] = _num(raw, DEFAULTS[ch])
+    # ★ ease：只保留认识的写法，并规范化
+    if "ease" in kf:
+        _raw = kf.get("ease")
+        try:
+            import easing as _EZ
+            if _raw and _EZ.is_valid(_raw):
+                out["ease"] = _EZ.norm(_raw)
+        except Exception:
+            pass          # easing 不可用就当没有 ease（线性）
     return out
 
 
@@ -124,8 +139,25 @@ def sample_at(keyframes, ms):
     """在相对起点 ms 毫秒处采样，返回 {channel: value}（已插值）。
 
     超出总时长时**保持末帧**（引擎行为：结束后停在终点，不回弹）。
-    线性插值——引擎 setTempAnimation 的 ease 由引擎负责，这里的采样只
-    用于编辑器预览与校验，不需要实现缓动曲线。
+
+    ## ★ v3.11.18：支持缓动（ease）
+
+    **旧注释是错的**：原来这里写着「引擎 setTempAnimation 的 ease 由引擎
+    负责，本函数只用于编辑器预览与校验，不需要实现缓动」。
+
+    但**视频导出没有引擎** —— `video_export.camera_at()` 直接调本函数，
+    所以成片里的运镜一直是**匀速**的。引擎那边有没有缓动不重要，
+    我们的导出链自己必须实现。
+
+    `ease` 挂在**起点帧**（kfs[idx]）上，与 layout 关键帧同一口径：
+
+        {"duration": 0,   "scale": {...}, "ease": "easeInOut"}
+        {"duration": 800, "scale": {...}}
+
+    缺省 = linear = 现有行为**逐像素不变**（老工程没有这个字段）。
+
+    ⚠ 过冲类（backOut/elasticOut）会返回 >1 的进度 —— **不夹紧**，
+    否则「惯性」消失（与 layout 缓动同一个坑）。
     """
     kfs = normalize_keys(keyframes)
     times = keyframe_times(keyframes)
@@ -141,6 +173,16 @@ def sample_at(keyframes, ms):
     seg_dur = seg_end - seg_start
     p = 1.0 if seg_dur <= 1e-9 else max(0.0, min(1.0, (m - seg_start) / seg_dur))
 
+    # ★ 缓动：从起点帧取 ease，缺省线性
+    _pe = p
+    try:
+        _ease = kfs[idx].get("ease") if idx < len(kfs) else None
+        if _ease:
+            import easing as _EZ
+            _pe = _EZ.evaluate(_ease, p)
+    except Exception:
+        _pe = p
+
     nxt = min(idx + 1, len(kfs) - 1)
     out = {}
     for ch in CHANNELS:
@@ -150,16 +192,17 @@ def sample_at(keyframes, ms):
             a = a if isinstance(a, dict) else DEFAULTS[ch]
             b = b if isinstance(b, dict) else DEFAULTS[ch]
             out[ch] = {
-                "x": a.get("x", DEFAULTS[ch]["x"]) * (1 - p)
-                     + b.get("x", DEFAULTS[ch]["x"]) * p,
-                "y": a.get("y", DEFAULTS[ch]["y"]) * (1 - p)
-                     + b.get("y", DEFAULTS[ch]["y"]) * p,
+                "x": a.get("x", DEFAULTS[ch]["x"]) * (1 - _pe)
+                     + b.get("x", DEFAULTS[ch]["x"]) * _pe,
+                "y": a.get("y", DEFAULTS[ch]["y"]) * (1 - _pe)
+                     + b.get("y", DEFAULTS[ch]["y"]) * _pe,
             }
         else:
             av = _num(a, DEFAULTS[ch])
             bv = _num(b, DEFAULTS[ch])
-            out[ch] = av * (1 - p) + bv * p
-    out["_p"] = p
+            out[ch] = av * (1 - _pe) + bv * _pe
+    out["_p"] = p          # 线性进度（诊断用，保留原义）
+    out["_pe"] = _pe       # ★ 缓动后进度（可 >1，过冲类）
     out["_seg"] = idx
     return out
 
