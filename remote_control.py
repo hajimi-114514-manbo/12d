@@ -2122,6 +2122,16 @@ def _cmd_voice_map(wb, args):
     who_filter = str(args.get("who") or "").strip()
     ref = str(args.get("ref") or "").strip()
     dry = bool(args.get("dry_run"))
+    # ★ v3.11.22：参考音频语种
+    #
+    # 不指定时**按该角色台词的语种自动判**（有假名 -> ja，否则 zh）。
+    # 为什么必须做：`pick_ref` 的排序是 `(lang, name)`，`"ja" < "zh"`，
+    # 所以它**永远返回日文**参考音频。中文台词用日文参考合成会带日式口音。
+    #
+    # 显式传 lang 则全程按它（不自动判）。
+    lang_arg = str(args.get("lang") or "").strip().lower() or None
+    if lang_arg and lang_arg not in ("ja", "zh"):
+        return False, ("lang 只能是 ja / zh（收到 %r）" % lang_arg), None
 
     # 收集角色
     whos = []
@@ -2187,6 +2197,20 @@ def _cmd_voice_map(wb, args):
 
     for w in whos:
         resolved, how = _resolve_role(w)
+        # 该角色的台词语种（多句取第一条能判出来的）
+        want_lang = lang_arg
+        if not want_lang:
+            with contextlib.suppress(Exception):
+                import voice_refs as _VR
+                for d in dlg:
+                    if not isinstance(d, dict):
+                        continue
+                    if str(d.get("who") or "").strip() != w:
+                        continue
+                    _l = _VR.detect_text_lang(d.get("text"))
+                    if _l:
+                        want_lang = _l
+                        break
         try:
             if ref:
                 # 显式指定：校验它能配出 prompt_text
@@ -2212,7 +2236,7 @@ def _cmd_voice_map(wb, args):
                 # 自动挑：pick_ref(role) 返回路径或 ''；用解析后的全名
                 picked = ""
                 with contextlib.suppress(Exception):
-                    picked = VR.pick_ref(resolved) or ""
+                    picked = VR.pick_ref(resolved, lang=want_lang) or ""
                 if not picked:
                     # 退一步：看该角色已选的是什么
                     sel = ""
@@ -2245,10 +2269,20 @@ def _cmd_voice_map(wb, args):
                     continue
                 if not dry:
                     VR.select_ref(resolved, picked)
+                _used_lang = ""
+                with contextlib.suppress(Exception):
+                    _used_lang = VR.lang_of_path(picked) or ""
+                _note = how or "自动挑选"
+                if want_lang and _used_lang and \
+                        _used_lang.lower() != want_lang.lower():
+                    _note += "（★ 该角色没有 %s 参考音频，已回退 %s）" % (
+                        want_lang, _used_lang)
                 mapped.append({"who": w, "ref": os.path.basename(picked),
                                "prompt_ok": True,
                                "lib_role": resolved,
-                               "note": how or "自动挑选"})
+                               "lang": _used_lang,
+                               "want_lang": want_lang,
+                               "note": _note})
         except Exception as e:
             skipped.append({"who": w, "why": "异常: %r" % (e,)})
 
@@ -2320,9 +2354,17 @@ def _cmd_voice_synth(wb, args):
     timeout = max(10.0, min(600.0, timeout))
 
     act = getattr(wb, "_cur_aid", None) or "a0"
+    # ★ v3.11.22：参考音频语种
+    # 不指定时按**这句台词**自动判（中文台词用中文参考，避免日式口音）
+    _ref_lang = str(args.get("lang") or "").strip().lower() or None
+    if _ref_lang is None:
+        with contextlib.suppress(Exception):
+            import voice_refs as _VR2
+            _ref_lang = _VR2.detect_text_lang(text) or None
     t0 = time.time()
     try:
-        ok, msg, info = VS.synth_line(proj_dir, act, idx, who, text)
+        ok, msg, info = VS.synth_line(proj_dir, act, idx, who, text,
+                                      ref_lang=_ref_lang)
     except Exception as e:
         return False, "合成异常: %s: %s" % (type(e).__name__, e), {
             "index": idx, "probe": probe}
@@ -2362,6 +2404,7 @@ def _cmd_voice_synth(wb, args):
         "index": idx,
         "who": who,
         "text": text[:200],
+        "ref_lang": _ref_lang,
         "voice": {"path": path, "dur": dur,
                   "file": os.path.basename(path)},
         "elapsed_sec": elapsed,
@@ -2469,15 +2512,23 @@ def _cmd_voice_batch(wb, args):
         return False, msg_svc, {"total": len(dlg), "planned": len(plan)}
 
     act = getattr(wb, "_cur_aid", None) or "a0"
+    _lang_force = str(args.get("lang") or "").strip().lower() or None
     t_all = time.time()
     done, failed, items = 0, 0, []
     for i in plan:
         d = dlg[i]
         w = str(d.get("who") or "").strip()
         txt = str(d.get("text") or "").strip()
+        # 每句**各自**判语种（一句话可能是中文、下一句日文）
+        _rl = _lang_force
+        if _rl is None:
+            with contextlib.suppress(Exception):
+                import voice_refs as _VR3
+                _rl = _VR3.detect_text_lang(txt) or None
         t0 = time.time()
         try:
-            ok, msg, info = VS.synth_line(proj_dir, act, i, w, txt)
+            ok, msg, info = VS.synth_line(proj_dir, act, i, w, txt,
+                                         ref_lang=_rl)
         except Exception as e:
             ok, msg, info = False, "异常: %s: %s" % (type(e).__name__, e), None
         el = round(time.time() - t0, 2)

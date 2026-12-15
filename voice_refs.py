@@ -759,7 +759,7 @@ def _dedup(raws):
     return kept
 
 
-def _raw_sorted(role, root=None):
+def _raw_sorted(role, root=None, lang=None):
     """该角色的候选，按 refs_for 的输出顺序排好（只读目录，不读文件头）。
 
     为什么这样排序能等价于 `refs_for(...)[0]`：
@@ -767,16 +767,67 @@ def _raw_sorted(role, root=None):
     (lang, name) 相同的条目保持插入顺序 —— 而 `_dedup` 也正是保留
     插入顺序里的第一个，所以「去重后再排序」与「排序后再取第一个」
     必然一致，与旧实现逐字节相同。
+
+    ## v3.11.22：`lang` 可选过滤
+
+    `lang=None`（默认）-> 行为与旧版**完全一致**（ja 优先，因为 "ja" < "zh"）。
+    `lang="zh"` / `"ja"` -> **只在该语种里挑**。
+
+    为什么需要：原排序让 `pick_ref("千早爱音")` 永远返回日文参考音频
+    （她有 ja 521 段、zh 5 段），于是**中文台词会用日文参考合成**，
+    带日式口音。不是崩溃，是效果不对 —— 这类最难发现。
+
+    ⚠ 但不能改默认排序：改了会让所有已有工程选中的文件变，
+    属于静默行为变更。所以做成**可选参数**，由调用方按台词语种显式指定。
     """
     raws = _dedup(list(_iter_raw(role, root)))
     raws.sort(key=lambda r: (r[0], r[1]))
+    if lang:
+        want = str(lang).strip().lower()
+        hit = [r for r in raws if str(r[0]).lower() == want]
+        if hit:
+            return hit
+        # 该语种没有 -> **回退到全部**（调用方用 _pick_lang_of 判断是否降级）
+        return raws
     return raws
 
 
-def _first_raw_path(role, root=None):
+def _first_raw_path(role, root=None, lang=None):
     """该角色「第一段」的路径（pick_ref 的兜底分支）。"""
-    raws = _raw_sorted(role, root)
+    raws = _raw_sorted(role, root, lang)
     return raws[0][2] if raws else ""
+
+
+def lang_of_path_safe(path):
+    """某路径的语种（读不出来返回 ""）。"""
+    try:
+        return lang_of_path(path) or ""
+    except Exception:
+        return ""
+
+
+def detect_text_lang(text):
+    """粗判台词语种 -> "ja" / "zh" / ""（判不出）。
+
+    只看有没有假名 —— 有假名一定是日文；没有假名且有汉字/中文标点 -> zh。
+    英文/数字夹杂不影响（默认 zh 更安全，因为工程里中文台词更常见）。
+
+    为什么不用 langdetect 之类：本机没装，且这里只需要二分。
+    """
+    t = str(text or "")
+    if not t:
+        return ""
+    # 平假名 U+3040-309F / 片假名 U+30A0-30FF
+    for ch in t:
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF:
+            return "ja"
+    # 中文标点或汉字
+    for ch in t:
+        o = ord(ch)
+        if (0x4E00 <= o <= 0x9FFF or ch in "，。！？、；：“”‘’（）"):
+            return "zh"
+    return ""
 
 
 def _find_raw_path(role, name, root=None):
@@ -1011,7 +1062,7 @@ def selections(root=None):
     return dict(_load_selection(root))
 
 
-def pick_ref(role, name="", root=None):
+def pick_ref(role, name="", root=None, lang=None):
     """给某个角色挑一段参考音频（合成时用）。
 
     顺序：
@@ -1044,8 +1095,32 @@ def pick_ref(role, name="", root=None):
     if sel:
         p = _find_raw_path(role, sel, root)
         if p:
-            return p
-    return _first_raw_path(role, root)
+            # ★ v3.11.22：显式要了 lang 但「已选」的语种不符 -> 不走已选，
+            # 因为没有比「语种对了」更重要的理由（日文参考配中文台词
+            # 会带口音，比"每次换一段"更糟）。
+            if not lang or (lang_of_path_safe(p) or "").lower() == \
+                    str(lang).strip().lower():
+                return p
+    return _first_raw_path(role, root, lang)
+
+
+def pick_ref_ex(role, name="", root=None, lang=None):
+    """同 pick_ref，但**告诉你实际用了什么语种 / 有没有降级**。
+
+    返回 (path, used_lang, note)：
+      note == ""        正常（用的就是你要的语种，或没指定）
+      note == "no_lang" 该角色没有这个语种的参考音频，已回退
+    """
+    want = str(lang or "").strip().lower()
+    p = pick_ref(role, name, root, lang)
+    if not p:
+        return "", "", "empty"
+    used = lang_of_path_safe(p).lower()
+    if not want:
+        return p, used, ""
+    if used == want:
+        return p, used, ""
+    return p, used, "no_lang"
 
 
 def warm_cache(root=None):

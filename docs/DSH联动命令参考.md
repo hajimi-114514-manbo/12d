@@ -1060,6 +1060,95 @@ pick_ref("千早爱音") -> 有 8722 段可用
 {"cmd":"project.validate","args":{"cats":"音频"}}
 ```
 
+### 参考音频语种（v3.11.22）
+
+#### 修掉的一个静默错误
+
+`voice_refs` 的候选排序是 `(lang, name)`，而字符串排序里 **`"ja" < "zh"`**，
+所以：
+
+```
+pick_ref("千早爱音")  ->  永远返回**日文**参考音频
+（她有 ja 521 段、zh 5 段）
+```
+
+后果：**中文台词会用日文参考音频合成**，带日式口音。
+不崩溃、不报错，只是效果不对 —— 这类最难发现。
+
+> 这条是子代理做性能优化时顺手查出来的，不是这次引入的。
+> 我没直接改排序，因为改了会让所有已有工程选中的文件变（静默行为变更）。
+
+#### 修法：可选 `lang`，默认行为不变
+
+| 用法 | 行为 |
+|---|---|
+| `pick_ref(role)` | **与旧版完全一致**（ja 优先） |
+| `pick_ref(role, lang="zh")` | 只在该语种里挑 |
+| 该语种没有 | **回退到全部**，并用 `pick_ref_ex` 的 `note="no_lang"` 说明 |
+
+`voice_refs` 新增两个函数：
+
+```python
+pick_ref_ex(role, name="", root=None, lang=None)
+#   -> (path, used_lang, note)
+#      note == ""        正常
+#      note == "no_lang" 该角色没这个语种，已回退
+
+detect_text_lang(text)
+#   -> "ja" / "zh" / ""
+#      有假名 -> ja；有汉字或中文标点 -> zh；其余 ""
+```
+
+#### `voice.map`：按**该角色台词**的语种自动选
+
+```jsonc
+// 自动（推荐）：中文台词自动配中文参考
+{"cmd":"voice.map","args":{"dry_run":true}}
+// -> {"mapped":[{"who":"爱音","lang":"zh","want_lang":"zh",
+//                "note":"部分匹配"}]}
+
+// 显式覆盖
+{"cmd":"voice.map","args":{"dry_run":true,"lang":"ja"}}
+
+// 非法值
+{"cmd":"voice.map","args":{"lang":"fr"}}
+// -> {"ok": false, "msg": "lang 只能是 ja / zh（收到 'fr'）"}
+```
+
+**回退时不静默** —— `note` 会写明：
+
+```
+羽泽鸫  lang="ja"  note="精确匹配（★ 该角色没有 zh 参考音频，已回退 ja）"
+```
+
+#### `voice.synth` / `voice.batch`：逐句自动判
+
+```jsonc
+// 不传 lang -> 按这句台词自动判（中文台词用中文参考）
+{"cmd":"voice.synth","args":{"index":0}}
+
+// 强制
+{"cmd":"voice.synth","args":{"index":0,"lang":"ja"}}
+```
+
+`voice.batch` 是**每句各自判**——一次批量里可能有中文也有日文台词。
+
+`voice.synth` 回包带 `ref_lang` 说明实际用了什么：
+
+```jsonc
+{"index": 0, "who": "爱音", "text": "那就停一下…",
+ "ref_lang": "zh", "voice": {"file": "…", "dur": 3.21}}
+```
+
+#### 实测
+
+```
+中文台词 → 爱音 lang='zh'   灯 lang='zh'     ← 修前永远是 ja
+日文台词 → 爱音 lang='ja'
+羽泽鸫（只有 ja）+ 中文台词 → 回退 ja，note 明确说明
+pick_ref(lang='zh') 耗时 0.004s（性能没退化）
+```
+
 ---
 
 ## 2.10 运动缓动（速度曲线，v3.11.16）

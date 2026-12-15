@@ -100,7 +100,7 @@ def voice_file(proj_dir, act, index, who):
 
 def synth_line(proj_dir, act, index, who, text, host=None, port=None,
                timeout=300.0, text_lang=None, prompt_lang=None,
-               ref_role=None, ref_name="", prompt_text=None):
+               ref_role=None, ref_name="", ref_lang=None, prompt_text=None):
     """合成一句话，落盘到工程 vocal/。返回 (ok, msg, info)。
 
     info = {"path": 相对工程目录的路径, "dur": 实测时长, "file": 绝对路径}
@@ -133,7 +133,8 @@ def synth_line(proj_dir, act, index, who, text, host=None, port=None,
 
     # 参考音频：按**角色**从参考音频库里挑一段（voice_refs）。
     # 为什么不能一律用引擎的 ref.wav —— 那是别的角色的声音，拿它克隆会串音色。
-    ref, ref_note = _pick_ref_for(role=ref_role, name=ref_name)
+    ref, ref_note = _pick_ref_for(role=ref_role, name=ref_name,
+                                      ref_lang=ref_lang)
     # 参考音频的语种（决定 prompt_lang，与 text_lang 是两回事）
     ref_lang = ""
     if ref:
@@ -226,7 +227,7 @@ def _wav_duration(raw):
         return 0.0
 
 
-def _pick_ref_for(role=None, name=""):
+def _pick_ref_for(role=None, name="", ref_lang=None):
     """给某个角色挑一段参考音频。返回 (路径, 提示语)。
 
     顺序：
@@ -239,7 +240,9 @@ def _pick_ref_for(role=None, name=""):
     try:
         import voice_refs as VR
         if role:
-            p = VR.pick_ref(role, name)
+            # ★ v3.11.22：把 ref_lang 传下去。默认 None 时
+            # 行为与旧版完全一致（pick_ref 的选择逻辑没动）。
+            p = VR.pick_ref(role, name, lang=ref_lang)
             if p:
                 return p, ""
             fb = VR.fallback_ref()
@@ -337,7 +340,8 @@ def play(path):
 
 def stop_play():
     """停止试听（幂等）。"""
-    global _PLAYER
+    # 只读 _PLAYER，不需要 global（声明了反而被 pyflakes 报
+    # "name is never assigned in scope"）。赋值的地方是 play()。
     try:
         if _PLAYER is not None:
             _PLAYER.stop()
