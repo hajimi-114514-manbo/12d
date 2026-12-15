@@ -1596,7 +1596,11 @@ def _fx_num(v, d=0.0):
 
 def _fx_glitch(rgb, ctx):
     """glitchFilm：随机行块水平错位（按帧种子确定性）。"""
-    rng = np.random.default_rng(ctx["seed"] ^ 0x5EED)
+    # ★ v3.11.21：ctx 可能没有 seed（某些调用方只给 t）。
+    # 缺了就退化成「每次不同」而不是抛 KeyError ——
+    # 随机效果本来就不需要逐帧可复现，崩溃才是真问题。
+    _sd = ctx.get("seed")
+    rng = np.random.default_rng((int(_sd) if _sd is not None else 0) ^ 0x5EED)
     h = rgb.shape[0]
     for _ in range(6):
         y = int(rng.integers(0, max(1, h - 16)))
@@ -1614,7 +1618,8 @@ def _fx_rgb_shift(rgb, ctx):
 
 
 def _fx_noise(rgb, ns, ctx):
-    rng = np.random.default_rng(ctx["seed"] ^ 0xC0FFEE)
+    _sd = ctx.get("seed")
+    rng = np.random.default_rng((int(_sd) if _sd is not None else 0) ^ 0xC0FFEE)
     rgb[:] += rng.normal(0.0, 30.0 * ns, rgb.shape).astype(np.float32)
 
 

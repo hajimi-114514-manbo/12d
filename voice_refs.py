@@ -45,13 +45,28 @@ GPT-SoVITS 是**克隆式** TTS：音色权重（ckpt+pth）决定「像谁」�
     selection_of(role)           -> str  该角色已选的文件名
     selections()                 -> dict 全部已选
     stats()                      -> 统计
+    warm_cache()                 -> 预热元数据缓存（UI 可放后台线程）
+
+性能说明（v3.11.16）
+--------------------
+参考音频 99.7% 是 flac（8707/8722，2.38 GB）。旧实现三个坑：
+  1. 每个文件 fork 一次 `ffmpeg -i` 读时长（26 ms/次 -> 全库 227 s）；
+  2. 每个文件算一遍 sha256 做去重（全库读满 2.38 GB）；
+  3. 没有缓存，pick_ref/stats 每次调用都全扫。
+现在：flac 头原生解析（STREAMINFO）、去重只在同名相撞时才算 hash、
+目录项用 scandir 取 size/mtime、元数据落盘 <voice>/.refs_cache.json
+（按 size+mtime 失效）。实测：pick_ref 39.56 s -> 0.002~0.02 s，
+stats 452.73 s -> 冷建库秒级、之后 < 0.5 s。
 """
 import contextlib
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
+import threading
+import time
 
 import voice_paths as VP
 
@@ -293,13 +308,14 @@ def _wav_info(path):
                 if cid == b"fmt ":
                     body = f.read(csz)
                     if len(body) >= 16:
-                        tag, ch, sr, br, ba, bits = \
-                            int.from_bytes(body[0:2], "little"), \
-                            int.from_bytes(body[2:4], "little"), \
-                            int.from_bytes(body[4:8], "little"), \
-                            int.from_bytes(body[8:12], "little"), \
-                            int.from_bytes(body[12:14], "little"), \
-                            int.from_bytes(body[14:16], "little")
+                        # 逐字段解，**跳过** br(8:12 byte rate) 与
+                        # ba(12:14 block align) —— 它们由 ch/sr/bits 可推导，
+                        # 用不上。原写法一次解 6 个元组，其中两个从没被使用
+                        # （pyflakes 报 unused）。
+                        tag = int.from_bytes(body[0:2], "little")
+                        ch = int.from_bytes(body[2:4], "little")
+                        sr = int.from_bytes(body[4:8], "little")
+                        bits = int.from_bytes(body[14:16], "little")
                         # WAVE_FORMAT_EXTENSIBLE: 真实格式在 SubFormat 前两字节
                         if tag == 0xFFFE and len(body) >= 26:
                             tag = int.from_bytes(body[24:26], "little")
@@ -319,27 +335,68 @@ def _wav_info(path):
         return None
 
 
-def _audio_info(path):
-    """任意支持的音频 -> {dur, sr, ch, bits}；读不出 None。
+def _flac_info(path):
+    """原生解析 FLAC 的 STREAMINFO -> {dur,sr,ch,bits,tag}；读不出返回 None。
 
-    v3.8.3：wav 走 `_wav_info`（自己解 RIFF，快且不依赖外部进程）；
-    其它格式（flac/mp3/ogg…）用 **ffmpeg 读**。
+    为什么不用 ffmpeg（v3.11.16 性能修复）
+    ------------------------------------
+    参考音频 8707/8722 是 flac。旧代码 `_audio_info` 对非 wav 一律
+    `ffmpeg -hide_banner -i <file>` 起子进程读 Duration —— 实测单次
+    **26 ms**，8707 个文件 = **227 s**，这是 stats() 452 s 的主要来源
+    （另一部分是对每个文件算 sha256，要读满 2.38 GB）。
 
-    为什么用 ffmpeg 而不是 soundfile：
-      · SoVITS 本身就用 ffmpeg 读参考（tools/my_utils.py::load_audio），
-        这边用同一套口径，两边看到的时长/声道才一致；
-      · ffmpeg 是本项目自带的（tools/ffmpeg/ffmpeg.exe），不引入新依赖。
+    STREAMINFO 是 FLAC 的**第一个** metadata 块，固定 34 字节，里面
+    就有 采样率/声道/位深/总采样数 —— 读前 8 KB 就能算出**精确**时长，
+    不开子进程、不解码。
+
+    实测：0.05 ms（热）/ 1.2 ms（冷，磁盘+杀软），比 ffmpeg 快 20 倍以上。
+    时长与 ffmpeg 报告值的差异 <= 5 ms —— 差异全在 ffmpeg 只报到百分秒
+    （00:00:05.12），本解析按 total_samples/sample_rate 算，比它更准。
     """
-    # 注意：这里必须调 `_wav_info`（RIFF 解析器），**不能调自己**。
-    # 我上一版批量替换调用点时把这一行也换成了 _audio_info，
-    # 结果 _audio_info <-> _audio_info 自递归 -> RecursionError，
-    # 四个角色的 refs_for 全部炸掉（幸好验证时抓到了）。
-    info = _wav_info(path)
-    if info is not None:
-        return info
-    # 非 wav：交给 ffmpeg 解析（-i 输出到 stderr）
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"fLaC":
+                return None
+            while True:
+                hdr = f.read(4)
+                if len(hdr) < 4:
+                    return None
+                is_last = hdr[0] & 0x80
+                btype = hdr[0] & 0x7F
+                blen = int.from_bytes(hdr[1:4], "big")
+                if btype == 0:                      # STREAMINFO
+                    if blen < 34:
+                        return None
+                    body = f.read(34)
+                    if len(body) < 34:
+                        return None
+                    # 第 10~17 字节是紧排位域：
+                    #   sample_rate(20) channels-1(3) bits-1(5) total_samples(36)
+                    packed = int.from_bytes(body[10:18], "big")
+                    sr = (packed >> 44) & 0xFFFFF
+                    ch = ((packed >> 41) & 0x7) + 1
+                    bits = ((packed >> 36) & 0x1F) + 1
+                    total = packed & 0xFFFFFFFFF
+                    if sr <= 0 or total <= 0:
+                        # total_samples=0 表示「长度未知」（流式编码）-> 交给 ffmpeg
+                        return None
+                    return {"dur": total / float(sr), "sr": sr, "ch": ch,
+                            "bits": bits, "tag": -1}
+                if is_last:
+                    return None
+                f.seek(blen, 1)
+    except Exception:
+        return None
+
+
+def _ffmpeg_info(path):
+    """用 ffmpeg -i 读时长（wav/flac 之外的格式，或原生解失败时的兜底）。
+
+    注意别改名成 `_audio_info` —— 历史上这里自递归过一次，
+    `_audio_info <-> _audio_info` 直接 RecursionError，四个角色的
+    refs_for 全炸（见 `_audio_info` 的注释）。
+    """
     import subprocess
-    import re as _re
     exe = ""
     with contextlib.suppress(Exception):
         import video_export as _VE
@@ -355,12 +412,12 @@ def _audio_info(path):
                            capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=15)
         txt = (p.stderr or "") + (p.stdout or "")
-        m = _re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", txt)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", txt)
         if not m:
             return None
         dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
         sr = ch = bits = 0
-        ma = _re.search(r"Audio:\s*([^,]+),\s*(\d+)\s*Hz,\s*([^,]+)", txt)
+        ma = re.search(r"Audio:\s*([^,]+),\s*(\d+)\s*Hz,\s*([^,]+)", txt)
         if ma:
             sr = int(ma.group(2))
             cs = ma.group(3).strip()
@@ -370,6 +427,200 @@ def _audio_info(path):
         return {"dur": float(dur), "sr": sr, "ch": ch or 0,
                 "bits": bits or 0, "tag": -1}
     return None
+
+
+def _audio_info_raw(path):
+    """现读文件头（不查缓存）。wav 走 RIFF 解析、flac 走 STREAMINFO，其余 ffmpeg。"""
+    low = str(path or "").lower()
+    if low.endswith(".flac"):
+        info = _flac_info(path)
+        if info is not None:
+            return info
+        return _ffmpeg_info(path)          # 极少数非标准 flac
+    # 注意：这里必须调 `_wav_info`（RIFF 解析器），**不能调自己**。
+    # 我上一版批量替换调用点时把这一行也换成了 _audio_info，
+    # 结果 `_audio_info <-> _audio_info` 自递归 -> RecursionError，
+    # 四个角色的 refs_for 全部炸掉（幸好验证时抓到了）。
+    info = _wav_info(path)
+    if info is not None:
+        return info
+    return _ffmpeg_info(path)
+
+
+# ---- 元数据缓存（v3.11.16 性能修复的核心）-------------------------------
+# 问题：stats() 要统计 8722 个文件的时长，pick_ref() 也曾为了「排第一段」
+#       把一整个角色的文件头都读一遍。每次调用全部重扫 = 452 s / 39 s。
+# 做法：<voice>/.refs_cache.json 存 {路径: [size, mtime_ns, dur, sr, ch, bits, tag]}，
+#       命中条件是 (size, mtime_ns) 都没变 —— 文件被覆盖、重导、改名都能感知，
+#       不需要靠「目录 mtime」猜（目录 mtime 在内容被覆盖时不会变，靠不住）。
+# 为什么放 <voice>/ 而不是 <voice>/refs/：refs/ 下只应该有素材，
+#       多一个文件会让「按目录统计/手工整包拷贝」多一份噪音。
+# 并发：多进程/多窗口各自持有一份内存副本，落盘用 os.replace 原子替换，
+#       谁最后写谁赢 —— 每条都按 (size,mtime) 校验，读到的值不会错，
+#       最多是「同一份元数据算了两遍」。缓存坏了/写不进就当没有，绝不抛。
+_CACHE_FILE = ".refs_cache.json"
+_CACHE_VER = 1
+
+_meta = {}          # normcase(path) -> [size, mtime_ns, dur, sr, ch, bits, tag]
+_meta_dirty = 0     # 自上次落盘以来新增/更新的条数
+_meta_loaded = set()  # 已经尝试加载过的缓存文件路径
+_meta_saved_at = 0.0
+_meta_lock = threading.RLock()
+
+# 冷启动批量补缓存时开几个线程读文件头：单线程 10.3 s 全是
+# 磁盘/杀软延迟（每个文件只读 8 KB），8 线程实测能压到 1~3 s。
+# 命中缓存时一个线程都不开。
+_BATCH = 128
+_IO_THREADS = min(8, (os.cpu_count() or 4))
+
+
+def _cache_path(root=None):
+    """缓存文件路径（<voice>/.refs_cache.json）；找不到根就返回 ""。"""
+    base = _voice_base(root)
+    return os.path.join(base, _CACHE_FILE) if base else ""
+
+
+def _cache_load(root=None):
+    """首次使用时加载磁盘缓存（同一个路径只尝试一次）。坏文件当空缓存。"""
+    p = _cache_path(root)
+    if not p or p in _meta_loaded:
+        return
+    _meta_loaded.add(p)
+    try:
+        with io.open(p, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return                              # 没有 / 坏了 -> 当空缓存（不抛）
+    if not isinstance(raw, dict) or raw.get("v") != _CACHE_VER:
+        return
+    files = raw.get("files")
+    if not isinstance(files, dict):
+        return
+    with _meta_lock:
+        for k, v in files.items():
+            if isinstance(v, list) and len(v) >= 7 and k not in _meta:
+                _meta[k] = v
+
+
+def _cache_save(root=None, force=False):
+    """落盘。只写 refs/ 下的条目（validate_ref 会把临时文件也塞进内存缓存）。
+
+    写失败静默 —— 缓存只是加速，不是数据。
+    """
+    global _meta_dirty, _meta_saved_at
+    p = _cache_path(root)
+    if not p or not _meta_dirty:
+        return
+    now = time.time()
+    # 小步更新先攒着（1.5 s 内 / 不足 16 条不写），避免每导入一个文件就写 900 KB
+    if not force and _meta_dirty < 16 and (now - _meta_saved_at) < 1.5:
+        return
+    prefixes = [os.path.normcase(os.path.join(b, "refs"))
+                for b in _all_bases(root)]
+    with _meta_lock:
+        files = {k: v for k, v in _meta.items()
+                 if any(k.startswith(pre + os.sep) for pre in prefixes)}
+        _meta_dirty = 0
+    tmp = p + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": _CACHE_VER, "files": files}, f,
+                      ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, p)      # 原子替换：别的进程不会读到写了一半的 json
+        _meta_saved_at = now
+    except Exception:
+        with contextlib.suppress(Exception):
+            os.remove(tmp)
+        with _meta_lock:
+            _meta_dirty = len(files)        # 没写成就留到下次
+
+
+def _fill_meta(items, root=None):
+    """批量补齐元数据缓存，只补没命中的（items = [(path, size, mtime_ns)]）。
+
+    为什么要线程：冷启动 8722 个头单线程 10.3 s，全是磁盘延迟而非 CPU；
+    每个文件只读 8 KB，8 线程并行能显著缩短。flac 之外（走 ffmpeg 子进程）
+    一律不开线程 —— 8 个 ffmpeg 同时起反而更慢更吃内存。
+    """
+    global _meta_dirty
+    miss = []
+    with _meta_lock:
+        for (p, sz, mt) in items:
+            ent = _meta.get(os.path.normcase(p))
+            if ent is not None and ent[0] == sz and ent[1] == mt:
+                continue
+            miss.append((p, sz, mt))
+    if not miss:
+        return
+    fast = [p for (p, _s, _m) in miss if str(p).lower().endswith(".flac")]
+    slow = [p for (p, _s, _m) in miss if not str(p).lower().endswith(".flac")]
+    got = {}
+    if len(fast) >= _BATCH and _IO_THREADS > 1:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=_IO_THREADS) as ex:
+                vals = list(ex.map(_flac_info, fast))
+            got = {p: v for p, v in zip(fast, vals) if v is not None}
+        except Exception:
+            got = {}                        # 线程池出问题就退回串行
+    for p in fast:
+        if p not in got:
+            got[p] = _audio_info_raw(p)     # 原生解不出 -> 退回 ffmpeg
+    for p in slow:
+        got[p] = _audio_info_raw(p)
+    with _meta_lock:
+        for (p, sz, mt) in miss:
+            info = got.get(p)
+            if info is None:
+                continue                    # 读不出来的不缓存，下次再试
+            _meta[os.path.normcase(p)] = [
+                sz, mt, info["dur"], info["sr"], info["ch"],
+                info["bits"], info.get("tag", -1)]
+            _meta_dirty += 1
+
+
+def _info_of(path, size=None, mtime_ns=None):
+    """带缓存的音频信息。调用方负责先 `_cache_load(root)`。"""
+    global _meta_dirty
+    if size is None or mtime_ns is None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        size, mtime_ns = st.st_size, st.st_mtime_ns
+    k = os.path.normcase(path)
+    with _meta_lock:
+        ent = _meta.get(k)
+    if ent is not None and ent[0] == size and ent[1] == mtime_ns:
+        return {"dur": ent[2], "sr": ent[3], "ch": ent[4],
+                "bits": ent[5], "tag": ent[6]}
+    info = _audio_info_raw(path)
+    if info is not None:
+        with _meta_lock:
+            _meta[k] = [size, mtime_ns, info["dur"], info["sr"], info["ch"],
+                        info["bits"], info.get("tag", -1)]
+            _meta_dirty += 1
+    return info
+
+
+def _audio_info(path):
+    """任意支持的音频 -> {dur, sr, ch, bits, tag}；读不出返回 None。
+
+    v3.8.3：wav 走 `_wav_info`（自己解 RIFF，快且不依赖外部进程）；
+            flac 走 `_flac_info`（自己解 STREAMINFO，见上面的注释）；
+            其它格式（mp3/ogg/m4a/aiff…）用 **ffmpeg 读**。
+
+    为什么用 ffmpeg 而不是 soundfile：
+      · SoVITS 本身就用 ffmpeg 读参考（tools/my_utils.py::load_audio），
+        这边用同一套口径，两边看到的时长/声道才一致；
+      · ffmpeg 是本项目自带的（tools/ffmpeg/ffmpeg.exe），不引入新依赖。
+
+    v3.11.16：加了内存+磁盘缓存，同一文件第二次问不再碰磁盘。
+    """
+    _cache_load()
+    return _info_of(path)
+
 
 
 def roles(root=None):
@@ -407,6 +658,140 @@ def _has_any_wav(d, depth=1):
     return False
 
 
+def _iter_raw(role, root=None):
+    """按 refs_for 的**插入顺序**产出 (lang, name, path, size, mtime_ns)。
+
+    只读目录项，**不读文件头、不算 sha256** —— 这是 pick_ref 能进
+    < 1 s 的关键（旧代码为了「取第一段」，把整角色 500~6500 个文件的
+    时长都解析了一遍）。
+
+    size/mtime 直接取 scandir 的 DirEntry.stat()：Windows 上
+    FindNextFile 已经把这两个字段带回来了，不额外发 syscall；
+    旧代码每个文件一次 os.path.getsize（8722 次 stat，实测 0.52 s）。
+
+    顺序必须与旧 refs_for 完全一致：base 顺序 -> （角色目录下直接躺着的
+    老结构文件算 zh，排最前）-> 语种子目录按名字排序 -> 目录内文件名排序。
+    """
+    role = _clean(role)
+    for base in _all_bases(root):
+        role_dir = os.path.join(base, "refs", role)
+        if not os.path.isdir(role_dir):
+            continue
+        try:
+            with os.scandir(role_dir) as it:
+                ents = list(it)
+        except OSError:
+            continue
+        pairs = []
+        # 老结构：wav/flac 直接躺在角色目录下（算 zh）
+        if any(_is_audio(e.name) for e in ents):
+            pairs.append((LANG_DEFAULT, ents))
+        subdirs = []
+        for e in ents:
+            try:
+                if e.is_dir():
+                    subdirs.append(e.name)
+            except OSError:
+                pass
+        for n in sorted(subdirs):                   # 只认已知语种目录
+            if n.lower() not in LANGS:
+                continue
+            try:
+                with os.scandir(os.path.join(role_dir, n)) as it:
+                    pairs.append((n.lower(), list(it)))
+            except OSError:
+                pass
+        for lg, items in pairs:
+            for e in sorted(items, key=lambda x: x.name):
+                if not _is_audio(e.name):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                yield (lg, e.name, e.path, st.st_size, st.st_mtime_ns)
+
+
+def _dedup(raws):
+    """按「文件名 + 内容」去重（保持插入顺序）。返回保留的条目。
+
+    v3.11.16：旧代码对**每个**文件都算 sha256 —— 8722 个文件要把 2.38 GB
+    全读一遍。而去重 key 是 (文件名, hash)，**文件名不同永远不会撞**，
+    所以只有同名才有去重的必要，hash 改成撞了才算。
+
+    注意「保留谁」：旧代码保留的是**插入顺序**里的第一个（base 顺序 ->
+    语种目录 -> 文件名），不是排序后的第一个。`_raw_sorted` 必须复用本函数，
+    否则「同名同内容的两份分别落在 zh/ja 目录」时，pick_ref 会选到旧实现
+    去重掉的那一份（真实库里没有同名文件，但这是行为正确性问题）。
+    """
+    groups = {}       # name -> [(path, fp_or_None)]
+    seen_paths = set()
+    kept = []
+    for item in raws:
+        lg, n, p, sz, mt = item
+        if p in seen_paths:
+            continue
+        seen_paths.add(p)
+        grp = groups.get(n)
+        if grp is None:
+            groups[n] = [(p, None)]         # 首个同名条目：先不算 hash
+            kept.append(item)
+            continue
+        fp = fingerprint(p)
+        if not fp:
+            # 与旧行为一致：算不出 hash 的丢弃（旧代码 key 退化成路径，
+            # 而路径刚才已经加进 seen，于是同样被 continue 掉）。
+            # 差别：旧代码连**首个**同名条目也会因 hash 失败被丢，
+            # 现在首个总是保留 —— 读不出 hash 但能读头的文件不再凭空消失。
+            continue
+        dup = False
+        for i, (q, qfp) in enumerate(grp):
+            if qfp is None:
+                qfp = fingerprint(q)
+                grp[i] = (q, qfp)           # 只在需要比对时才补算
+            if qfp and qfp == fp:
+                dup = True
+                break
+        if dup:
+            continue
+        grp.append((p, fp))
+        kept.append(item)
+    return kept
+
+
+def _raw_sorted(role, root=None):
+    """该角色的候选，按 refs_for 的输出顺序排好（只读目录，不读文件头）。
+
+    为什么这样排序能等价于 `refs_for(...)[0]`：
+    refs_for 最后 `out.sort(key=(lang, name))` 是**稳定排序**，所以
+    (lang, name) 相同的条目保持插入顺序 —— 而 `_dedup` 也正是保留
+    插入顺序里的第一个，所以「去重后再排序」与「排序后再取第一个」
+    必然一致，与旧实现逐字节相同。
+    """
+    raws = _dedup(list(_iter_raw(role, root)))
+    raws.sort(key=lambda r: (r[0], r[1]))
+    return raws
+
+
+def _first_raw_path(role, root=None):
+    """该角色「第一段」的路径（pick_ref 的兜底分支）。"""
+    raws = _raw_sorted(role, root)
+    return raws[0][2] if raws else ""
+
+
+def _find_raw_path(role, name, root=None):
+    """按名字找路径，匹配规则与 find_ref 一致，但不解析时长/不算 hash。"""
+    want = _stem_of(name)
+    want_clean = _clean(name)
+    best = None
+    for (lg, n, p, _sz, _mt) in _raw_sorted(role, root):
+        if (n == name or _stem_of(n) == want or _stem_of(n) == want_clean):
+            # 已按 (lang, name) 排好序，第一个命中的就是旧 find_ref 的返回
+            best = p
+            break
+    return best or ""
+
+
 def refs_for(role, root=None, lang=None):
     """某角色的参考音频列表（所有根目录 + 所有语种合并）。
 
@@ -416,59 +801,25 @@ def refs_for(role, root=None, lang=None):
            "prompt_ok"}]，按语种 + 名字排序。
     """
     out = []
-    seen = set()
     want = _norm_lang(lang) if lang else ""
-    for base in _all_bases(root):
-        role_dir = os.path.join(base, "refs", _clean(role))
-        if not os.path.isdir(role_dir):
-            continue
-        # 该根下的语种目录（老结构算 zh）
-        pairs = []
-        try:
-            names = os.listdir(role_dir)
-        except Exception:
-            continue
-        if any(_is_audio(n) for n in names):
-            pairs.append((LANG_DEFAULT, role_dir))
-        for n in sorted(names):
-            p = os.path.join(role_dir, n)
-            if os.path.isdir(p) and n.lower() in LANGS:
-                pairs.append((n.lower(), p))
-        for lg, d in pairs:
-            if want and lg != want:
-                continue
-            try:
-                files = sorted(os.listdir(d))
-            except Exception:
-                continue
-            for n in files:
-                if not _is_audio(n):
-                    continue
-                p = os.path.join(d, n)
-                if p in seen:
-                    continue
-                seen.add(p)
-                # 按**内容**去重，不按路径 —— 同一段素材可能同时存在于
-                # 引擎目录和用户数据目录（迁移期、或用户手动拷了一份）。
-                try:
-                    fp = fingerprint(p)
-                except Exception:
-                    fp = p
-                key = (n, fp) if fp else p
-                if key in seen:
-                    continue
-                seen.add(key)
-                info = _audio_info(p) or {"dur": 0.0, "sr": 0, "ch": 0,
-                                        "bits": 0}
-                e = {"name": n, "path": p, "dur": round(info["dur"], 3),
-                     "size": os.path.getsize(p), "sr": info["sr"],
-                     "ch": info["ch"], "bits": info["bits"], "lang": lg}
-                # prompt_text 一起给出来 —— DSH 联动要求「必须有」，
-                # AI 得能从列表里看出哪段配不出文本（不能选那些）
-                e["prompt_text"] = prompt_of(p)
-                e["prompt_ok"] = bool(e["prompt_text"])
-                out.append(e)
+    _cache_load(root)
+    # 语种过滤要在去重**之前**：旧代码是在 pair 层过滤的，
+    # 被过滤掉的文件从未参与过去重。
+    raws = [r for r in _iter_raw(role, root) if not want or r[0] == want]
+    kept = _dedup(raws)
+    _fill_meta([(p, sz, mt) for (_lg, _n, p, sz, mt) in kept], root)
+    for (lg, n, p, sz, mt) in kept:
+        info = _info_of(p, sz, mt) or {"dur": 0.0, "sr": 0, "ch": 0, "bits": 0}
+        e = {"name": n, "path": p, "dur": round(info["dur"], 3),
+             "size": sz, "sr": info["sr"],
+             "ch": info["ch"], "bits": info["bits"], "lang": lg}
+        # prompt_text 一起给出来 —— DSH 联动要求「必须有」，
+        # AI 得能从列表里看出哪段配不出文本（不能选那些）
+        e["prompt_text"] = prompt_of(p)
+        e["prompt_ok"] = bool(e["prompt_text"])
+        out.append(e)
     out.sort(key=lambda x: (x.get("lang", ""), x.get("name", "")))
+    _cache_save(root)
     return out
 
 
@@ -675,22 +1026,41 @@ def pick_ref(role, name="", root=None):
 
     **回退是有代价的**：引擎的 ref.wav 是别的角色的声音，用它克隆会串音色。
     所以调用方拿到 "" 时应该明确报错，而不是静默用别人的声音。
+
+    v3.11.16 性能修复：旧实现三步里**每一步**都会走 `find_ref` / `refs_for`，
+    而那两个函数会为该角色**所有**文件解析时长（flac 还要 fork ffmpeg）。
+    实测 千早爱音 526 个文件 39.56 s、羽泽鸫 6510 个文件更是要十几分钟。
+    `voice.map` 一次挑两个角色就超过 DSH 的 10 s 回复超时 -> 504，
+    表现为「服务不通」，实际是被这里拖死的。
+
+    现在只读目录项、取「第一段」时按 (lang, name) 找最小项，不碰文件头，
+    所以整个角色扫一遍是毫秒级。返回的路径与旧实现逐字节一致（见
+    `_raw_sorted` 为什么等价于 `refs_for(...)[0]` 的证明）。
     """
     if name:
-        r = find_ref(role, name, root)
-        if r:
-            return r["path"]
         # 指定了但找不到 —— 不静默换别的，让调用方知道
-        return ""
+        return _find_raw_path(role, name, root)
     sel = selection_of(role, root)
     if sel:
-        r = find_ref(role, sel, root)
-        if r:
-            return r["path"]
-    lst = refs_for(role, root)
-    if lst:
-        return lst[0]["path"]
-    return ""
+        p = _find_raw_path(role, sel, root)
+        if p:
+            return p
+    return _first_raw_path(role, root)
+
+
+def warm_cache(root=None):
+    """预热元数据缓存（一次性把全部角色的时长算好）。
+
+    给 UI 放后台线程用：第一次打开参考音频面板时，冷启动要把
+    8722 个 flac 的头读一遍（实测 1~10 s，看磁盘/杀软），
+    之后所有 stats()/refs_for() 都走缓存（< 1 s）。
+    """
+    _cache_load(root)
+    n = 0
+    for role in roles(root):
+        n += len(refs_for(role, root))
+    _cache_save(root, force=True)
+    return n
 
 
 def fallback_ref(root=None):
@@ -724,7 +1094,13 @@ def fallback_ref(root=None):
 
 
 def stats(root=None):
-    """统计（含语种分布）。"""
+    """统计（含语种分布）。
+
+    v3.11.16：走元数据缓存。旧实现让每个文件 fork 一次 ffmpeg 读时长，
+    8722 个文件实测 **452 s**；现在冷启动（第一次，要读文件头）秒级，
+    之后读 <voice>/.refs_cache.json，< 1 s。
+    """
+    _cache_load(root)
     d = refs_root(root)
     out = {"root": d or "", "roots": refs_roots(root),
            "roles": 0, "count": 0, "dur": 0.0, "size": 0, "langs": {}}
@@ -737,6 +1113,7 @@ def stats(root=None):
             lg = r.get("lang") or LANG_DEFAULT
             out["langs"][lg] = out["langs"].get(lg, 0) + 1
     out["dur"] = round(out["dur"], 2)
+    _cache_save(root, force=True)      # 统计完把这次算的头落盘，下次就别再算
     return out
 
 

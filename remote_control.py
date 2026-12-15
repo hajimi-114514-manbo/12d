@@ -32,6 +32,41 @@ _MAX_BODY = 2 * 1024 * 1024      # 请求体 2MB 上限（防内存 DoS）
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPLY_TIMEOUT = 10.0      # HTTP 线程等待主线程回包的超时（秒），可被测试调小
 
+# ★ v3.11.21：**按命令覆盖超时**
+#
+# 为什么需要：`_REPLY_TIMEOUT` 是全局 10 秒，但有些命令天生就慢：
+#
+#   voice.map    要扫参考音频库（本机 8722 个文件 / 2.38 GB）
+#                —— 优化前 116 秒，优化后应 <1 秒，但给足兜底
+#   voice.synth  单句合成要发 HTTP 给 GPT-SoVITS（几秒到几十秒）
+#   voice.batch  批量合成，109 句 × 约 5 秒 = 9 分钟
+#
+# 原来它们一律 10 秒超时 -> **必然 504**，而且错误信息是
+# 「主线程处理超时」，看起来像"服务卡住"，实际是"命令本来就这么慢"。
+# 这类"慢命令伪装成故障"最容易误导人。
+#
+# 覆盖规则：给了就优先用它，没给仍走 `_REPLY_TIMEOUT`。
+_TIMEOUT_OVERRIDE = {
+    "voice.map": 120.0,
+    "voice.synth": 620.0,        # 单句超时上限 600 + 余量
+    "voice.batch": 1800.0,       # 30 分钟（109 句约 9 分钟，留余量）
+    "pathfind_open": 60.0,
+    "project.load": 120.0,
+    "webgal.export": 300.0,
+}
+
+
+def _timeout_for(cmd):
+    """某条命令该等多久（秒）。"""
+    try:
+        v = _TIMEOUT_OVERRIDE.get(str(cmd or ""))
+        if v is not None:
+            return max(1.0, float(v))
+    except Exception:
+        pass
+    return _REPLY_TIMEOUT
+
+
 _SERVER = None
 _THREAD = None
 _WB = None
@@ -2909,6 +2944,99 @@ def _cmd_preview_contact_sheet(wb, args):
     return True, msg, res
 
 
+def _cmd_filter_catalog(wb, args):
+    """filter.catalog -> 三类滤镜目录（人物 / 场景 / 通用）。
+
+    ★ v3.11.21：用户要求把滤镜分成三类，并加高斯模糊。
+
+    args:
+      kind   string  'role'（人物）/ 'scene'（场景）/ 'common'（通用）/
+                     'both'（人物+场景，**老含义**）/ 'all'（三类全给）
+                     缺省 'all'
+      group  string  只对 common 生效：模糊 / 暗角 / 胶片 / 电子 / 柔光
+      q      string  按名字模糊搜索
+
+    返回 data:
+      {kinds:[{kind,label,desc,count,groups}],   ← 三类元信息
+       items:[{kind,name,desc,params,note,group}],
+       common_groups:[{group,items:[名字...]}],
+       blur_steps:[{px,label}],
+       usage:"..."}
+
+    ## 三类
+
+      人物滤镜  19 条  只作用立绘层（边缘光、人物调色）
+      场景滤镜  13 条  只作用背景层（背景压暗、环境色调）
+      通用滤镜  19 条  与作用层无关（**高斯模糊**、暗角、胶片、故障、柔光）
+
+    通用类里的「模糊」组是这次新增的重点：5 档高斯模糊
+    （2/4/8/16/32 px）+ 失焦组合，也可以直接用
+    `filter.set {"blur": N}` 自由调。
+
+    > `kind='both'` 的语义**故意保持老含义**（人物+场景，32 条），
+    > 不改成三类 —— 既有调用方按这个语义写，改了一起静默变。
+    > 要三类全给请用 `kind='all'`。
+    """
+    try:
+        import film_filters as FF
+    except Exception as e:
+        return False, "film_filters 不可用: %r" % (e,), None
+    try:
+        import filter_kinds as FK
+    except Exception:
+        FK = None
+
+    kind = str(args.get("kind") or "all").strip().lower()
+    if kind not in ("role", "scene", "common", "both", "all"):
+        return False, ("kind 必须是 role / scene / common / both / all"
+                       "（收到 %r）" % kind), None
+
+    items = FF.catalog(kind, group=args.get("group"))
+    q = str(args.get("q") or "").strip().lower()
+    if q:
+        items = [x for x in items
+                 if q in str(x.get("name") or "").lower()
+                 or q in str(x.get("desc") or "").lower()
+                 or q in str(x.get("group") or "").lower()]
+
+    # 精简回包：params 保留（Agent 要用），但把 also 这类 UI 字段去掉
+    slim = []
+    for x in items:
+        row = {
+            "kind": x.get("kind"),
+            "name": x.get("name"),
+            "desc": x.get("desc") or "",
+            "params": dict(x.get("params") or {}),
+        }
+        if x.get("group"):
+            row["group"] = x["group"]
+        if x.get("note"):
+            row["note"] = x["note"]
+        slim.append(row)
+
+    groups = []
+    blur_steps = []
+    if FK is not None:
+        groups = [{"group": g, "count": len(v),
+                   "items": [x.get("name") for x in v]}
+                  for g, v in FK.common_by_group()]
+        blur_steps = [{"px": r, "label": lab} for r, lab in FK.BLUR_STEPS]
+
+    msg = "%s：%d 条" % (
+        {"role": "人物滤镜", "scene": "场景滤镜", "common": "通用滤镜",
+         "both": "人物+场景", "all": "三类全部"}.get(kind, kind), len(slim))
+    return True, msg, {
+        "kinds": FF.kind_meta(),
+        "kind": kind,
+        "items": slim,
+        "count": len(slim),
+        "common_groups": groups,
+        "blur_steps": blur_steps,
+        "usage": ("filter.set {\"clip_id\":\"c1\",\"params\":{...}} "
+                  "或 filter.set {\"clip_id\":\"c1\",\"blur\":8}"),
+    }
+
+
 def _cmd_state(wb, _args=None):
     tracks = len(wb.proj.get("tracks", []))
     clips = sum(len(t.get("clips", [])) for t in wb.proj.get("tracks", []))
@@ -5000,10 +5128,73 @@ def _cmd_filter_set(wb, args):
     has_params = args.get("params") is not None
     has_set = args.get("set") is not None
     has_clear = bool(args.get("clear"))
-    n_modes = sum(1 for x in (has_params, has_set, has_clear) if x)
+    # ★ v3.11.21：`blur` 算一种模式，但**允许与 `set` 组合**。
+    #
+    # 为什么：`blur` 和 `set` 都是**增量**语义（都基于当前 filter 合并），
+    # 天然可以一次给。用户想「亮一点 + 模糊一点」时应该能一条命令搞定：
+    #     {"clip_id":"c1","set":{"brightness":1.2},"blur":8}
+    #
+    # 而 `params` 是**整体替换**、`clear` 是**清空** —— 它们与 blur 冲突
+    # （替换后 blur 该不该留？清空后 blur 写哪？都说不清），所以互斥。
+    has_blur = args.get("blur") is not None
+    if has_blur and has_set and not has_params and not has_clear:
+        # 合法的组合模式：先合并 set，再写 blur
+        n_modes = 1
+        _combo = True
+    else:
+        n_modes = sum(1 for x in (has_params, has_set, has_clear, has_blur)
+                      if x)
+        _combo = False
     if n_modes != 1:
-        return False, ("params / set / clear 一次只能给一种（收到 %d 种）"
+        return False, ("params / set / clear / blur 一次只能给一种"
+                       "（blur 可以与 set 组合；收到 %d 种）"
                        % n_modes), None
+
+    if has_blur:
+        # 改模糊程度：**增量**写 blur，保留其它滤镜键。
+        # `set` 也在给的时候先合并它（组合模式）。
+        try:
+            import filter_kinds as _FK
+            _b = _FK.clamp_blur(args.get("blur"))
+        except Exception:
+            _b = 0
+        cur = c.get("filter")
+        merged_b = dict(cur) if isinstance(cur, dict) else {}
+        if _combo:
+            _raw_set = args.get("set")
+            if isinstance(_raw_set, dict):
+                merged_b.update(_raw_set)
+        if _b > 0:
+            merged_b["blur"] = _b
+        else:
+            merged_b.pop("blur", None)
+        clean_b = V._sanitize_filter(merged_b) if merged_b else {}
+        if clean_b:
+            c["filter"] = clean_b
+        else:
+            c.pop("filter", None)
+        _refresh = getattr(wb, "_after_edit", None)
+        if callable(_refresh):
+            with contextlib.suppress(Exception):
+                wb.push_history()
+                wb.timeline.refresh()
+                _refresh()
+        _lbl = ""
+        with contextlib.suppress(Exception):
+            import filter_kinds as _FK2
+            _lbl = _FK2.blur_label(_b)
+        if _b <= 0:
+            return True, "已移除 %s 的模糊" % c.get("id"), {
+                "clip_id": c.get("id"), "blur": 0,
+                "params": dict(c.get("filter") or {})}
+        _msg = ("已把 %s 的高斯模糊设为 %dpx（%s）"
+                % (c.get("id"), _b, _lbl))
+        if _combo:
+            _msg += "，并合并了 %d 个其它参数" % len(
+                args.get("set") or {})
+        return True, _msg, {
+            "clip_id": c.get("id"), "blur": _b,
+            "params": dict(c.get("filter") or {})}
 
     if has_clear:
         c.pop("filter", None)
@@ -6212,6 +6403,8 @@ _HANDLERS = {
     "filter.get": _cmd_filter_get,
     "filter.set": _cmd_filter_set,
     "filter.keyframe": _cmd_filter_keyframe,
+    # v3.11.21：三类滤镜目录 + 高斯模糊
+    "filter.catalog": _cmd_filter_catalog,
     "stage.effect": _cmd_stage_effect,
     "transition.set": _cmd_transition_set,
     "bgm.fade": _cmd_bgm_fade,
@@ -6599,7 +6792,7 @@ class _Handler(BaseHTTPRequestHandler):
                 try:
                     _schedule_app(lambda: reply.put(
                         run_welcome_command(cmd, args)))
-                    ok, msg, data = reply.get(timeout=_REPLY_TIMEOUT)
+                    ok, msg, data = reply.get(timeout=_timeout_for(cmd))
                 except queue.Empty:
                     ok, msg, data = (False, "欢迎页命令超时(%gs)"
                                      % _REPLY_TIMEOUT, None)
@@ -6618,13 +6811,50 @@ class _Handler(BaseHTTPRequestHandler):
         # 语音命令（voice_commands）：全部是纯文件系统 / 网络 I/O，**不碰 Qt**，
         # 且 voice.probe 要等 TCP 超时（最长 4s）—— 进主线程队列会把 UI 卡住。
         # 与 assets.query / runtime.import 同款处理：HTTP 线程直跑、直接回包。
-        if str(cmd or "").startswith("voice."):
-            try:
-                ok, msg, data = _voice_dispatch(cmd, args)
-            except Exception as e:
-                ok, msg, data = False, "语音命令异常: %s" % e, None
-            self._send(200, {"ok": ok, "msg": msg, "data": data})
-            return
+        #
+        # ★★ v3.11.21 修：**不能无条件拦截所有 voice.\*** ★★
+        #
+        # 原来这里写的是 `if cmd.startswith("voice.")`，导致**任何** voice.*
+        # 都被丢给 `voice_commands.run()`。而那个模块只认识它自己那 13 条
+        # （status/probe/list/stats/validate/import/remove/refs*）。
+        #
+        # 后果：v3.11.15 我在 `_HANDLERS` 里新注册的 voice.map / voice.synth /
+        # voice.batch 三条**永远走不到命令表** —— 调它们只会得到
+        # 「未知语音命令: voice.map」。命令表里有、函数也有，就是到不了。
+        #
+        # 为什么自己的测试没抓到：`test_voice_cmds.py` 直接调
+        # `RC.run_command()`，绕过了 HTTP 层的这段分发。而
+        # `test_dsh_ease.py` 虽然起了真实 HTTP，但测的是 ease/camera/figure，
+        # 没测 voice。
+        #
+        # 修法：**先问 voice_commands 认不认**，认才交给它；不认就落到
+        # 下面的命令表。这样以后再加 voice.* 命令不会重蹈覆辙。
+        _vcmd = str(cmd or "")
+        if _vcmd.startswith("voice."):
+            _known = False
+            with contextlib.suppress(Exception):
+                import voice_commands as _VC
+                _known = _vcmd in getattr(_VC, "HANDLERS", {})
+            if _known:
+                try:
+                    ok, msg, data = _voice_dispatch(cmd, args)
+                except Exception as e:
+                    ok, msg, data = False, "语音命令异常: %s" % e, None
+                self._send(200, {"ok": ok, "msg": msg, "data": data})
+                return
+            # 不在 voice_commands 里 -> 可能是我后来新注册在命令表的
+            # （voice.map / synth / batch 就是这样）。命令表也不认才报未知。
+            #
+            # ★ 这里必须保留「未知语音命令回 200」的老行为 —— 协议统一：
+            # 命令层面失败也回 HTTP 200，让调用方从 ok/msg 判断。
+            # 第一版修完直接落到通用 fallback，未知命令变成了 HTTP 500，
+            # test_voice_commands 立刻抓到（它断言「未知语音命令也回 200」）。
+            if _vcmd not in _HANDLERS:
+                self._send(200, {"ok": False,
+                                 "msg": "未知语音命令: %s" % _vcmd,
+                                 "data": None})
+                return
+            # 命令表认 -> 让它往下走正常流程
         # task-41/G4：assets.query 在 HTTP 线程纯 py 读索引过滤（不碰 Qt、
         # 不进主线程队列——高频查询别排队长）
         if cmd == "assets.query":
@@ -6684,10 +6914,12 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(500, {"ok": False, "msg": "调度失败: %s" % e})
             return
+        _to = _timeout_for(cmd)
         try:
-            res = reply.get(timeout=_REPLY_TIMEOUT)
+            res = reply.get(timeout=_to)
         except queue.Empty:
-            self._send(504, {"ok": False, "msg": "主线程处理超时(%gs)" % _REPLY_TIMEOUT})
+            self._send(504, {"ok": False,
+                             "msg": "主线程处理超时(%gs) —— 命令 %r 较慢，""可先用 dry_run 或减小 limit" % (_to, cmd)})
             return
         self._send(200, res)
 

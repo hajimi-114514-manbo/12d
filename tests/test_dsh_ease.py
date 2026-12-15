@@ -14,6 +14,27 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 os.environ.pop("QT_QPA_PLATFORM", None)
 
+
+def _free_port():
+    """Pick a free port."""
+    import socket
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+# MUST use an isolated port, and MUST be set before importing remote_control.
+#
+# The default 8765 is often held by the USER running Muppet Studio.
+# 2026-12-15: user had the 8话 project open ->
+#   remote_control.PortInUseByMuppet: port 8765 is held by another instance
+# Even if grabbed, requests can hit THAT process and see its environment.
+# test_voice_commands.py already had this guard; I missed it here.
+os.environ["MUPPET_REMOTE_PORT"] = str(_free_port())
+
 FAILS = []
 
 
