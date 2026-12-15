@@ -2500,31 +2500,46 @@ def _cmd_voice_batch(wb, args):
 # elasticOut 弹性）。过冲类故意返回 >1 的进度，所以插值时不能夹紧。
 
 def _cmd_figure_ease(wb, args):
-    """figure.ease{clip_id?, index?, ease?, all?} -> 设布局关键帧的缓动曲线。
+    """figure.ease{clip_id?, index?, ease?, all?, reset?} -> 设布局关键帧的缓动。
 
     ★ v3.11.16：给立绘平移动画加"速度曲线"。
+    ★ v3.11.17：支持**自定义三次贝塞尔** `bezier(x1,y1,x2,y2)`
+      （与 CSS `cubic-bezier()` 完全一致）。
 
     args:
       clip_id   string  片段（缺省 = 当前选中）
       index     int     第几段（0 基）。段 i 是「第 i 帧 -> 第 i+1 帧」
-      ease      string  曲线名（见 easing.py；也认别名 in/out/inOut/back…）
-      all       string  给所有段设同一条曲线（与 index 二选一）
+      ease      string  曲线名。可以是：
+                        · 固定曲线：linear / easeIn / easeOut /
+                          easeInOut / easeInCubic / easeOutCubic /
+                          easeInOutCubic / backOut / backIn / backInOut /
+                          bounceOut / elasticOut / stepStart / stepEnd
+                        · 别名：in / out / inOut / smooth / back / ...
+                        · **自定义**：`bezier(0.4,0,0.2,1)`
+      all       string  给所有段设同一条曲线
       reset     bool    true = 清掉指定段的 ease（回到线性）
+      preset    string  用内置贝塞尔预设（见 ease.list 的 bezier_presets）：
+                        "ease" / "easeIn" / "easeOut" / "easeInOut" /
+                        "backOut" / "strongBack" / "snap" / "strongInOut"
 
-    返回 data: {clip_id, keyframes:[{i, duration, ease}], curves:[...可用]}
+    返回 data: {clip_id, segments:[{i,duration_ms,ease,...}], count,
+               curves:[...], bezier_presets:[...]}
+
+    ## 为什么加贝塞尔（14 条固定曲线不够）
+
+    真实剪辑常有「先快后慢但结尾不要完全停」这种**中间态**，那是离散枚举
+    表达不了的。CSS `cubic-bezier(x1,y1,x2,y2)` 是标准答案：
+
+        bezier(0.4,0,0.2,1)   先慢 -> 极快 -> 慢停
+        bezier(0.34,1.56,0.64,1)  带 10% 过冲（y2 > 1）
+
+    x1/x2 会被夹到 [0,1]（CSS 强制：x 必须单调才能反解），
+    y1/y2 **不夹** —— 过冲正是靠它们超出 [0,1]。
 
     ## 为什么缓动挂在「起点帧」
 
     直觉上「我这一段用 easeOut」指的是从这一帧出发的那段，与 CSS
-    `transition-timing-function` 挂在前一个状态同理；也符合"我要人物
-    缓入到这个位置"的说法。
-
-    ## 注意
-
-    · 段 i 的 ease 存在 `keyframes[i]["ease"]`，**最后一帧的 ease 无意义**
-      （它后面没有段）
-    · 过冲类（backOut/elasticOut）会让画面短暂超出目标位置 —— 这是
-      **故意**的（惯性/弹性）。若超出画面边缘请调小幅度或换曲线。
+    `transition-timing-function` 挂在前一个状态同理。
     """
     import video_model as V
     c, err = _clip_of(wb, args)
@@ -2565,18 +2580,40 @@ def _cmd_figure_ease(wb, args):
         _push_and_refresh(wb)
         return True, msg, _kf_report(c, kfs, EZ)
 
-    # 设置模式
-    ease = args.get("ease")
+    # 贝塞尔预设
+    preset = str(args.get("preset") or "").strip()
+    if preset:
+        table = {p["cn"].split()[0]: p["name"]
+                 for p in EZ.describe_custom_presets()}
+        # 也认 cn 里提到的英文名
+        table.update({
+            "ease": EZ.custom(0.25, 0.1, 0.25, 1.0),
+            "easeIn": EZ.custom(0.42, 0.0, 1.0, 1.0),
+            "easeOut": EZ.custom(0.0, 0.0, 0.58, 1.0),
+            "easeInOut": EZ.custom(0.42, 0.0, 0.58, 1.0),
+            "backOut": EZ.custom(0.34, 1.56, 0.64, 1.0),
+            "strongBack": EZ.custom(0.68, -0.55, 0.27, 1.55),
+            "snap": EZ.custom(0.16, 1.0, 0.3, 1.0),
+            "strongInOut": EZ.custom(0.87, 0.0, 0.13, 1.0),
+        })
+        hit = table.get(preset)
+        if not hit:
+            return False, ("未知贝塞尔预设 %r（可用: %s）"
+                           % (preset, ", ".join(sorted(table)))), None
+        ease = hit
+    else:
+        ease = args.get("ease")
+
     if ease is None:
-        return False, "需要 ease（曲线名）或 reset=true", None
+        return False, "需要 ease / preset 之一，或 reset=true", None
     if not EZ.is_valid(ease):
-        return False, ("未知缓动 %r（可用: %s）"
+        return False, ("未知缓动 %r。可用固定曲线: %s；"
+                       "或自定义 bezier(x1,y1,x2,y2)"
                        % (ease, ", ".join(EZ.EASES.keys()))), None
     name = EZ.norm(ease)
 
     if args.get("all") is not None or (args.get("index") is None
                                       and args.get("all") is None):
-        # 全设（index 和 all 都没给 -> 也按全设，方便一行命令）
         n = 0
         for k in kfs[:-1]:
             if isinstance(k, dict):
@@ -2626,11 +2663,14 @@ def _kf_report(c, kfs, EZ):
         "count": len(rows),
         "curves": [{"name": n, "cn": v[0], "overshoot": n in EZ.OVERSHOOT}
                    for n, v in EZ.EASES.items()],
+        "bezier_presets": EZ.describe_custom_presets(),
+        "usage": ("ease 可给固定曲线名，或自定义 \"bezier(0.4,0,0.2,1)\"；"
+                  "也可用 preset 参数"),
     }
 
 
 def _cmd_figure_ease_list(wb, args):
-    """ease.list -> 可用缓动曲线清单（含峰值范围，能看出哪些会过冲）。"""
+    """ease.list -> 可用缓动曲线清单（含贝塞尔预设与峰值提示）。"""
     try:
         import easing as EZ
     except Exception as e:
@@ -2641,12 +2681,26 @@ def _cmd_figure_ease_list(wb, args):
         items.append({"name": n, "cn": cn, "desc": desc,
                       "overshoot": n in EZ.OVERSHOOT,
                       "peak_min": lo, "peak_max": hi})
-    return True, "共 %d 条缓动曲线" % len(items), {
+    # 贝塞尔预设（也带实测峰值，让调用方知道会不会过冲）
+    presets = []
+    for p in EZ.describe_custom_presets():
+        vals = [EZ.evaluate(p["name"], i / 200.0) for i in range(201)]
+        presets.append({
+            "name": p["name"], "cn": p["cn"], "desc": p["desc"],
+            "peak_min": round(min(vals), 4),
+            "peak_max": round(max(vals), 4),
+            "overshoot": max(vals) > 1.001 or min(vals) < -0.001,
+        })
+    return True, "共 %d 条固定曲线 + %d 条贝塞尔预设" % (
+        len(items), len(presets)), {
         "curves": items,
-        "usage": ("figure.ease {\"ease\":\"easeInOut\",\"all\":true} 或 "
-                  "figure.ease {\"index\":0,\"ease\":\"backOut\"}"),
+        "bezier_presets": presets,
+        "usage": ("figure.ease {\"ease\":\"easeInOut\",\"all\":true} / "
+                  "figure.ease {\"ease\":\"bezier(0.4,0,0.2,1)\"} / "
+                  "figure.ease {\"preset\":\"backOut\"}"),
         "note": ("ease 挂在**起点帧**，描述该段曲线；缺省 linear。"
-                 "overshoot=true 的曲线会让画面短暂超出目标位置。"),
+                 "自定义用 CSS 语法 bezier(x1,y1,x2,y2)，"
+                 "x 会被夹到 [0,1]，y 不夹（过冲靠它）。"),
     }
 
 

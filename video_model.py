@@ -269,7 +269,11 @@ def _layout_sample(clip, t):
         if _ease:
             try:
                 import easing as _EZ
-                _pe = _EZ.apply(_ease, p)
+                # ★ v3.11.17：用 evaluate 而不是 apply —— 前者支持
+                # `bezier(x1,y1,x2,y2)` 这种自定义曲线（CSS cubic-bezier）。
+                # 14 条固定曲线不够用：真实剪辑常要「先快后慢但结尾
+                # 不完全停」这种中间态，那是参数化曲线才能表达的。
+                _pe = _EZ.evaluate(_ease, p)
             except Exception:
                 _pe = p
         else:
