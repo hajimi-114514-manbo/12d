@@ -2555,6 +2555,161 @@ def remove_pan_keyframe(clip, t_ms):
     return True, "剩 %d 个声道关键帧" % len(cur)
 
 
+
+
+KF_KEY = "filter_keyframes"
+
+
+def filter_keyframes(clip, min_n=1):
+    """clip 的滤镜关键帧列表（无/非法 -> []）。
+
+    每项 `{"t": 毫秒, "v": {滤镜参数dict}}`。
+    """
+    if not isinstance(clip, dict):
+        return []
+    raw = clip.get(KF_KEY)
+    if not isinstance(raw, list) or len(raw) < max(1, int(min_n)):
+        return []
+    out = []
+    for kf in raw:
+        if not isinstance(kf, dict):
+            continue
+        t = _num(kf.get("t"), None)
+        v = kf.get("v")
+        if t is None or t != t or t < 0:
+            continue
+        if not isinstance(v, dict) or not v:
+            continue
+        clean = _sanitize_filter(v)
+        if not clean:
+            continue
+        out.append({"t": round(float(t), 1), "v": dict(clean)})
+    if len(out) < max(1, int(min_n)):
+        return []
+    out.sort(key=lambda x: x["t"])
+    # 同 t 去重（后者胜）
+    dedup = []
+    for kf in out:
+        if dedup and abs(dedup[-1]["t"] - kf["t"]) < 0.05:
+            dedup[-1] = kf
+        else:
+            dedup.append(kf)
+    return dedup if len(dedup) >= max(1, int(min_n)) else []
+
+
+def filter_keyframes_enabled(clip):
+    """有没有 >= 2 帧滤镜关键帧（决定要不要走采样路径）。"""
+    return len(filter_keyframes(clip, min_n=2)) >= 2
+
+
+def _interp_filter(a, b, p):
+    """两个滤镜参数 dict 按 p(0~1) 插值。
+
+    缺的键用另一侧的现有值补齐（不插值，直接取）。
+    布尔键（glitchFilm 等）：p < 0.5 取 a，否则取 b（不能线性插值）。
+    """
+    if not isinstance(a, dict):
+        return dict(b or {})
+    if not isinstance(b, dict):
+        return dict(a or {})
+    out = {}
+    for k in set(a) | set(b):
+        va, vb = a.get(k), b.get(k)
+        if va is None:
+            out[k] = vb
+            continue
+        if vb is None:
+            out[k] = va
+            continue
+        # 布尔键：不做插值
+        if isinstance(va, bool) or isinstance(vb, bool):
+            out[k] = bool(vb) if p >= 0.5 else bool(va)
+            continue
+        try:
+            fa, fb = float(va), float(vb)
+        except (TypeError, ValueError):
+            out[k] = vb
+            continue
+        out[k] = fa + (fb - fa) * p
+    return out
+
+
+def filter_at(clip, t=None):
+    """clip 在 t（clip 内相对秒）的**生效滤镜参数** dict（可能为空）。
+
+    优先级：filter_keyframes(>=2 帧) > filter 静态值 > {}。
+
+    与 `gain_at` / `pan_at` 同口径：有关键帧时**忽略静态值**，
+    否则用户改了静态值看不到效果。
+    """
+    if not isinstance(clip, dict):
+        return {}
+    kfs = filter_keyframes(clip, min_n=2)
+    if kfs and t is not None:
+        try:
+            ms = max(0.0, float(t) * 1000.0)
+        except (TypeError, ValueError):
+            ms = 0.0
+        if ms <= kfs[0]["t"]:
+            return dict(kfs[0]["v"])
+        if ms >= kfs[-1]["t"]:
+            return dict(kfs[-1]["v"])
+        for i in range(len(kfs) - 1):
+            a, b = kfs[i], kfs[i + 1]
+            if a["t"] <= ms <= b["t"]:
+                span = b["t"] - a["t"]
+                if span <= 1e-9:
+                    return dict(b["v"])
+                p = (ms - a["t"]) / span
+                return _interp_filter(a["v"], b["v"], p)
+        return dict(kfs[-1]["v"])
+    f = _sanitize_filter(clip.get("filter"))
+    return dict(f) if f else {}
+
+
+def set_filter_keyframe(clip, t_ms, params):
+    """增/改一个滤镜关键帧。返回 (ok, msg)。允许只存 1 帧（同其它关键帧）。"""
+    if not isinstance(clip, dict):
+        return False, "clip 无效"
+    try:
+        t_ms = float(t_ms)
+    except (TypeError, ValueError):
+        return False, "t 必须是数字"
+    if t_ms < 0:
+        return False, "t 不能为负"
+    clean = _sanitize_filter(params)
+    if not clean:
+        return False, "滤镜参数全部无效"
+    cur = [dict(k) for k in filter_keyframes(clip)]
+    cur = [k for k in cur if abs(k["t"] - t_ms) >= 0.05]
+    cur.append({"t": round(t_ms, 1), "v": dict(clean)})
+    cur.sort(key=lambda x: x["t"])
+    clip[KF_KEY] = cur
+    if len(cur) >= 2:
+        clip.pop("filter", None)      # 关键帧生效时清静态值
+        return True, "滤镜关键帧 %d 个（已生效）" % len(cur)
+    return True, "滤镜关键帧 1 个（再加一个才开始生效）"
+
+
+def remove_filter_keyframe(clip, t_ms):
+    """删掉某时刻的滤镜关键帧。返回 (ok, msg)。"""
+    if not isinstance(clip, dict):
+        return False, "clip 无效"
+    cur = [dict(k) for k in filter_keyframes(clip)]
+    before = len(cur)
+    try:
+        t = float(t_ms)
+    except (TypeError, ValueError):
+        return False, "t 必须是数字"
+    cur = [k for k in cur if abs(k["t"] - t) >= 0.05]
+    if len(cur) == before:
+        return False, "该位置没有滤镜关键帧"
+    if len(cur) < 2:
+        clip.pop(KF_KEY, None)
+        return True, "关键帧不足 2 个，已清除全部（回到静态滤镜）"
+    clip[KF_KEY] = cur
+    return True, "剩 %d 个滤镜关键帧" % len(cur)
+
 def lip_bindings(proj, aid=None):
     """全量口型绑定：{figure_clip_id: {"voice","gain"}}（无绑定 = 空 dict）。
 
@@ -2964,6 +3119,12 @@ def _sanitize_clip(c, seen_clip_ids):
     # 滤镜（「特效」页改名后新增）：setTransform 参数的子集，脏值丢键不丢 clip
     _filt = _sanitize_filter(c.get("filter"))
     if _filt: out["filter"] = _filt
+    # ★ v3.11.10：滤镜关键帧（镜内滤镜渐变）。
+    # 与 alpha/gain/pan 同口径：允许只存 1 帧（用户正在加第一帧的中间状态），
+    # 「是否生效」由 filter_at 判 >=2，不由校验层判。
+    _fkf = filter_keyframes(c, min_n=1)
+    if _fkf:
+        out[KF_KEY] = _fkf
     # C2：motion / expression 透传（脏值丢键不丢 clip）
     mv = _sanitize_preset(c.get("motion"), _MT.motion_ids)
     ex = _sanitize_preset(c.get("expression"), _MT.expression_ids)

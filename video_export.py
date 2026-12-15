@@ -1887,14 +1887,36 @@ def _fx_chain(rgb, p, ctx, apply_bevel=None):
     np.clip(rgb, 0, 255, out=rgb)
 
 
-def _clip_filter_params(clip):
-    """取 clip 的滤镜参数（`clip["filter"]`），没有则 None。
+def _clip_filter_params(clip, t_abs=None):
+    """取 clip 在 t_abs 时刻的**生效滤镜参数**，没有则 None。
 
     v3.11.1 新增。为什么需要单独一个函数：`_sanitize_filter` 在
     video_model 里管「写进工程时的校验」，而导出端要的是「快速取出、
     没有就零开销」。这里只做类型判断，不重复校验（数据已在写入时校验过）。
+
+    ★ v3.11.10：支持 `filter_keyframes`（镜内滤镜渐变）。
+
+    原来这里只读 `clip["filter"]` 静态值，做不出「一段内慢慢变暗」——
+    参考片实测有 **5 段在镜头内部的明度渐变**，那是当前做不了的手法。
+
+    现在：
+      · 传了 t_abs 且 clip 有 >=2 帧滤镜关键帧 -> 按时刻插值（`V.filter_at`）
+      · 否则退回静态值（**零开销**，不做任何关键帧判断）
+
+    为什么 t_abs 默认 None：这个函数有 6 处调用方，其中一些（缓存键构造、
+    分类判断）只需要「有没有滤镜」而不关心时刻。给默认值避免全部改动。
     """
     try:
+        if t_abs is not None:
+            import video_model as _V
+            kfs = _V.filter_keyframes(clip, min_n=2)
+            if kfs:
+                try:
+                    st = float((clip or {}).get("start") or 0.0)
+                    rel = max(0.0, float(t_abs) - st)
+                except (TypeError, ValueError):
+                    rel = 0.0
+                return _V.filter_at(clip, rel) or None
         f = (clip or {}).get("filter")
         if isinstance(f, dict) and f:
             return f
@@ -1926,9 +1948,15 @@ def _clip_fx_applier(clip, ctx):
     演出指令（更高优先级，可以临时改掉片段观感），与预览端
     `webgal_preview` 的 `setFilter` 叠加顺序一致。
 
-    返回的回调就地修改 float32 RGB 数组（0..255），不返回值。
+    ★ v3.11.10：`ctx["t"]` 是绝对时刻，传给 `_clip_filter_params` 以支持
+    镜内滤镜渐变（`filter_keyframes`）。没有关键帧时退回静态值，零开销。
     """
-    params = _clip_filter_params(clip)
+    _t_abs = None
+    try:
+        _t_abs = float((ctx or {}).get("t"))
+    except (TypeError, ValueError):
+        _t_abs = None
+    params = _clip_filter_params(clip, _t_abs)
     if not params:
         return None
 
@@ -2754,7 +2782,7 @@ def _fx_cache_clear():
         _FIG_FX_CACHE.clear()
 
 
-def _bg_cache_key(jobs, W, H):
+def _bg_cache_key(jobs, W, H, t=None):
     """静态背景缓存键（仅 image 源：路径+mtime+布局+alpha+滤镜+画布尺寸）。
     视频/puppet 源逐帧变化，一律不缓存。
 
@@ -2791,7 +2819,7 @@ def _bg_cache_key(jobs, W, H):
                 _fa_key = None
         # 滤镜签名（无滤镜 -> None，保证老行为键完全不变）
         _fk = None
-        _fp = _clip_filter_params(_clp)
+        _fp = _clip_filter_params(_clp, t)
         if _fp:
             try:
                 import json as _js
@@ -2805,11 +2833,11 @@ def _bg_cache_key(jobs, W, H):
     return (W, H, tuple(ks))
 
 
-def _paste_bg_layer(bgc, jobs, W, H):
+def _paste_bg_layer(bgc, jobs, W, H, t=None):
     """bg_jobs 贴满背景层（v3.5.7：image 源的贴底结果按键缓存，跳过
     每帧重复的 resize+blend；滤镜在 bgc 副本上就地改，不污染缓存）。"""
     if not jobs: return
-    key = _bg_cache_key(jobs, W, H)
+    key = _bg_cache_key(jobs, W, H, t)
     if key is not None:
         with _CACHE_LOCK:
             cached = _BG_CACHE.get(key)
@@ -3695,7 +3723,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 if _tr0.get("kind") != "video" or _tr0.get("hidden"):
                     continue
                 _c0 = _track_clip_at(_tr0, t)
-                if _c0 is not None and _clip_filter_params(_c0):
+                if _c0 is not None and _clip_filter_params(_c0, t):
                     _clip_fx_any = True
                     break
         except Exception:
@@ -4041,7 +4069,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         with contextlib.suppress(Exception):
             _bg_clip0 = (bg_jobs[0][3]
                          if bg_jobs and len(bg_jobs[0]) > 3 else None)
-            _bg_cf = _clip_filter_params(_bg_clip0)
+            _bg_cf = _clip_filter_params(_bg_clip0, t)
             if _bg_cf and bg_fx:
                 _m = dict(_bg_cf)
                 _m.update(bg_fx)
@@ -4148,7 +4176,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 return
             # v3.5.8：静态背景 + 纯空间滤镜 -> 整层结果缓存（bgc 是
             # float32 全帧，copy ~8ms，替代 paste+chain 的 ~60ms）
-            bg_key = _bg_cache_key(bg_jobs, W, H)
+            bg_key = _bg_cache_key(bg_jobs, W, H, t)
             fsig = _fx_sig(bg_fx) if bg_key is not None else None
             ck2 = (bg_key, fsig) if fsig is not None else None
             # 命中前提：底层 _BG_CACHE 条目仍在——测试/清缓存语义下
@@ -4164,7 +4192,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     return
             # 非命中才分配 float32 bgc（命中路径零分配）
             bgc = np.zeros((H, W, 3), np.float32)
-            _paste_bg_layer(bgc, bg_jobs, W, H)
+            _paste_bg_layer(bgc, bg_jobs, W, H, t)
             if bg_fx: _fx_chain(bgc, bg_fx, ctx)
             np.clip(bgc, 0, 255, out=bgc)
             canvas[...] = bgc
@@ -4274,7 +4302,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # 顺序：clip 滤镜先过，槽位滤镜再覆盖（与预览端叠加顺序一致）。
                 _one_fx = fig_fx_by_slot.get(_sl)
                 _clip_obj = _j[4] if len(_j) > 4 else None
-                _clip_filt = _clip_filter_params(_clip_obj)
+                _clip_filt = _clip_filter_params(_clip_obj, t)
                 if _clip_filt and not _one_fx:
                     _one_fx = _clip_filt
                 elif _clip_filt and _one_fx:
@@ -4477,7 +4505,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             img = _mj[0]
             lay = _mj[1]
             _mc = _mj[2] if len(_mj) > 2 else None
-            _mcf = _clip_filter_params(_mc)
+            _mcf = _clip_filter_params(_mc, t)
             if _mcf and img is not None:
                 # 就地过滤镜：main 层是普通 RGB(A) uint8，转 float32 过滤镜链再转回。
                 # 注意：**滤镜失败只记一次错，不能静默**（第一版用

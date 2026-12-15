@@ -2123,6 +2123,15 @@ class VideoWorkbench(QWidget):
         self.btn_fx_clear.setToolTip("移除该片段的滤镜，回到原片观感")
         self.btn_fx_clear.clicked.connect(self._fx_clear)
         _fxr.addWidget(self.btn_fx_clear)
+        # ◇ 滤镜关键帧（v3.11.10，参考片有 5 段镜内滤镜渐变）
+        self.btn_fx_kf = ToolButton(FluentIcon.ADD, right)
+        self.btn_fx_kf.setFixedSize(28, 28)
+        self.btn_fx_kf.setToolTip(
+            "在播放头位置添加/删除**滤镜**关键帧\n"
+            "（至少 2 帧才生效；多帧 = 这段画面的观感平滑变化，\n"
+            "  例如「慢慢变暗进黑场」——参考片里 5 段都是这种手法）")
+        self.btn_fx_kf.clicked.connect(self._toggle_fx_keyframe)
+        _fxr.addWidget(self.btn_fx_kf)
         rl.addLayout(_fxr)
 
         # 常用参数微调（4 个滑块，覆盖 90% 的调需求）
@@ -6622,7 +6631,21 @@ class VideoWorkbench(QWidget):
             self._fx_loading = False
 
         # ---- 当前值回填 ----
+        #
+        # ★ v3.11.10：有关键帧时回填**播放头处的采样值**，而不是静态值。
+        # 否则用户拖动播放头滑块不动，看不出「这一刻滤镜是什么样」。
+        # 与 alpha / gain / pan 的回填口径一致。
+        import video_model as _V
+        _kfs = _V.filter_keyframes(c)
+        _kf_on = len(_kfs) >= 2
         cur = c.get("filter") if isinstance(c.get("filter"), dict) else None
+        if _kf_on:
+            try:
+                _st = float(c.get("start") or 0.0)
+                _rel = max(0.0, float(getattr(self, "_t", 0.0)) - _st)
+                cur = _V.filter_at(c, _rel) or None
+            except (TypeError, ValueError):
+                pass
         idx = 0
         label = "无滤镜"
         if cur:
@@ -6644,8 +6667,16 @@ class VideoWorkbench(QWidget):
             self._fx_loading = False
 
         # ---- 4 个滑块：按参数回填（百分比化，1.0 = 100%）----
-        specs = (("brightness", 1.0, 100.0), ("contrast", 1.0, 100.0),
-                 ("saturation", 1.0, 100.0), ("bevel", 1.0, 0.0))
+        #
+        # ★ v3.11.10 修：`mul` 原来写的是 1.0 —— 那是**错的量纲**。
+        # 滑块范围是 0~200（百分数），而参数是 0~3 的倍率，所以必须 ×100。
+        #
+        # 为什么以前没被发现：滤镜值大多就在 1.0 附近，
+        # `int(round(1.0 * 1.0)) = 1` 显示成 1%，看着「像个越界的 0」，
+        # 而用户实际很少盯着这个数字看；一有 0.4 或 1.8 这种值就露馅
+        # （0.4 -> 0%、1.8 -> 2%）。
+        specs = (("brightness", 100.0, 100.0), ("contrast", 100.0, 100.0),
+                 ("saturation", 100.0, 100.0), ("bevel", 100.0, 0.0))
         for key, mul, zero_default in specs:
             _sld, _sp = self.fx_sliders[key]
             if cur is None:
@@ -6664,9 +6695,17 @@ class VideoWorkbench(QWidget):
 
         with contextlib.suppress(Exception):
             n = len(cur or {})
-            self.fx_hint.setText(
-                ("已应用：%s（%d 个参数）" % (label, n)) if cur
-                else "无滤镜（可在下拉里选，或从左侧滤镜页拖卡片到片段上）")
+            if _kf_on:
+                self.fx_hint.setText(
+                    "◆ 滤镜关键帧 %d 个（当前显示播放头处采样：%d 个参数）"
+                    % (len(_kfs), n))
+            elif len(_kfs) == 1:
+                self.fx_hint.setText(
+                    "◆ 滤镜关键帧 1 个（再加一个才开始生效）")
+            else:
+                self.fx_hint.setText(
+                    ("已应用：%s（%d 个参数）" % (label, n)) if cur
+                    else "无滤镜（可下拉选、或从左侧滤镜页拖卡片到片段上）")
             self.fx_hint.setVisible(True)
 
     def _fx_write(self, params):
@@ -6747,8 +6786,105 @@ class VideoWorkbench(QWidget):
         self._fx_slider_changed(key)
 
     def _fx_clear(self):
-        """清除当前 clip 的滤镜。"""
+        """清除当前 clip 的滤镜（静态 + 关键帧全清）。"""
+        c = self._fx_current_clip()
+        if isinstance(c, dict):
+            # v3.11.10：关键帧也要一起清，否则「点了清除但画面还在变」
+            c.pop("filter_keyframes", None)
         self._fx_write(None)
+
+    # ---------- v3.11.10：滤镜关键帧（镜内滤镜渐变） ----------
+
+    def _toggle_fx_keyframe(self):
+        """在播放头处增/删**滤镜**关键帧。
+
+        ## 为什么要这个
+
+        参考片实测有 **5 段镜头内部的明度渐变**（如「68.1s 起 −90.6/1.63s
+        渐暗进黑场」）。在此之前 Muppet 的滤镜是「整段一个静态值」，
+        做不出这种镜内渐变。
+
+        数据：`clip["filter_keyframes"] = [{"t":毫秒, "v":{参数}}, ...]`
+        —— 注意值是**一整套滤镜参数**，不是单个数值（见 video_model 的说明）。
+
+        ## 行为
+
+        · 播放头处已有关键帧 -> 删掉它
+        · 否则用**当前面板上那套参数**（滑块/预设选出来的）加一帧
+        · 加了第 1 帧时明确提示「再加一个才开始生效」
+        """
+        c = self._fx_current_clip()
+        if not isinstance(c, dict):
+            TOAST.toast_warn(self, "先选中片段",
+                             "请先在时间轴上选一个视频片段", duration=2500)
+            return
+        # 播放头是否在该 clip 内
+        try:
+            st = float(c.get("start") or 0.0)
+            du = float(c.get("dur") or 0.0)
+            t = float(getattr(self, "_t", 0.0))
+        except (TypeError, ValueError):
+            TOAST.toast_warn(self, "无法取播放头", "", duration=2000)
+            return
+        if du <= 0 or not (st - 1e-6 <= t < st + du - 1e-6):
+            TOAST.toast_warn(
+                self, "播放头不在片段内",
+                "把播放头移到这个片段的时间范围内再加关键帧",
+                duration=3000)
+            return
+        rel_s = t - st
+        rel_ms = rel_s * 1000.0
+
+        import video_model as _V
+        exist = [k for k in _V.filter_keyframes(c)
+                 if abs(k["t"] - rel_ms) < 50]
+        if exist:
+            ok, msg = _V.remove_filter_keyframe(c, exist[0]["t"])
+        else:
+            # 用当前面板上那套参数
+            cur = c.get("filter")
+            base = dict(cur) if isinstance(cur, dict) else {}
+            if not base:
+                # 没设过滤镜：用滑块当前值拼一套
+                base = self._fx_params_from_sliders()
+            if not base:
+                TOAST.toast_warn(
+                    self, "没有可记录的滤镜",
+                    "先选一个预设或调一下滑块，再加关键帧",
+                    duration=3000)
+                return
+            ok, msg = _V.set_filter_keyframe(c, rel_ms, base)
+        if not ok:
+            TOAST.toast_warn(self, "滤镜关键帧", msg, duration=3000)
+            return
+        with contextlib.suppress(Exception):
+            self.push_history()
+        with contextlib.suppress(Exception):
+            self.timeline.refresh()
+        with contextlib.suppress(Exception):
+            self._after_edit()
+        with contextlib.suppress(Exception):
+            self._refresh_fx_ui(c)
+        TOAST.toast_ok(self, "滤镜关键帧", msg, duration=2400)
+
+    def _fx_params_from_sliders(self):
+        """把 4 个滑块的当前值拼成一套滤镜参数（百分比 -> 倍率）。"""
+        out = {}
+        for key in ("brightness", "contrast", "saturation"):
+            pair = (self.fx_sliders or {}).get(key)
+            if not pair:
+                continue
+            v = pair[0].value()
+            if v and abs(v - 100) > 0.5:
+                out[key] = round(v / 100.0, 3)
+        pair = (self.fx_sliders or {}).get("bevel")
+        if pair:
+            v = pair[0].value()
+            if v > 0:
+                out["bevel"] = round(v / 100.0, 3)
+                out.setdefault("bevelThickness", 12)
+                out.setdefault("bevelRotation", 30)
+        return out
 
     def _on_alpha_kf_selected(self, clip_id, t_ms):
         """时间轴上点选了某个不透明度关键帧圆点（v3.11.16）。

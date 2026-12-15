@@ -3340,6 +3340,77 @@ def _cmd_filter_get(wb, args):
     }
 
 
+def _cmd_filter_keyframe(wb, args):
+    """filter.keyframe{clip_id, t?, params?, remove?} -> 增/改/删单个滤镜关键帧。
+
+    ★ v3.11.10：镜内滤镜渐变（参考片实测有 5 段镜头内部的明度渐变，
+    这是之前做不了的手法）。
+
+    args:
+      clip_id   必填
+      t         可选，**clip 内相对**时刻（秒）。缺省 = 当前播放头
+      params    可选，这一帧的整组滤镜参数 dict。remove 时忽略
+      remove    true -> 删除该处的关键帧
+
+    数据形状：`clip["filter_keyframes"] = [{"t":毫秒, "v":{参数}}, ...]`。
+    语义：**值在两个关键帧之间逐键插值**（缺的键用相邻帧补齐，
+    布尔键按 p<0.5 取前半帧）。≥2 帧才生效；有关键帧时忽略静态
+    `clip["filter"]`。
+
+    与 `filter.set` 的分工：
+      · `filter.set`       改静态值（整段一个滤镜）
+      · `filter.keyframe`  改某一时刻的值（做渐变）
+    """
+    V = _vm()
+    c, err = _clip_of(wb, args)
+    if c is None:
+        return False, err, None
+    try:
+        dur = float(c.get("dur") or 0.0)
+        st = float(c.get("start") or 0.0)
+    except (TypeError, ValueError):
+        return False, "片段时长非法", None
+    if dur <= 0:
+        return False, "片段时长为 0", None
+
+    # t：缺省取播放头（相对 clip）
+    if args.get("t") is not None:
+        try:
+            tl = float(args.get("t"))
+        except (TypeError, ValueError):
+            return False, "t 非法", None
+    else:
+        try:
+            tl = float(getattr(wb, "_t", 0.0)) - st
+        except (TypeError, ValueError):
+            return False, "无法取播放头时刻", None
+    if tl < -1e-6 or tl > dur + 1e-6:
+        return False, ("t=%.3f 超出片段范围 0~%.3f 秒" % (tl, dur)), None
+    tl = max(0.0, min(dur, tl))
+
+    if args.get("remove"):
+        ok, msg = V.remove_filter_keyframe(c, tl * 1000.0)
+        if not ok:
+            return False, msg, None
+        _refresh(wb)
+        return True, msg, {"clip_id": c.get("id"),
+                           "keyframes": V.filter_keyframes(c)}
+
+    raw = args.get("params")
+    if not isinstance(raw, dict) or not raw:
+        return False, "params 必须是非空对象（这一帧的滤镜参数）", None
+    ok, msg = V.set_filter_keyframe(c, tl * 1000.0, raw)
+    if not ok:
+        return False, msg, None
+    _refresh(wb)
+    return True, msg, {
+        "clip_id": c.get("id"),
+        "keyframes": V.filter_keyframes(c),
+        "count": len(V.filter_keyframes(c)),
+        "effective": V.filter_keyframes_enabled(c),
+    }
+
+
 def _cmd_filter_set(wb, args):
     """设置单个 clip 的滤镜参数。args: clip_id?, params? / set? / clear?
 
@@ -4550,6 +4621,7 @@ _HANDLERS = {
     # v3.11.1：clip 级滤镜读写（film.filter 只能套预设，这两条可改任意参数）
     "filter.get": _cmd_filter_get,
     "filter.set": _cmd_filter_set,
+    "filter.keyframe": _cmd_filter_keyframe,
     "stage.effect": _cmd_stage_effect,
     "transition.set": _cmd_transition_set,
     "bgm.fade": _cmd_bgm_fade,
