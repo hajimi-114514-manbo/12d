@@ -423,6 +423,111 @@
 > 呈现什么」（合并后）。**改之前 inspect 看原貌，改之后 sample 验结果。**
 
 
+### `project.validate` ★ 导出前必跑
+
+工程自动体检，**六类检查统一出口**。
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `cats` | string/array | 全部 | 只跑某几类：`素材` / `时间轴` / `动画` / `画面` / `音频` / `导出` |
+| `samples` | int | 8 | 画面抽样点数（1~60） |
+| `render` | bool | true | 是否做渲染检查（`false` 更快，但查不出黑帧） |
+| `out_dir` | string | 用户主目录 | 检查磁盘空间用哪个目录 |
+
+```json
+{"cmd": "project.validate", "args": {}}
+{"cmd": "project.validate", "args": {"cats": "素材,导出", "render": false}}
+```
+
+返回统一格式：
+
+```jsonc
+{
+  "status": "ok" | "warning" | "error",
+  "errors": [...], "warnings": [...], "infos": [...],
+  "repairable_count": 16,
+  "checks": {
+    "素材":   {"checked": 86, "errors": 0, "warnings": 0, "infos": 0},
+    "时间轴": {"checked": 86, "errors": 0, "warnings": 0, "infos": 0},
+    "动画":   {"checked": 116, "errors": 0, "warnings": 14, "infos": 0},
+    "画面":   {"checked": 9, "errors": 0, "warnings": 0, "infos": 0},
+    "音频":   {"checked": 148, "errors": 0, "warnings": 2, "infos": 0},
+    "导出":   {"checked": 1, "errors": 0, "warnings": 0, "infos": 0}
+  },
+  "duration": 394.32,
+  "summary": "16 个警告；16 项可修（首要：表情 'anon/nf02' 不在已知表情表里 @ FIG-爱音 / c31）"
+}
+```
+
+每条 issue：
+
+```jsonc
+{
+  "code": "EXPR_UNKNOWN", "severity": "warning", "category": "动画",
+  "location": "FIG-爱音 / c31",
+  "message": "表情 'anon/nf02' 不在已知表情表里",
+  "suggested_fix": "用 catalog.get kind=expression 查可用键"
+}
+```
+
+### 六类各自的检查项（issue code 速查）
+
+| 类 | code | 严重度 | 含义 |
+|---|---|---|---|
+| 素材 | `SOURCE_MISSING` | error | 文件/目录不存在 |
+| | `SOURCE_EMPTY` | error | 0 字节 |
+| | `MODEL_INCOMPLETE` | warn | 模型目录缺 `model.json` |
+| 时间轴 | `TIMELINE_OVERLAP` | warn | 同轨视频片段重叠 |
+| | `CLIP_ZERO_DUR` | error | 片段时长为 0 |
+| | `CLIP_OVERFLOW` | warn | 超出工程时长（尾部会被截） |
+| 动画 | `MOTION_UNKNOWN` | warn | 动作不在已知表 |
+| | `EXPR_UNKNOWN` | warn | 表情不在已知表 ★ **最常见** |
+| | `KF_MALFORMED` | error | `layout.keyframes` 不是数组 |
+| | `KF_SINGLE` | info | 只有 1 帧（等于静态，不会动） |
+| | `LIP_ORPHAN` | warn | 口型绑定的语音已被删 |
+| 画面 | `NO_BACKGROUND` | warn | 该时刻没有背景层 |
+| | `FIGURE_OUT_OF_BOUND` | warn | 人物中心在画面外 |
+| | `FIGURE_TOO_SMALL` | info | `scale < 0.15` |
+| | `FIGURE_TRANSPARENT` | info | `alpha < 0.02` |
+| | `FRAME_BLACK` | error | 渲染出来几乎全黑 |
+| 音频 | `VOICE_MISSING` | warn | N/M 句台词没配音（**汇总成 1 条**） |
+| | `VOICE_FILE_MISSING` | error | 配音文件不存在 |
+| | `AUDIO_CLIPPING` | warn | 混音削波 |
+| | `AUDIO_SILENT` | warn | 整条混音几乎静音 |
+| | `AUDIO_OVERFLOW` | warn | 语音超出工程时长 |
+| | `VOICE_MIX_FAILED` | error | 有配音混音失败（已从成片消失） |
+| 导出 | `EXPORT_NO_FFMPEG` | error | 找不到 ffmpeg |
+| | `EXPORT_RESOLUTION` | error | 画布尺寸异常 |
+| | `EXPORT_NO_MULTIPLE` | warn | 宽高不是偶数（h264 要求） |
+| | `EXPORT_FPS` | warn | 帧率异常 |
+| | `EXPORT_DISK_LOW` | error | 输出盘 < 1 GB |
+| | `EXPORT_DISK_TIGHT` | warn | 空间不足估计量的 2 倍 |
+
+### 实测：在真实 8话 上查出 14 个真问题
+
+```
+warning  EXPR_UNKNOWN × 14
+  表情 'anon/nf02' 不在已知表情表里 @ FIG-爱音 / c31
+  表情 'anon/nf01' 不在已知表情表里 @ FIG-爱音 / c35
+  表情 'tomori/nf02' 不在已知表情表里 @ FIG-灯 / c16
+  ...（爱音 7 个 + 灯 7 个）
+```
+
+**这是真问题，不是误报**（已核实）：
+
+1. `motion_table.expression_ids()` 有 258 个表情，`anon/` 开头 28 个，
+   **没有 nf 系列**
+2. 把 `asset_library/figure/{anon,tomori}/**/model.json` 全扫一遍 ——
+   **所有模型目录的 `Expressions` 都是空的（0 个）**
+3. 所以 `anon/nf01` 既不在表里、也不在模型里 → **永远不生效**
+
+`set_preset()` 遇到无效 ID 不崩，只是静默不生效 ——
+典型的「看着设了、其实没效果」。以前没有任何地方能发现。
+
+> **`render=false` 的语义**：不做渲染检查时，`infos` 里会有一条
+> `VISUAL_SKIPPED` 明确说明「画面检查跳过了」。
+> **不会假装检查过** —— 没检查就是没检查。
+
 ### `effect` 字段：写命令的「效果自证」（v3.11.8）
 
 **背景**：曾经修过 5 个**静默失效** bug，全都是「命令返回 ok:true、
