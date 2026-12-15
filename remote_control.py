@@ -3447,6 +3447,228 @@ def _cmd_clip_remove(wb, args):
     return True, "已删除 clip %s（轨 %s）" % (cid, tr.get("name")), {"id": cid}
 
 
+def _cmd_clip_rapidcut(wb, args):
+    """clip.rapidcut -> 把一个片段按指定节奏切成多段（批量快切）。
+
+    ★ v3.11.13：参考片高潮段 24 个镜头、平均 0.603s、最短 6 帧。
+    手工切 24 刀极麻烦，而 `clip.split` 一次只能切一刀、切完 id 会变。
+
+    args（四种给法，一次只用一种）:
+      durations  [number]  每段时长（秒）。最后一段吃剩余部分
+      frames     [int]     每段帧数（按工程 fps 换算成秒）
+      count      int       均分成 N 段
+      span       [s0, s1]  可选：只在片段的这个区间内切（缺省 = 整段）
+
+    返回 data: {clip_id, cuts:[秒], segments:[{id,start,dur}], fps, note}
+
+    ## 实现要点
+
+    **倒序切分** —— 正序切第一刀后右段起点变了，后续切点全要重算；
+    倒序切则所有切点坐标始终有效。这是本命令与「连续调 24 次 split」
+    最本质的区别。
+    """
+    V = _vm()
+    cid = str(args.get("clip_id") or args.get("id") or "").strip()
+    tr, c, err = _find_clip_checked(wb, cid, args.get("track"))
+    if c is None:
+        return False, err, None
+
+    try:
+        s0 = float(c.get("start") or 0.0)
+        d0 = float(c.get("dur") or 0.0)
+    except (TypeError, ValueError):
+        return False, "片段起止时间非法", None
+    if d0 <= 0.05:
+        return False, "片段太短（%.3fs），无法快切" % d0, None
+
+    try:
+        fps = float(wb.proj.get("fps") or 30.0)
+    except (TypeError, ValueError):
+        fps = 30.0
+    if fps <= 0:
+        fps = 30.0
+
+    # ---- 切分区间 ----
+    span = args.get("span")
+    lo, hi = s0, s0 + d0
+    if isinstance(span, (list, tuple)) and len(span) >= 2:
+        try:
+            a, b = float(span[0]), float(span[1])
+        except (TypeError, ValueError):
+            return False, "span 必须是两个数字", None
+        # 允许给绝对时刻或片段内相对秒（都 <= 片段时长时按相对）
+        if a < s0 or b > s0 + d0:
+            a, b = s0 + a, s0 + b
+        lo = max(s0, min(a, b))
+        hi = min(s0 + d0, max(a, b))
+    total = hi - lo
+    if total <= 0.05:
+        return False, "切分区间太短（%.3f ~ %.3f）" % (lo, hi), None
+
+    # ---- 算出每段时长 ----
+    note = ""
+    seg_durs = []
+    if args.get("durations") is not None:
+        raw = args.get("durations")
+        if not isinstance(raw, (list, tuple)) or not raw:
+            return False, "durations 必须是非空数组", None
+        try:
+            seg_durs = [float(x) for x in raw]
+        except (TypeError, ValueError):
+            return False, "durations 里必须都是数字", None
+        if any(x <= 0 for x in seg_durs):
+            return False, "durations 里有 <=0 的值", None
+    elif args.get("frames") is not None:
+        raw = args.get("frames")
+        if not isinstance(raw, (list, tuple)) or not raw:
+            return False, "frames 必须是非空数组", None
+        try:
+            seg_durs = [float(x) / fps for x in raw]
+        except (TypeError, ValueError):
+            return False, "frames 里必须都是数字", None
+        if any(x <= 0 for x in seg_durs):
+            return False, "frames 里有 <=0 的值", None
+        note = "按 %gfps 换算" % fps
+    elif args.get("count") is not None:
+        try:
+            n = int(args.get("count"))
+        except (TypeError, ValueError):
+            return False, "count 必须是整数", None
+        if n < 2 or n > 240:
+            return False, "count 必须在 2~240（收到 %d）" % n, None
+        seg_durs = [total / n] * n
+        note = "均分 %d 段" % n
+    else:
+        return False, ("需要 durations / frames / count 之一"), None
+
+    # 时长和与区间的差
+    ssum = sum(seg_durs)
+    if ssum > total + 1e-6:
+        # 截断到区间末尾
+        acc = 0.0
+        cut = []
+        for x in seg_durs:
+            if acc + x >= total - 1e-6:
+                cut.append(total - acc)
+                break
+            cut.append(x)
+            acc += x
+        seg_durs = [x for x in cut if x > 1e-6]
+        note = (note + "；" if note else "") + \
+            "时长和 %.3fs 超过区间 %.3fs，已截断" % (ssum, total)
+    elif ssum < total - 1e-6:
+        seg_durs.append(total - ssum)
+        note = (note + "；" if note else "") + \
+            "末段补齐剩余 %.3fs" % (total - ssum)
+
+    if len(seg_durs) < 2:
+        return False, "切完只剩 1 段（时长给得太大）", None
+    # 每段至少 2 帧，否则肉眼看不到
+    min_dur = 2.0 / fps
+    too_short = [x for x in seg_durs if x < min_dur - 1e-6]
+    if too_short:
+        return False, ("有 %d 段短于 2 帧（%.3fs），快切没有意义；"
+                       "最小 %.3fs" % (len(too_short), min_dur, min(seg_durs))), None
+
+    # ---- 算切点（绝对时刻，不含两头）----
+    cuts = []
+    acc = lo
+    for x in seg_durs[:-1]:
+        acc += x
+        if lo + 0.02 < acc < hi - 0.02:
+            cuts.append(round(acc, 4))
+    if not cuts:
+        return False, "没算出有效切点（区间太短）", None
+
+    # ---- 先统一修 id（只做一次，避免每次 split 重定位）----
+    tr_name = str(tr.get("name") or "")
+    with contextlib.suppress(Exception):
+        import batch_ops as _BO
+        _newp, _st = _BO.fix_ids(wb.proj)
+        if any((_st or {}).values()):
+            wb.proj = _newp
+            c = None
+            for _t in V._tracks_of(wb.proj, getattr(wb, "_cur_aid", None)):
+                if not isinstance(_t, dict):
+                    continue
+                if str(_t.get("name")) != tr_name:
+                    continue
+                for _c in (_t.get("clips") or []):
+                    if not isinstance(_c, dict):
+                        continue
+                    if abs(float(_c.get("start") or 0) - s0) < 1e-6:
+                        tr, c = _t, _c
+                        break
+                if c is not None:
+                    break
+    if c is None:
+        return False, "切分前重新定位失败（工程结构已变）", None
+
+    # ---- ★ 倒序切分 ----
+    cur_id = str(c.get("id"))
+    done = []
+    for t in sorted(cuts, reverse=True):
+        try:
+            r = V.split_clip(wb.proj, cur_id, t)
+        except Exception as e:
+            return False, ("切分失败于 %.2fs: %s: %s"
+                           % (t, type(e).__name__, e)), None
+        if isinstance(r, tuple) and len(r) >= 3:
+            ok, msg, right_id = r[0], r[1], (r[2] if len(r) > 2 else None)
+        elif isinstance(r, tuple) and len(r) == 2:
+            ok, msg, right_id = r[0], r[1], None
+        else:
+            ok, msg, right_id = bool(r), "已切分", None
+        if not ok:
+            return False, "切分失败于 %.2fs: %s" % (t, msg), None
+        done.append(t)
+        # 继续切左半段（倒序时左半段是下一次的目标）
+        if right_id:
+            # 确认 cur_id 仍是左半段（split_clip 保留原 id 给左段）
+            pass
+
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb.timeline.refresh()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+
+    # ---- 回读实际分段 ----
+    segs = []
+    with contextlib.suppress(Exception):
+        for tc in V._tracks_of(wb.proj, getattr(wb, "_cur_aid", None)):
+            if not isinstance(tc, dict):
+                continue
+            if str(tc.get("name")) != tr_name:
+                continue
+            for cc in (tc.get("clips") or []):
+                if not isinstance(cc, dict):
+                    continue
+                cs = float(cc.get("start") or 0)
+                cd = float(cc.get("dur") or 0)
+                if cs >= lo - 0.01 and cs + cd <= hi + 0.02:
+                    segs.append({"id": cc.get("id"),
+                                 "start": round(cs, 3),
+                                 "dur": round(cd, 3)})
+            break
+    segs.sort(key=lambda x: x["start"])
+
+    msg = "已切成 %d 段（%d 刀）" % (len(seg_durs), len(done))
+    if note:
+        msg += "；" + note
+    return True, msg, {
+        "clip_id": c.get("id"),
+        "cuts": done,
+        "segments": segs,
+        "count": len(segs) or len(seg_durs),
+        "fps": fps,
+        "span": [round(lo, 3), round(hi, 3)],
+        "durations": [round(x, 3) for x in seg_durs],
+        "note": note,
+    }
+
+
 def _cmd_clip_split(wb, args):
     """在 t 处切分 clip。args: id, t, track（消歧）。"""
     cid = str(args.get("id") or "")
@@ -4822,6 +5044,8 @@ _HANDLERS = {
     "clip.trim": _cmd_clip_trim,
     "clip.remove": _cmd_clip_remove,
     "clip.split": _cmd_clip_split,
+    # v3.11.13：批量快切（参考片高潮段 24 镜 0.6s）
+    "clip.rapidcut": _cmd_clip_rapidcut,
     "film.filter": _cmd_film_filter,
     # v3.11.1：clip 级滤镜读写（film.filter 只能套预设，这两条可改任意参数）
     "filter.get": _cmd_filter_get,
