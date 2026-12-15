@@ -360,25 +360,47 @@ def apply(wb, proj, aid=None, codes=None, samples=8, render=False):
                                 "detail": "异常: %r" % (e,)})
 
         # EXPR_UNKNOWN / MOTION_UNKNOWN：删掉未知引用
+        # ★ v3.11.23：动作/表情清理**必须读模型**，不能只看全局表
+        #
+        # 全局 motion_table 覆盖不到次角色（实测漏 18% 动作 / 24% 表情），
+        # 只用它会把 `tsugumi/idle`（模型里真实存在的动作）当未知删掉
+        # —— 删的是能用的东西，属于数据丢失。
+        #
+        # 判定：全局表认 -> 留；全局表不认但模型有 -> 留；
+        #       两边都没有 -> 删；模型读不到 -> **不删**（无从判断）。
         for code, key, tbl in (("MOTION_UNKNOWN", "motion", "motion_ids"),
                                ("EXPR_UNKNOWN", "expression",
                                 "expression_ids")):
             if code not in want_codes:
                 continue
             n = 0
+            kept = 0
             try:
                 import motion_table as MT
+                import project_validate as _PV
                 valid = set(getattr(MT, tbl)() or [])
                 for _tr, c in clips:
                     v = c.get(key)
-                    if v and v not in valid:
-                        c.pop(key, None)
-                        n += 1
+                    if not v or v in valid:
+                        continue
+                    # 全局表不认 -> 看模型
+                    _mm, _me, _mok = _PV.clip_model_assets(c)
+                    mine = _mm if key == "motion" else _me
+                    if _mok and v in mine:
+                        kept += 1      # 模型里真有，保留
+                        continue
+                    if not _mok:
+                        kept += 1      # 读不到模型，不敢删
+                        continue
+                    c.pop(key, None)
+                    n += 1
+                _det = "删除 %d 个确认不存在的%s引用" % (
+                    n, "动作" if key == "motion" else "表情")
+                if kept:
+                    _det += "（另有 %d 个模型里存在/无法核实，已保留）" % kept
                 applied.append({"code": code, "ok": n > 0,
-                                "detail": "删除 %d 个未知%s引用"
-                                          % (n, "动作" if key == "motion"
-                                             else "表情"),
-                                "count": n})
+                                "detail": _det, "count": n,
+                                "kept": kept})
             except Exception as e:
                 applied.append({"code": code, "ok": False,
                                 "detail": "异常: %r" % (e,)})

@@ -114,10 +114,21 @@ def main():
         print("    %-22s ×%-2d %s" % (r["code"], r.get("count", 1),
                                       str(r.get("reason"))[:30]))
     codes = {r["code"] for r in (d.get("repairable") or [])}
+    # ★ v3.11.23：MOTION_UNKNOWN / EXPR_UNKNOWN 不再是无条件可修的。
+    #
+    # 现在要读 clip 所引用模型的 model.json 才能判「真的不存在」。
+    # 本测试的片段是 image 源（没有 model.json）-> 降级成
+    # MOTION_UNVERIFIED / EXPR_UNVERIFIED（INFO）-> **不该进 repairable**。
+    #
+    # 这是变正确：全局 motion_table 覆盖不到次角色（实测漏 18% 动作），
+    # 只按它判会删掉真实存在的动作（剧本创作 #504 报的数据丢失）。
     for want in ("EXPORT_NO_MULTIPLE", "EXPORT_FPS", "CLIP_ZERO_DUR",
-                 "KF_SINGLE", "FILTER_KEY_DEAD", "MOTION_UNKNOWN",
-                 "EXPR_UNKNOWN", "LIP_ORPHAN"):
+                 "KF_SINGLE", "FILTER_KEY_DEAD", "LIP_ORPHAN"):
         check("计划含 %s" % want, want in codes, "%r" % (sorted(codes),))
+    check("image 源的未知动作不进可修列表（读不到模型）",
+          "MOTION_UNKNOWN" not in codes, "%r" % (sorted(codes),))
+    check("image 源的未知表情不进可修列表（读不到模型）",
+          "EXPR_UNKNOWN" not in codes, "%r" % (sorted(codes),))
 
     print()
     print("=" * 74)
@@ -190,9 +201,13 @@ def main():
               abs(float((fig.get("filter") or {}).get("brightness", 0))
                   - 1.2) < 1e-6,
               "%r" % (fig.get("filter"),))
-        check("未知动作已删", "motion" not in fig,
+        # ★ v3.11.23：image 源读不到 model.json -> 无从判断 -> **不删**。
+        # 宁可留着（可能只是全局表没收录），也不误删真实存在的东西。
+        check("image 源的未知动作**保留**（读不到模型，无从判断）",
+              fig.get("motion") == "__nope_motion__",
               "%r" % fig.get("motion"))
-        check("未知表情已删", "expression" not in fig,
+        check("image 源的未知表情**保留**（读不到模型，无从判断）",
+              fig.get("expression") == "__nope_expr__",
               "%r" % fig.get("expression"))
         check("失效口型已解绑", "lip" not in fig, "%r" % fig.get("lip"))
     n_zero = sum(1 for tr in p["tracks"] for c in (tr.get("clips") or [])

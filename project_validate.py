@@ -44,6 +44,8 @@
 """
 
 import contextlib
+import io
+import json
 import os
 
 # 严重度
@@ -183,6 +185,115 @@ def check_timeline(V, proj, aid, bag, dur):
 #  ③ 动画（动作/表情/关键帧/口型）
 # ══════════════════════════════════════════════════════════════════
 
+# ══════════════════════════════════════════════════════════════════
+#  模型资产读取（v3.11.23）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么不能只用全局 motion_table
+#
+# 实测（2026-12-15）：
+#
+#     动作 104,641 条，全局表漏 19,313（18%）
+#     表情  39,669 条，全局表漏  9,675（24%）
+#     415 个模型里 284 个受影响
+#
+# 全局表只收了主线角色。`tsugumi` / `mana` / `umiri` 等次角色的整个
+# 命名空间都不在里面 -> 一律误报 MOTION_UNKNOWN -> `repair_apply`
+# 会把**真实能用**的动作删掉。这是数据丢失，比"没检出来"严重得多。
+#
+# ## 两种 model.json 结构都要认
+#
+#   ① 标准 Live2D：FileReferences.Motions（数组，每项 {Name, File}）
+#   ② 扁平：顶层 `motions` 是 **dict**（key 就是名字），
+#           顶层 `expressions` 是数组，每项 {name, file}
+#
+# 只认 ① 会把 ② 的模型全读成 0 条。我自己写验证脚本时就踩过这个坑
+# （第一次查 tsugumi 得到"动作 0 条"，差点以为报告是错的）。
+
+_MODEL_CACHE = {}
+
+
+def read_model_assets(model_dir):
+    """读某模型的 model.json -> (motions:set, expressions:set, ok:bool)。
+
+    `ok=False` 表示**读不到**（文件不存在/坏）—— 此时调用方不该报
+    "不存在"，因为无从判断。
+    """
+    key = str(model_dir or "")
+    hit = _MODEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out = (set(), set(), False)
+    p = os.path.join(key, "model.json") if key else ""
+    if not p or not os.path.isfile(p):
+        _MODEL_CACHE[key] = out
+        return out
+    try:
+        m = json.load(io.open(p, encoding="utf-8-sig"))
+    except Exception:
+        _MODEL_CACHE[key] = out
+        return out
+    if not isinstance(m, dict):
+        _MODEL_CACHE[key] = out
+        return out
+    mots, exps = set(), set()
+    # ① 标准结构
+    fr = m.get("FileReferences")
+    if isinstance(fr, dict):
+        mo = fr.get("Motions")
+        if isinstance(mo, list):
+            for x in mo:
+                if isinstance(x, dict) and x.get("Name"):
+                    mots.add(str(x["Name"]))
+        elif isinstance(mo, dict):
+            mots |= set(str(k) for k in mo)
+        ex = fr.get("Expressions")
+        if isinstance(ex, list):
+            for x in ex:
+                if isinstance(x, dict):
+                    n = x.get("Name") or x.get("name")
+                    if n:
+                        exps.add(str(n))
+    # ② 扁平结构
+    mo2 = m.get("motions")
+    if isinstance(mo2, dict):
+        mots |= set(str(k) for k in mo2)
+    elif isinstance(mo2, list):
+        for x in mo2:
+            if isinstance(x, dict):
+                n = x.get("Name") or x.get("name")
+                if n:
+                    mots.add(str(n))
+    ex2 = m.get("expressions")
+    if isinstance(ex2, list):
+        for x in ex2:
+            if isinstance(x, dict):
+                n = x.get("Name") or x.get("name")
+                if n:
+                    exps.add(str(n))
+    elif isinstance(ex2, dict):
+        exps |= set(str(k) for k in ex2)
+    ok = bool(mots or exps)
+    out = (mots, exps, ok)
+    _MODEL_CACHE[key] = out
+    return out
+
+
+def clip_model_assets(clip):
+    """clip 所引用模型的 (motions, expressions, ok)。
+
+    只对 puppet 源有意义；其它返回 ok=False。
+    """
+    src = (clip or {}).get("source") or {}
+    kind = src.get("kind")
+    p = str(src.get("path") or "")
+    if kind != "puppet" or not p:
+        return set(), set(), False
+    # path 可能是模型目录，也可能直接指向 model.json
+    d = p if os.path.isdir(p) else os.path.dirname(p)
+    return read_model_assets(d)
+
+
 def check_animation(V, proj, aid, bag):
     """动作/表情是否为已知键、keyframes 结构、口型绑定有效性。"""
     try:
@@ -202,17 +313,50 @@ def check_animation(V, proj, aid, bag):
             bag.mark("动画")
             if mids is not None:
                 mv = c.get("motion")
-                if mv and mv not in mids:
-                    bag.add("动画", "MOTION_UNKNOWN", WARN,
-                            "%s / %s" % (tr.get("name"), c.get("id")),
-                            "动作 %r 不在已知动作表里" % mv,
-                            "用 catalog.get kind=motion 查可用键")
                 ex = c.get("expression")
+                # ★ v3.11.23：全局表不认时，读**该 clip 自己的模型**
+                #
+                # 只用全局表会误报 18% 的动作（tsugumi 等次角色整个
+                # 命名空间不在表里），而 repair_apply 会删掉真动作。
+                _mm, _me, _mok = clip_model_assets(c)
+                _loc = "%s / %s" % (tr.get("name"), c.get("id"))
+
+                if mv and mv not in mids:
+                    if _mok and mv in _mm:
+                        pass          # 模型里真有 -> 正常，不报
+                    elif _mok and mv in _me:
+                        # 是表情名却写进 motion 字段 -> 写错字段
+                        bag.add("动画", "MOTION_IS_EXPR", INFO, _loc,
+                                "动作 %r 是**表情**名，写在 motion 字段"
+                                "不会生效；请改用 expression 字段" % mv, "")
+                    elif _mok:
+                        bag.add("动画", "MOTION_UNKNOWN", WARN, _loc,
+                                "动作 %r 在该模型的 model.json 里也没有"
+                                % mv, "查模型可用动作，或删掉这个引用")
+                    else:
+                        # 模型读不到 -> 无从判断，别报 UNKNOWN
+                        bag.add("动画", "MOTION_UNVERIFIED", INFO, _loc,
+                                "动作 %r 无法核实（读不到该模型的 "
+                                "model.json）" % mv, "")
+
                 if ex and ex not in eids:
-                    bag.add("动画", "EXPR_UNKNOWN", WARN,
-                            "%s / %s" % (tr.get("name"), c.get("id")),
-                            "表情 %r 不在已知表情表里" % ex,
-                            "用 catalog.get kind=expression 查可用键")
+                    if _mok and ex in _me:
+                        pass          # 模型里真有 -> 正常
+                    elif _mok and ex in _mm:
+                        # ★ 这条是重点：是动作名却写进 expression 字段
+                        bag.add("动画", "EXPR_IS_MOTION", WARN, _loc,
+                                "表情 %r 是**动作**名（在模型 motions 里），"
+                                "写进 expression 字段不会生效；"
+                                "要用请改用 motion 字段" % ex,
+                                "改成 motion，或换成真正的表情名")
+                    elif _mok:
+                        bag.add("动画", "EXPR_UNKNOWN", WARN, _loc,
+                                "表情 %r 在该模型的 model.json 里也没有"
+                                % ex, "查模型可用表情，或删掉这个引用")
+                    else:
+                        bag.add("动画", "EXPR_UNVERIFIED", INFO, _loc,
+                                "表情 %r 无法核实（读不到该模型的 "
+                                "model.json）" % ex, "")
             # keyframes 结构
             lay = c.get("layout") or {}
             kfs = lay.get("keyframes")
