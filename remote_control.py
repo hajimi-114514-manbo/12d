@@ -1717,6 +1717,115 @@ def _cmd_project_validate(wb, args):
     return True, res.get("summary") or "体检完成", res
 
 
+# ══════════════════════════════════════════════════════════════════
+#  effect 自证：统一包装（v3.11.12）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么不逐个改命令
+#
+# 要给 alpha.set / alpha.keyframe / audio.set / motion.set 各加 effect，
+# 手工改就是 4 个函数 × 2~3 处 return = 十几次 edit，每次都可能漏或错。
+# 更糟的是：以后新增命令又要重复一遍，而「漏接」这种缺陷**不报错**，
+# 只是某个命令悄悄没有 effect —— 正是本系列要消灭的那类问题。
+#
+# 所以做成装饰器：在 handler **外面**包一层 before/after 抓取。
+# 命令实现一字不改，逻辑只写一遍。
+#
+# ## 关键约束
+#
+# ① 绝不让验证失败导致命令失败 —— 命令已经成功改了工程，
+#    effect 只是附加信息。所以全包 suppress。
+# ② 拿不到 clip 就不加 effect（比如该命令支持批量操作时）。
+# ③ 只在 time_key 层能算出「最终生效值」时才做 sample 层。
+
+def _effect_wrap(fn, shadow_key=None, level="sample"):
+    """把 handler 包成「带 effect 返回」的版本。
+
+    ## 为什么要在**调用前**抓基线
+
+    第一版只在命令跑完后抓状态，于是 `effect.sample.changed` 永远是 false
+    （拿「现在」和「现在」比）。看起来有 effect 字段、实际毫无信息量
+    —— 这本身就是一种静默失效，正好是本系列要消灭的东西。
+
+    所以在 `fn(wb, args)` **之前**先 `catch_before()` 抓一份，
+    跑完再 `build()` 比对。
+    """
+    def wrapper(wb, args):
+        # ---- ① 调用前抓基线 ----
+        _before = {}
+        _clip = None
+        _track = None
+        _t_abs = 0.0
+        _lv = level
+        try:
+            import video_model as _V
+            import effect_verify as _EV
+            proj = getattr(wb, "proj", None) or {}
+            cid = str((args or {}).get("clip_id") or "").strip()
+            if cid:
+                _track, _clip = _V.find_clip(proj, cid)
+            else:
+                sid = getattr(wb, "_sel_clip", None)
+                if sid:
+                    _track, _clip = _V.find_clip(proj, sid)
+            if isinstance(_clip, dict):
+                if _track is None:
+                    _track = _find_track_of(proj, _clip)
+                _t_abs = float(getattr(wb, "_t", 0.0) or 0.0)
+                _before = _EV.catch_before(wb, _clip, _track, _t_abs,
+                                           level=_lv) or {}
+        except Exception:
+            _before = {}
+
+        # ---- ② 按老逻辑跑 ----
+        res = fn(wb, args)
+
+        # 不是标准三元组或失败 -> 原样返回
+        if not isinstance(res, tuple) or len(res) != 3:
+            return res
+        ok, msg, data = res
+        if not ok:
+            return res
+
+        # ---- ③ 改完，比对 ----
+        try:
+            if not isinstance(_clip, dict):
+                return res
+            import effect_verify as _EV
+            eff = _EV.build(_clip, _track, _t_abs,
+                            before_data=_before.get("data"),
+                            before_eff=_before.get("eff"),
+                            before_frame=_before.get("frame"),
+                            level=_lv, wb=wb, shadow_key=shadow_key)
+            # 补「改完的实际生效值」—— Agent 真正想知道的东西
+            try:
+                eff["now"] = _EV.sample_clip_effective(_clip, _track, _t_abs)
+            except Exception:
+                pass
+            if isinstance(data, dict):
+                data = dict(data)
+                data["effect"] = eff
+            else:
+                data = {"value": data, "effect": eff}
+            return ok, msg, data
+        except Exception:
+            return res
+    wrapper.__name__ = getattr(fn, "__name__", "wrapped")
+    wrapper.__doc__ = getattr(fn, "__doc__", None)
+    return wrapper
+
+
+def _find_track_of(proj, clip):
+    """在 proj 里找包含该 clip 的轨道。"""
+    if not isinstance(proj, dict):
+        return None
+    for tr in (proj.get("tracks") or []):
+        for c in (tr.get("clips") or []):
+            if c is clip:
+                return tr
+    return None
+
+
 def _cmd_state(wb, _args=None):
     tracks = len(wb.proj.get("tracks", []))
     clips = sum(len(t.get("clips", [])) for t in wb.proj.get("tracks", []))
@@ -4765,6 +4874,21 @@ _HANDLERS = {
     "lip.recalc": lambda wb, args: _lip_dispatch_render(wb, "lip.recalc", args),
     "lip.cover": lambda wb, args: _lip_dispatch(wb, "lip.cover", args),
 }
+
+# ★ v3.11.12：给「能定位到 clip 的写命令」统一包一层 effect 自证。
+# 做成装饰器而不是逐个改，见 _effect_wrap 的说明。
+_EFFECT_WRAPPED = {
+    "alpha.set":      ("alpha", "sample"),
+    "alpha.keyframe": ("alpha", "sample"),
+    "audio.set":      ("gain", "sample"),
+    "motion.set":     (None, "data"),
+    "expression.set": (None, "data"),
+}
+for _k, (_sk, _lv) in _EFFECT_WRAPPED.items():
+    if _k in _HANDLERS:
+        _HANDLERS[_k] = _effect_wrap(_HANDLERS[_k], shadow_key=_sk,
+                                     level=_lv)
+
 
 
 def _lip_dispatch(wb, cmd, args):
