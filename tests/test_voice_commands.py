@@ -70,9 +70,13 @@ for name in VC.HANDLERS:
     chk(name.startswith("voice."), "%s 命名空间正确" % name)
 
 print()
-print("== 不该存在的命令（V2/V3 还没做）")
-for bad in ("voice.map", "voice.synth", "voice.batch"):
-    chk(bad not in RC._HANDLERS, "%s 未注册（还没实现，不该出现）" % bad)
+print("== V2/V3 命令：v3.11.15 已实现，现在**应该**注册")
+# 这条断言原本是反的（`bad not in RC._HANDLERS`），因为当时 voice_commands.py
+# 明确写着「不暴露 voice.map / voice.synth / voice.batch —— 那是 V2/V3 的事」。
+# 2026-12-15 已实现这三条（8话 有 109/147 句没配音，是真实瓶颈），
+# 所以断言翻转为「必须注册」。**这是决策变更，不是测试放宽。**
+for _c in ("voice.map", "voice.synth", "voice.batch"):
+    chk(_c in RC._HANDLERS, "%s 已注册（v3.11.15 实现）" % _c)
 
 print()
 print("== 未知命令不崩")

@@ -1997,6 +1997,495 @@ def _cmd_edit_plan(wb, args):
     return True, msg, data
 
 
+# ══════════════════════════════════════════════════════════════════
+#  语音合成命令（v3.11.15）
+# ══════════════════════════════════════════════════════════════════
+
+def _voice_svc_ready(timeout=1.0):
+    """语音服务是否就绪 -> (ok, msg)。"""
+    try:
+        import voice_probe as VP
+        pr = VP.probe_local(timeout=timeout)
+        svc = (pr.get("service") or {})
+        if svc.get("ok"):
+            return True, "语音服务可用"
+        return False, ("语音服务未就绪（%s）；请先在资产管理→语音服务检测里"
+                       "确认服务可用" % (svc.get("error") or "连不上"))
+    except Exception as e:
+        return False, "语音探测模块不可用: %r" % (e,)
+
+
+def _voice_dialogue_of(wb):
+    """取当前幕的台词列表（**返回引用**，合成后要回写）。"""
+    proj = getattr(wb, "proj", None) or {}
+    dlg = proj.get("dialogue")
+    return dlg if isinstance(dlg, list) else []
+
+
+def _voice_find_line(wb, args):
+    """按 index / t 定位一句台词 -> (obj, idx, err)。"""
+    dlg = _voice_dialogue_of(wb)
+    if not dlg:
+        return None, -1, "工程里没有台词"
+    # index 优先
+    if args.get("index") is not None:
+        try:
+            i = int(args.get("index"))
+        except (TypeError, ValueError):
+            return None, -1, "index 必须是整数"
+        if not (0 <= i < len(dlg)):
+            return None, -1, ("index 超出范围 0~%d（收到 %d）"
+                              % (len(dlg) - 1, i))
+        obj = dlg[i]
+        if not isinstance(obj, dict):
+            return None, -1, "第 %d 句不是有效台词对象" % i
+        return obj, i, ""
+    # 按 t 找最近的一句
+    if args.get("t") is not None:
+        try:
+            t = float(args.get("t"))
+        except (TypeError, ValueError):
+            return None, -1, "t 必须是数字"
+        best, bi, bd = None, -1, 1e9
+        for i, d in enumerate(dlg):
+            if not isinstance(d, dict):
+                continue
+            try:
+                dt = float(d.get("t") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if abs(dt - t) < bd:
+                best, bi, bd = d, i, abs(dt - t)
+        if best is None or bd > 1.5:
+            return None, -1, ("%.2fs 附近没有台词（最近差 %.2fs）"
+                              % (t, bd if best is not None else -1))
+        return best, bi, ""
+    return None, -1, "需要 index 或 t 指定哪一句"
+
+
+def _cmd_voice_map(wb, args):
+    """voice.map -> 给角色分配参考音频（**不合成**，只写记忆）。
+
+    ★ v3.11.15。
+
+    args:
+      who       string  指定角色名。缺省 = 扫全部有台词的角色
+      ref       string  指定参考音频路径。缺省 = 从库里自动挑
+      dry_run   bool    只报告"会给谁分配什么"，不写记忆（默认 false）
+
+    返回 data: {mapped:[{who, ref, prompt_ok, note}], skipped:[{who, why}]}
+
+    为什么要单独一条：合成时**必须**有该角色的参考音频，否则会串音色。
+    先把映射理清、人工确认过，再批量合成，比"边合边碰运气"可靠。
+    """
+    try:
+        import voice_refs as VR
+    except Exception as e:
+        return False, "voice_refs 不可用: %r" % (e,), None
+
+    dlg = _voice_dialogue_of(wb)
+    who_filter = str(args.get("who") or "").strip()
+    ref = str(args.get("ref") or "").strip()
+    dry = bool(args.get("dry_run"))
+
+    # 收集角色
+    whos = []
+    for d in dlg:
+        if not isinstance(d, dict):
+            continue
+        w = str(d.get("who") or "").strip()
+        if not w:
+            continue
+        if who_filter and w != who_filter:
+            continue
+        if w not in whos:
+            whos.append(w)
+    if not whos:
+        return False, ("没有可分配的角色（%s）"
+                       % ("台词里 who 字段都为空" if not who_filter
+                          else "没有 %r 的台词" % who_filter)), None
+
+    mapped, skipped = [], []
+    # 参考音频库里的角色全名（用于短名 -> 全名匹配）
+    lib_roles = []
+    with contextlib.suppress(Exception):
+        lib_roles = list(VR.roles() or [])
+
+    def _resolve_role(w):
+        """工程里的角色名 -> 参考库里的全名。
+
+        ★ 必须做这一步：工程里常写短名（`爱音`/`灯`），
+        而参考库用全名（`千早爱音`/`高松灯`）。`match_role` 只做
+        精确+规范化匹配，**做不到**"短名是全名的后缀"。
+
+        实测（本机 8722 段参考音频、10 个角色）：
+            match_role(roles, "爱音") -> None
+            pick_ref("爱音")          -> ""
+            pick_ref("千早爱音")      -> 有 8722 段可用
+        所以不加这层，`voice.map` 会对全部短名角色报"库里没有"，
+        而实际上库里满载 —— 这种"数据在但找不到"最难查。
+        """
+        if not lib_roles:
+            return w, ""
+        # ① 精确
+        if w in lib_roles:
+            return w, "精确匹配"
+        # ② 官方 API
+        with contextlib.suppress(Exception):
+            hit = VR.match_role(lib_roles, w)
+            if hit:
+                return hit, "match_role"
+        # ③ 短名是全名的一部分（爱音 -> 千早爱音）
+        cands = [r for r in lib_roles if w and w in r]
+        if len(cands) == 1:
+            return cands[0], "部分匹配"
+        if len(cands) > 1:
+            # 多个候选：优先最短的（"长崎素世" 优先于 "长崎素世_夹"）
+            cands.sort(key=len)
+            return cands[0], "部分匹配（%d 个候选，取最短）" % len(cands)
+        # ④ 全名的一部分是短名（反向）
+        cands = [r for r in lib_roles if r and r in w]
+        if cands:
+            cands.sort(key=len, reverse=True)
+            return cands[0], "反向部分匹配"
+        return w, ""
+
+    for w in whos:
+        resolved, how = _resolve_role(w)
+        try:
+            if ref:
+                # 显式指定：校验它能配出 prompt_text
+                if not os.path.isfile(ref):
+                    skipped.append({"who": w, "why": "参考音频不存在"})
+                    continue
+                pt = ""
+                with contextlib.suppress(Exception):
+                    pt = VR.prompt_of(ref) or ""
+                if not pt:
+                    skipped.append({
+                        "who": w,
+                        "why": "该参考音频配不出 prompt_text"
+                               "（会让引擎降级 naive_infer，吞字风险）"})
+                    continue
+                if not dry:
+                    VR.select_ref(resolved, ref)
+                mapped.append({"who": w, "ref": os.path.basename(ref),
+                               "prompt_ok": True,
+                               "lib_role": resolved,
+                               "note": "显式指定"})
+            else:
+                # 自动挑：pick_ref(role) 返回路径或 ''；用解析后的全名
+                picked = ""
+                with contextlib.suppress(Exception):
+                    picked = VR.pick_ref(resolved) or ""
+                if not picked:
+                    # 退一步：看该角色已选的是什么
+                    sel = ""
+                    with contextlib.suppress(Exception):
+                        sel = (VR.selection_of(resolved) or {}).get("path") or ""
+                    if sel and os.path.isfile(sel):
+                        picked = sel
+                if not picked:
+                    skipped.append({
+                        "who": w,
+                        "why": ("库里没有该角色的可用参考音频"
+                                + ("（已按 %r 匹配）" % resolved
+                                   if resolved != w else "")),
+                        "lib_role": resolved,
+                    })
+                    continue
+                # 校验 prompt（require_prompt 会返回可用 prompt 或空）
+                pt = ""
+                with contextlib.suppress(Exception):
+                    pt = VR.require_prompt(resolved) or ""
+                if not pt:
+                    with contextlib.suppress(Exception):
+                        pt = VR.prompt_of(picked) or ""
+                if not pt:
+                    skipped.append({
+                        "who": w,
+                        "why": "挑到的 %s 配不出 prompt_text"
+                               % os.path.basename(picked),
+                        "lib_role": resolved})
+                    continue
+                if not dry:
+                    VR.select_ref(resolved, picked)
+                mapped.append({"who": w, "ref": os.path.basename(picked),
+                               "prompt_ok": True,
+                               "lib_role": resolved,
+                               "note": how or "自动挑选"})
+        except Exception as e:
+            skipped.append({"who": w, "why": "异常: %r" % (e,)})
+
+    msg = "已分配 %d 个角色" % len(mapped)
+    if dry:
+        msg = "[预演] 将分配 %d 个角色" % len(mapped)
+    if skipped:
+        msg += "，%d 个跳过" % len(skipped)
+    return True, msg, {"mapped": mapped, "skipped": skipped,
+                       "dry_run": dry, "total_who": len(whos)}
+
+
+def _cmd_voice_synth(wb, args):
+    """voice.synth{index?|t?, text?, who?} -> 合成**一句**台词的配音。
+
+    ★ v3.11.15：8话 有 109/147 句没配音，这是 Agent 交付成片的最后一道坎。
+
+    args:
+      index   int     第几句（0 基）。与 t 二选一
+      t       number  按时刻就近定位（±1.5s 内）
+      text    string  覆盖台词文本（缺省用台词自身）
+      who     string  覆盖角色（缺省用台词自身）
+      timeout number  合成超时秒数（默认 180）
+
+    返回 data: {index, who, text, voice:{path,dur,text}, elapsed_sec, probe}
+
+    ## 注意
+
+    · 合成是 HTTP 调用（GPT-SoVITS），几秒到几十秒。这是**同步阻塞**的
+      命令 —— 需要长任务请用 `voice.batch`（逐句、可查进度）。
+    · 必须先有该角色的参考音频（`voice.map` / `voice.refs.sel` 配）。
+      没有就**直接报错**，不回落引擎默认 ref.wav（那是别人的声音，会串音色）。
+    · 时长为 0 视为失败 —— 不出声的配音比没配音更坑（以为有了）。
+    """
+    try:
+        import voice_synth as VS
+        import voice_probe as VP
+    except Exception as e:
+        return False, "语音模块不可用: %r" % (e,), None
+
+    proj_dir = getattr(wb, "proj_dir", "") or ""
+    if not proj_dir or not os.path.isdir(proj_dir):
+        return False, ("工程目录不存在（%r）—— 请先 project.save"
+                       % proj_dir), None
+
+    # ★ 先做参数校验，再探活。
+    # 反过来的话「参数错了」会被「服务不通」掩盖 —— 用户看到的是
+    # "语音服务未就绪"，而真实原因是 index 越界，白折腾一轮。
+    # （第一版就是这个顺序，测试②的 4 条错误路径全被服务错误盖住了。）
+    obj, idx, err = _voice_find_line(wb, args)
+    if obj is None:
+        return False, err, None
+
+    text = str(args.get("text") or obj.get("text") or "").strip()
+    who = str(args.get("who") or obj.get("who") or "").strip()
+    if not text:
+        return False, "第 %d 句没有文本内容" % idx, None
+
+    # 探活（参数都对了才值得探）
+    ok_svc, msg_svc = _voice_svc_ready(timeout=1.5)
+    probe = {"ok": bool(ok_svc), "msg": msg_svc}
+    if not ok_svc:
+        return False, msg_svc, {"index": idx, "probe": probe}
+
+    try:
+        timeout = float(args.get("timeout") or 180.0)
+    except (TypeError, ValueError):
+        timeout = 180.0
+    timeout = max(10.0, min(600.0, timeout))
+
+    act = getattr(wb, "_cur_aid", None) or "a0"
+    t0 = time.time()
+    try:
+        ok, msg, info = VS.synth_line(proj_dir, act, idx, who, text)
+    except Exception as e:
+        return False, "合成异常: %s: %s" % (type(e).__name__, e), {
+            "index": idx, "probe": probe}
+    elapsed = round(time.time() - t0, 2)
+    if not ok:
+        return False, str(msg)[:300], {"index": idx, "probe": probe,
+                                       "elapsed_sec": elapsed}
+
+    # 回写台词
+    dur = None
+    try:
+        if isinstance(info, dict):
+            dur = float(info.get("dur") or 0.0) or None
+            path = str(info.get("path") or "")
+        else:
+            path = ""
+    except (TypeError, ValueError):
+        dur, path = None, ""
+    if not path:
+        return False, "合成返回成功但没有文件路径（异常）", {
+            "index": idx, "probe": probe, "raw": str(info)[:200]}
+    if dur is not None and dur <= 0.02:
+        return False, ("合成出来的音频时长 %.3fs（几乎无声）；"
+                       "已不写入，请检查参考音频/引擎" % dur), {
+            "index": idx, "probe": probe, "path": path}
+
+    obj["voice"] = {"path": path, "dur": dur,
+                    "text": str(text)}
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+    with contextlib.suppress(Exception):
+        wb.timeline.refresh()
+
+    data = {
+        "index": idx,
+        "who": who,
+        "text": text[:200],
+        "voice": {"path": path, "dur": dur,
+                  "file": os.path.basename(path)},
+        "elapsed_sec": elapsed,
+        "probe": probe,
+    }
+    return True, ("已合成第 %d 句（%s，%.2fs）"
+                  % (idx, who or "无角色", dur or 0.0)), data
+
+
+def _cmd_voice_batch(wb, args):
+    """voice.batch -> 批量合成配音（**逐句、每句独立成败**）。
+
+    ★ v3.11.15：8话 109 句待配。
+
+    args:
+      who        string  只做这个角色
+      only_missing bool  只做没配音的（默认 **true**）
+      limit      int     最多做几句（默认 0 = 不限；建议先给 5 试）
+      dry_run    bool    只列"会做哪些"，不真合成（默认 false）
+      timeout    number  单句超时（默认 120）
+      stop_on_error bool 一句失败就停（默认 false：继续做下一句）
+
+    返回 data: {total, planned, done, failed, skipped, items[], elapsed_sec}
+
+    ## 为什么逐句而不是一次性
+
+    · GPT-SoVITS 是**单实例**，并发会互相踩（结果串音/超时）
+    · 一句失败不该拖累其余（109 句里可能有几句参考音频缺失）
+    · 每句独立回报，Agent 能知道"哪几句没做成、为什么"
+    """
+    try:
+        import voice_synth as VS
+        import voice_probe as VP
+    except Exception as e:
+        return False, "语音模块不可用: %r" % (e,), None
+
+    proj_dir = getattr(wb, "proj_dir", "") or ""
+    if not proj_dir or not os.path.isdir(proj_dir):
+        return False, ("工程目录不存在（%r）—— 请先 project.save"
+                       % proj_dir), None
+
+    dlg = _voice_dialogue_of(wb)
+    if not dlg:
+        return False, "工程里没有台词", None
+
+    who_filter = str(args.get("who") or "").strip()
+    only_missing = args.get("only_missing")
+    only_missing = True if only_missing is None else bool(only_missing)
+    try:
+        limit = int(args.get("limit") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    dry = bool(args.get("dry_run"))
+    stop_on_error = bool(args.get("stop_on_error"))
+    try:
+        timeout = float(args.get("timeout") or 120.0)
+    except (TypeError, ValueError):
+        timeout = 120.0
+
+    # 挑出待做
+    plan = []
+    skipped = []
+    for i, d in enumerate(dlg):
+        if not isinstance(d, dict):
+            continue
+        w = str(d.get("who") or "").strip()
+        txt = str(d.get("text") or "").strip()
+        if who_filter and w != who_filter:
+            continue
+        if not txt:
+            skipped.append({"index": i, "why": "无文本"})
+            continue
+        has = isinstance(d.get("voice"), dict) and \
+            bool(d["voice"].get("path"))
+        if only_missing and has:
+            continue
+        plan.append(i)
+        if limit and len(plan) >= limit:
+            break
+
+    if not plan:
+        return True, ("没有需要合成的台词（共 %d 句%s）"
+                      % (len(dlg),
+                         "，都已配音" if only_missing else "")), {
+            "total": len(dlg), "planned": 0, "done": 0, "failed": 0,
+            "skipped": skipped[:20], "items": [], "dry_run": dry,
+        }
+
+    if dry:
+        items = []
+        for i in plan[:50]:
+            d = dlg[i]
+            items.append({"index": i,
+                          "who": str(d.get("who") or ""),
+                          "text": str(d.get("text") or "")[:60]})
+        return True, "[预演] 将合成 %d 句" % len(plan), {
+            "total": len(dlg), "planned": len(plan), "done": 0,
+            "failed": 0, "skipped": skipped[:20], "items": items,
+            "dry_run": True,
+        }
+
+    # 探活
+    ok_svc, msg_svc = _voice_svc_ready(timeout=1.5)
+    if not ok_svc:
+        return False, msg_svc, {"total": len(dlg), "planned": len(plan)}
+
+    act = getattr(wb, "_cur_aid", None) or "a0"
+    t_all = time.time()
+    done, failed, items = 0, 0, []
+    for i in plan:
+        d = dlg[i]
+        w = str(d.get("who") or "").strip()
+        txt = str(d.get("text") or "").strip()
+        t0 = time.time()
+        try:
+            ok, msg, info = VS.synth_line(proj_dir, act, i, w, txt)
+        except Exception as e:
+            ok, msg, info = False, "异常: %s: %s" % (type(e).__name__, e), None
+        el = round(time.time() - t0, 2)
+        if ok and isinstance(info, dict) and info.get("path"):
+            dur = None
+            with contextlib.suppress(Exception):
+                dur = float(info.get("dur") or 0.0) or None
+            if dur is None or dur > 0.02:
+                d["voice"] = {"path": info["path"], "dur": dur,
+                              "text": txt}
+                done += 1
+                items.append({"index": i, "who": w, "ok": True,
+                              "dur": dur, "elapsed_sec": el})
+                continue
+            ok, msg = False, "时长 %.3fs（几乎无声）" % (dur or 0.0)
+        failed += 1
+        items.append({"index": i, "who": w, "ok": False,
+                      "msg": str(msg)[:160], "elapsed_sec": el})
+        if stop_on_error:
+            break
+
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+    with contextlib.suppress(Exception):
+        wb.timeline.refresh()
+
+    total_el = round(time.time() - t_all, 1)
+    msg = "合成 %d 句成功，%d 句失败（共 %d 句待做，用时 %.1fs）" % (
+        done, failed, len(plan), total_el)
+    return True, msg, {
+        "total": len(dlg),
+        "planned": len(plan),
+        "done": done,
+        "failed": failed,
+        "skipped": skipped[:20],
+        "items": items[:100],
+        "elapsed_sec": total_el,
+        "dry_run": False,
+    }
+
+
 def _cmd_state(wb, _args=None):
     tracks = len(wb.proj.get("tracks", []))
     clips = sum(len(t.get("clips", [])) for t in wb.proj.get("tracks", []))
@@ -5256,6 +5745,10 @@ _HANDLERS = {
     "voice.list": lambda wb, args: _voice_dispatch("voice.list", args),
     "voice.stats": lambda wb, args: _voice_dispatch("voice.stats", args),
     "voice.validate": lambda wb, args: _voice_dispatch("voice.validate", args),
+    # v3.11.15：语音合成（8话 109 句待配的解法）
+    "voice.map": _cmd_voice_map,
+    "voice.synth": _cmd_voice_synth,
+    "voice.batch": _cmd_voice_batch,
     "voice.import": lambda wb, args: _voice_dispatch("voice.import", args),
     "voice.remove": lambda wb, args: _voice_dispatch("voice.remove", args),
     "voice.refs": lambda wb, args: _voice_dispatch("voice.refs", args),
