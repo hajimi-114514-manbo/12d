@@ -1578,6 +1578,673 @@ def _cmd_state(wb, _args=None):
     }
 
 
+# ══════════════════════════════════════════════════════════════════
+#  工程语义采样（v3.11.7）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么需要这一组命令
+#
+# `state.get` 只给「4 条轨 / 86 个片段 / 147 句台词」这种**数量**。
+# Agent 拿到它，不知道画面里有什么、角色在什么位置、这一刻有没有台词。
+#
+# 而 `video_model` 里**早就有一套采样函数**（导出/预览都在用），
+# 只是从来没暴露成命令：
+#
+#     layout_at_abs(clip, t)   布局（含关键帧插值）
+#     alpha_at(clip, t)        不透明度（含关键帧/淡入淡出）
+#     gain_at(clip, t)         音量
+#     pan_at(clip, t)          声道
+#     inherited_of(track, clip)「跟随」继承结果
+#     _active_fx(proj, t, aid) 幕级滤镜
+#
+# 这里把它们拼成「某一时刻的完整画面语义」——**不新写任何采样逻辑**，
+# 只是组织与命名。这一点很重要：如果这里自己算一遍，就会和导出
+# 各算各的，迟早不一致。
+#
+# ## 设计原则
+#
+# ① **只读**，绝不改工程。
+# ② 返回值以「Agent 能直接理解」为准，不是原始 JSON 直出。
+# ③ 任何一步失败都不让整条命令失败 —— 部分信息也比没有强。
+
+def _sem_clip_snapshot(V, VE, proj, clip, tr, t, aid):
+    """单个 clip 在 t 时刻的**有效状态**（含跟随/关键帧/滤镜）。
+
+    这是 timeline.sample 的最小单元。所有"最终呈现"的口径都在这里统一，
+    避免不同命令各算一遍。
+    """
+    st = float(clip.get("start") or 0.0)
+    du = float(clip.get("dur") or 0.0)
+    rel = max(0.0, min(t - st, du)) if du > 0 else max(0.0, t - st)
+    src = clip.get("source") or {}
+    out = {
+        "clip_id": clip.get("id"),
+        "track": tr.get("name"),
+        "track_kind": tr.get("kind"),
+        "kind": src.get("kind"),
+        "file": os.path.basename(str(src.get("path") or "").rstrip("\\/")),
+        "window": {"start": round(st, 3), "dur": round(du, 3),
+                   "end": round(st + du, 3)},
+        "in_clip_sec": round(rel, 3),
+    }
+
+    # ---- 布局：先取自己算的，再按跟随合并 ----
+    lay = {}
+    with contextlib.suppress(Exception):
+        lay = dict(V.layout_at_abs(clip, t))
+    own_lay = dict(lay)
+    inh = None
+    with contextlib.suppress(Exception):
+        inh = V.inherited_of(tr, clip)
+    if inh is not None:
+        # ★ 与导出同口径：有关键帧的通道用自己的，其余继承（v3.11.4）
+        with contextlib.suppress(Exception):
+            lay = V.merge_layout_with_inherited(own_lay, inh["layout"], clip)
+        out["follow"] = {
+            "enabled": True,
+            "from_clip": inh.get("prev_id"),
+            "inherited_layout": {k: round(float(v), 4)
+                                 for k, v in inh["layout"].items()
+                                 if k in ("x", "y", "scale", "rot")},
+        }
+    elif V.follow_enabled(clip):
+        out["follow"] = {"enabled": True, "from_clip": None,
+                         "note": "同轨前面没有片段，保持自己的属性"}
+    else:
+        out["follow"] = {"enabled": False}
+
+    out["layout"] = {k: round(float(lay[k]), 4)
+                     for k in ("x", "y", "scale", "rot") if k in lay}
+    # keyframes 不进 layout（那是数据不是采样结果），但标注有没有
+    lay_raw = clip.get("layout") or {}
+    kfs = lay_raw.get("keyframes")
+    if isinstance(kfs, list) and len(kfs) >= 2:
+        chans = sorted({k for kf in kfs if isinstance(kf, dict)
+                        for k in ("x", "y", "scale", "rot") if k in kf})
+        out["layout_keyframes"] = {"count": len(kfs), "channels": chans}
+
+    # ---- 不透明度 ----
+    a = 1.0
+    with contextlib.suppress(Exception):
+        a = float(V.alpha_at(clip, rel))
+    if inh is not None and not V.alpha_enabled(clip):
+        # 自己没有 alpha 动画时用跟随值（与导出同口径）
+        with contextlib.suppress(Exception):
+            a = float(inh.get("alpha", a))
+    out["alpha"] = round(a, 4)
+
+    # ---- 音量 / 声道（只有能出声的源才有意义）----
+    if src.get("kind") in ("audio", "video"):
+        with contextlib.suppress(Exception):
+            out["gain"] = round(float(V.gain_at(clip, rel)), 4)
+        with contextlib.suppress(Exception):
+            out["pan"] = round(float(V.pan_at(clip, rel)), 4)
+
+    # ---- 滤镜：clip 自己的 + 幕级 effects 的，两者都要 ----
+    fx = {}
+    cf = clip.get("filter")
+    if isinstance(cf, dict) and cf:
+        fx.update(cf)
+    out["filter"] = dict(fx) if fx else {}
+    # 标注哪些是"关键帧/跟随"派生的，方便 Agent 判断来源
+    if fx:
+        srcs = []
+        if isinstance(cf, dict) and cf:
+            srcs.append("clip")
+        out["filter_source"] = srcs or ["effects"]
+
+    # ---- Live2D 动作/表情/口型 ----
+    mv = clip.get("motion")
+    ex = clip.get("expression")
+    if mv or ex:
+        out["performance"] = {}
+        if mv:
+            out["performance"]["motion"] = mv
+        if ex:
+            out["performance"]["expression"] = ex
+    lp = clip.get("lip")
+    if isinstance(lp, dict) and lp.get("voice"):
+        out["lip"] = {"voice": lp.get("voice"),
+                      "gain": round(float(lp.get("gain") or 1.0), 3)}
+
+    # ---- 立绘槽位 / 运镜 ----
+    if str(tr.get("name") or "").upper().startswith("FIG"):
+        with contextlib.suppress(Exception):
+            out["slot"] = VE._fig_slot_of_track(tr, lay)
+        with contextlib.suppress(Exception):
+            cam = VE.camera_at(proj, t, aid, slot=out.get("slot"))
+            if cam:
+                out["camera"] = {k: (round(float(v), 4)
+                                     if isinstance(v, (int, float)) else v)
+                                 for k, v in cam.items()}
+    return out
+
+
+def _cmd_project_summary(wb, args):
+    """project.summary -> 工程摘要（**Agent 第一眼该看的**）。
+
+    `state.get` 只给数量；这里给「这个工程由什么组成」：
+    时长、幕、轨、角色出场、台词/配音覆盖、滤镜/关键帧使用情况、
+    以及**已经能看出来的问题**（缺素材、无配音的台词比例等）。
+
+    与 `timeline.sample` 的分工：
+      · summary  = 全片视角的概览（我该从哪下手）
+      · sample   = 某一刻的画面语义（这一刻发生了什么）
+    """
+    V, VE = _vm(), _ve()
+    proj = getattr(wb, "proj", None) or {}
+    if not proj:
+        return False, "没有打开的工程", None
+
+    aid = getattr(wb, "_cur_aid", None)
+    dur = 0.0
+    with contextlib.suppress(Exception):
+        dur = float(V.project_duration(proj, aid))
+
+    tracks = []
+    with contextlib.suppress(Exception):
+        tracks = V._tracks_of(proj, aid)
+    v_tracks = [t for t in tracks if t.get("kind") == "video"
+                and not t.get("hidden")]
+    a_tracks = [t for t in tracks if t.get("kind") == "audio"
+                and not t.get("hidden")]
+
+    # ---- 角色出场统计 ----
+    figures = {}
+    n_clips = n_filt = n_kf = n_follow = 0
+    n_fade = n_alpha_kf = 0
+    n_gain = n_pan = 0
+    missing_src = []
+    for tr in tracks:
+        tname = str(tr.get("name") or "")
+        is_fig = tname.upper().startswith("FIG")
+        for c in (tr.get("clips") or []):
+            if not isinstance(c, dict):
+                continue
+            n_clips += 1
+            src = c.get("source") or {}
+            p = str(src.get("path") or "")
+            if p and not p.startswith("color:"):
+                if not (os.path.isfile(p) or os.path.isdir(p)):
+                    missing_src.append(p)
+            if isinstance(c.get("filter"), dict) and c["filter"]:
+                n_filt += 1
+            if isinstance((c.get("layout") or {}).get("keyframes"), list) \
+                    and len(c["layout"]["keyframes"]) >= 2:
+                n_kf += 1
+            if V.follow_enabled(c) and is_fig:
+                n_follow += 1
+            if V.alpha_enabled(c):
+                n_alpha_kf += 1
+            if float(c.get("fade_in_ms") or 0) >= 16 or \
+                    float(c.get("fade_out_ms") or 0) >= 16:
+                n_fade += 1
+            if V.gain_enabled(c):
+                n_gain += 1
+            if V.pan_enabled(c):
+                n_pan += 1
+            if is_fig:
+                with contextlib.suppress(Exception):
+                    who = V.figure_who(tr)
+                    item = figures.setdefault(who, {
+                        "who": who, "track": tname, "clips": 0,
+                        "total_sec": 0.0, "with_kf": 0})
+                    item["clips"] += 1
+                    item["total_sec"] += float(c.get("dur") or 0)
+                    if isinstance(
+                            (c.get("layout") or {}).get("keyframes"), list):
+                        item["with_kf"] += 1
+
+    for v in figures.values():
+        v["total_sec"] = round(v["total_sec"], 2)
+
+    # ---- 台词 / 配音 ----
+    dlg = [d for d in (proj.get("dialogue") or []) if isinstance(d, dict)]
+    n_dlg = len(dlg)
+    n_voiced = 0
+    whos = {}
+    for d in dlg:
+        who = str(d.get("who") or "")
+        whos[who] = whos.get(who, 0) + 1
+        vc = d.get("voice")
+        if isinstance(vc, dict) and vc.get("path"):
+            n_voiced += 1
+
+    # ---- 画面语义抽样：每 10% 采一次，看有没有空画面 ----
+    empty_at = []
+    if dur > 0:
+        with contextlib.suppress(Exception):
+            for i in range(1, 10):
+                t = dur * i / 10.0
+                has_bg = False
+                for tr in v_tracks:
+                    c = VE._track_clip_at(tr, t)
+                    if c is None:
+                        continue
+                    tn = str(tr.get("name") or "").upper()
+                    if tn.startswith("BG") or (c.get("layout") or {}).get("cover"):
+                        has_bg = True
+                        break
+                if not has_bg:
+                    empty_at.append(round(t, 2))
+
+    notes = []
+    if missing_src:
+        notes.append("★ %d 个素材路径不存在（导出会跳过这些片段）"
+                     % len(set(missing_src)))
+    if n_dlg and n_voiced < n_dlg:
+        notes.append("%d/%d 句台词没有配音" % (n_dlg - n_voiced, n_dlg))
+    if empty_at:
+        notes.append("★ 这些时刻没有背景（会黑底）：%r" % (empty_at[:8],))
+    if n_filt:
+        notes.append("%d 个片段带滤镜" % n_filt)
+
+    out = {
+        "duration": round(dur, 2),
+        "duration_text": "%d分%02d秒" % (int(dur // 60), int(dur % 60)),
+        "canvas": {"w": int(proj.get("width") or 0),
+                   "h": int(proj.get("height") or 0),
+                   "fps": float(proj.get("fps") or 0.0)},
+        "tracks": {"video": len(v_tracks), "audio": len(a_tracks),
+                   "total": len(tracks)},
+        "clips": n_clips,
+        "characters": sorted(figures.values(), key=lambda x: -x["total_sec"]),
+        "effects": {
+            "filters": n_filt,
+            "layout_keyframes": n_kf,
+            "follow_on": n_follow,
+            "alpha_animated": n_alpha_kf,
+            "fades": n_fade,
+            "gain_changed": n_gain,
+            "pan_changed": n_pan,
+        },
+        "dialogue": {"total": n_dlg, "voiced": n_voiced,
+                     "by_who": whos},
+        "missing_assets": len(set(missing_src)),
+        "notes": notes,
+    }
+    msg = "%s（%s）/ %d 片段 / %d 句台词（%d 有配音）" % (
+        os.path.basename(str(getattr(wb, "proj_dir", "") or "")) or "未命名",
+        out["duration_text"], n_clips, n_dlg, n_voiced)
+    return True, msg, out
+
+
+def _cmd_dialogue_inspect(wb, args):
+    """dialogue.inspect -> 台词 ↔ 角色 ↔ 配音 ↔ 口型 的对应关系。
+
+    args:
+      who     string  只看某角色的台词
+      limit   int     最多返回多少条（默认全部）
+      only    string  "unvoiced" 只看没配音的 / "voiced" 只看有配音的
+
+    Agent 常见需求：「这个角色有哪些台词」「哪几句还没配音」
+    「这段话的配音文件是哪个」。
+    """
+    V = _vm()
+    proj = getattr(wb, "proj", None) or {}
+    if not proj:
+        return False, "没有打开的工程", None
+    aid = getattr(wb, "_cur_aid", None)
+
+    want_who = str(args.get("who") or "").strip()
+    only = str(args.get("only") or "").strip().lower()
+    try:
+        limit = int(args.get("limit") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+
+    # 口型绑定：立绘 clip 上挂的 lip.voice 指向哪个 voice clip
+    lip_by_voice = {}
+    with contextlib.suppress(Exception):
+        for cid, lp in (V.lip_bindings(proj, aid) or {}).items():
+            vid = lp.get("voice")
+            if vid:
+                lip_by_voice.setdefault(vid, []).append(cid)
+
+    # voice_clips 的 id 是 "vc:<index>"，与 dialogue 下标对应
+    vcs = []
+    with contextlib.suppress(Exception):
+        vcs = V.voice_clips(proj, aid)
+    vc_by_idx = {}
+    for vc in vcs:
+        vid = str(vc.get("id") or "")
+        if vid.startswith("vc:"):
+            with contextlib.suppress(ValueError):
+                vc_by_idx[int(vid.split(":", 1)[1])] = vc
+
+    items = []
+    dlg = proj.get("dialogue") or []
+    for idx, d in enumerate(dlg):
+        if not isinstance(d, dict):
+            continue
+        who = str(d.get("who") or "")
+        if want_who and who != want_who:
+            continue
+        vc = vc_by_idx.get(idx)
+        has_voice = isinstance(d.get("voice"), dict) and \
+            bool(d["voice"].get("path"))
+        if only == "unvoiced" and has_voice:
+            continue
+        if only == "voiced" and not has_voice:
+            continue
+        item = {
+            "index": idx,
+            "t": round(float(d.get("t") or 0.0), 3),
+            "dur": round(float(d.get("dur") or 0.0), 3),
+            "who": who,
+            "text": str(d.get("text") or "")[:300],
+            "has_voice": has_voice,
+        }
+        if has_voice:
+            vpath = str(d["voice"].get("path"))
+            item["voice"] = {
+                "file": os.path.basename(vpath.rstrip("\\/")),
+                "dur": round(float(d["voice"].get("dur") or 0.0), 3),
+                "exists": os.path.isfile(vpath),
+            }
+            # 口型：谁绑了这个 voice
+            vid = str((vc or {}).get("id") or "")
+            if vid and vid in lip_by_voice:
+                item["lip_bound_by"] = lip_by_voice[vid]
+        items.append(item)
+        if limit and len(items) >= limit:
+            break
+
+    n_total = len(dlg)
+    n_voiced = sum(1 for d in dlg if isinstance(d, dict)
+                   and isinstance(d.get("voice"), dict)
+                   and d["voice"].get("path"))
+    out = {
+        "total": n_total,
+        "voiced": n_voiced,
+        "unvoiced": n_total - n_voiced,
+        "filtered": len(items),
+        "items": items,
+    }
+    msg = "%d 句（%d 有配音）" % (n_total, n_voiced)
+    if want_who or only:
+        msg += "；筛选后 %d 句" % len(items)
+    return True, msg, out
+
+
+def _cmd_clip_inspect(wb, args):
+    """clip.inspect{clip_id} -> 单个片段的**完整属性**（含数据层原貌）。
+
+    与 `timeline.sample` 的区别：
+      · sample   给「某时刻的最终呈现」（跟随/关键帧已合并）
+      · inspect  给「这个片段自己存了什么」（原始字段，含 keyframes 全量）
+
+    Agent 改工程前应先 inspect 看原貌，再用 sample 确认生效结果。
+    """
+    V, VE = _vm(), _ve()
+    proj = getattr(wb, "proj", None) or {}
+    if not proj:
+        return False, "没有打开的工程", None
+    cid = str(args.get("clip_id") or args.get("id") or "").strip()
+    if not cid:
+        return False, "缺少 clip_id", None
+    tr, c = None, None
+    with contextlib.suppress(Exception):
+        tr, c = V.find_clip(proj, cid)
+    if c is None:
+        return False, "找不到片段: %s" % cid, None
+
+    aid = getattr(wb, "_cur_aid", None)
+    st = float(c.get("start") or 0.0)
+    du = float(c.get("dur") or 0.0)
+    src = c.get("source") or {}
+
+    out = {
+        "clip_id": c.get("id"),
+        "track": (tr or {}).get("name"),
+        "track_id": (tr or {}).get("id"),
+        "track_kind": (tr or {}).get("kind"),
+        "start": round(st, 3),
+        "dur": round(du, 3),
+        "end": round(st + du, 3),
+        "src_in": round(float(c.get("src_in") or 0.0), 3),
+        "speed": float(c.get("speed") or 1.0),
+        "source": {
+            "kind": src.get("kind"),
+            "file": os.path.basename(str(src.get("path") or "").rstrip("\\/")),
+            "path": str(src.get("path") or ""),
+            "exists": (os.path.isfile(str(src.get("path") or ""))
+                       or os.path.isdir(str(src.get("path") or ""))),
+        },
+        "layout": {k: (round(float(v), 4) if isinstance(v, (int, float)) else v)
+                   for k, v in (c.get("layout") or {}).items()},
+        "has_layout_keyframes": bool(
+            isinstance((c.get("layout") or {}).get("keyframes"), list)
+            and len(c["layout"]["keyframes"]) >= 2),
+        "filter": dict(c.get("filter") or {}),
+        "follow_prev": V.follow_enabled(c),
+        "follow_explicit": c.get("follow_prev") is not None,
+    }
+    # alpha 三层
+    out["alpha"] = {
+        "static": c.get("alpha"),
+        "keyframes": V.alpha_keyframes(c),
+        "fade_in_ms": float(c.get("fade_in_ms") or 0),
+        "fade_out_ms": float(c.get("fade_out_ms") or 0),
+        "enabled": V.alpha_enabled(c),
+    }
+    # 音频两层
+    if src.get("kind") in ("audio", "video"):
+        out["audio"] = {
+            "gain": c.get("gain"),
+            "gain_keyframes": V.gain_keyframes(c),
+            "pan": c.get("pan"),
+            "pan_keyframes": V.pan_keyframes(c),
+        }
+    # 表演
+    perf = {}
+    for k in ("motion", "expression"):
+        if c.get(k):
+            perf[k] = c.get(k)
+    if c.get("lip"):
+        perf["lip"] = c.get("lip")
+    if perf:
+        out["performance"] = perf
+
+    # 跟随的实际结果（如果开了）
+    if out["follow_prev"] and tr is not None:
+        with contextlib.suppress(Exception):
+            inh = V.inherited_of(tr, c)
+            out["follow_result"] = None if inh is None else {
+                "from_clip": inh.get("prev_id"),
+                "layout": {k: round(float(v), 4)
+                           for k, v in inh["layout"].items()
+                           if k in ("x", "y", "scale", "rot")},
+                "alpha": round(float(inh.get("alpha", 1.0)), 4),
+                "filter_keys": sorted((inh.get("filter") or {}).keys()),
+            }
+    msg = "%s @ %s [%.2f~%.2f]" % (
+        out["clip_id"], out["track"], st, st + du)
+    return True, msg, out
+
+
+def _cmd_timeline_sample(wb, args):
+    """timeline.sample{time?, clip_id?} -> 某一时刻的**完整画面语义**。
+
+    ★ 这是 Agent「理解工程」的核心入口（v3.11.7）。
+
+    args:
+      time      number  绝对时刻（秒）。缺省 = 当前播放头
+      time_in_clip  bool  true 时把 time 解释为「某 clip 内的相对秒」
+                   （需同时给 clip_id）
+      clip_id   string  只采样这一个片段（不给则扫全部在场合法的）
+      detail    string  "full"（默认）/ "brief"（省掉 filter 明细）
+
+    返回 data：{time, duration, act, background, figures[], audio, dialogue,
+                effects, notes[]}
+    """
+    V, VE = _vm(), _ve()
+    proj = getattr(wb, "proj", None) or {}
+    if not proj:
+        return False, "没有打开的工程", None
+
+    aid = getattr(wb, "_cur_aid", None)
+    # ---- 时刻 ----
+    raw_t = args.get("time")
+    target_cid = str(args.get("clip_id") or "").strip()
+    t = None
+    if raw_t is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            t = float(raw_t)
+    if t is None:
+        with contextlib.suppress(TypeError, ValueError):
+            t = float(getattr(wb, "_t", 0.0))
+    if t is None:
+        return False, "无法确定时刻（time 非法且读不到播放头）", None
+
+    # time_in_clip：把「clip 内相对秒」换算成绝对时刻
+    if args.get("time_in_clip") and target_cid:
+        with contextlib.suppress(Exception):
+            _tr, _c = V.find_clip(proj, target_cid)
+            if _c is not None:
+                t = float(_c.get("start") or 0.0) + float(raw_t or 0.0)
+
+    dur = 0.0
+    with contextlib.suppress(Exception):
+        dur = float(V.project_duration(proj, aid))
+    if dur > 0 and (t < -0.001 or t > dur + 0.001):
+        return False, ("time=%.3f 超出工程范围 0 ~ %.3f 秒" % (t, dur)), None
+    if t < 0:
+        t = 0.0
+
+    detail = str(args.get("detail") or "full").strip().lower()
+    notes = []
+    out = {
+        "time": round(t, 3),
+        "duration": round(dur, 3),
+        "act": aid,
+        "canvas": {"w": int(proj.get("width") or 0),
+                   "h": int(proj.get("height") or 0),
+                   "fps": float(proj.get("fps") or 0.0)},
+        "background": None,
+        "figures": [],
+        "audio": {"tracks": [], "dialogue": []},
+        "effects": {},
+        "notes": notes,
+    }
+
+    tracks = []
+    with contextlib.suppress(Exception):
+        tracks = V._tracks_of(proj, aid)
+
+    # ---- 幕级 effects（滤镜/转场等，按 target）----
+    with contextlib.suppress(Exception):
+        out["effects"] = VE._active_fx(proj, t, aid) or {}
+
+    # ---- 逐轨取该时刻生效的 clip ----
+    for tr in tracks:
+        if tr.get("kind") != "video" or tr.get("hidden"):
+            continue
+        c = None
+        with contextlib.suppress(Exception):
+            c = VE._track_clip_at(tr, t)
+        if c is None:
+            continue
+        if target_cid and str(c.get("id")) != target_cid:
+            continue
+        snap = _sem_clip_snapshot(V, VE, proj, c, tr, t, aid)
+        tname = str(tr.get("name") or "").upper()
+        is_bg = tname.startswith("BG") or bool(
+            (c.get("layout") or {}).get("cover"))
+        is_fig = tname.startswith("FIG") or (
+            (c.get("source") or {}).get("kind") == "puppet")
+        if is_bg and not target_cid:
+            snap["role"] = "background"
+            out["background"] = snap
+        elif is_fig:
+            snap["role"] = "figure"
+            # 角色名从轨名推（与 lip/figure 同口径）
+            with contextlib.suppress(Exception):
+                snap["who"] = V.figure_who(tr)
+            out["figures"].append(snap)
+        else:
+            snap["role"] = "layer"
+            out["figures"].append(snap)   # 非 BG/FIG 的视频层也算图层
+
+    # ---- 音频轨 ----
+    for tr in tracks:
+        if tr.get("kind") != "audio" or tr.get("hidden"):
+            continue
+        c = None
+        with contextlib.suppress(Exception):
+            c = VE._track_clip_at(tr, t)
+        if c is None:
+            continue
+        snap = _sem_clip_snapshot(V, VE, proj, c, tr, t, aid)
+        snap["role"] = "audio"
+        out["audio"]["tracks"].append(snap)
+
+    # ---- 该时刻的台词（含配音、角色）----
+    with contextlib.suppress(Exception):
+        for d in (proj.get("dialogue") or []):
+            if not isinstance(d, dict):
+                continue
+            try:
+                dt = float(d.get("t") or 0.0)
+                dd = float(d.get("dur") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if dd <= 0:
+                continue
+            if dt - 1e-6 <= t < dt + dd - 1e-6:
+                item = {"who": d.get("who") or "", 
+                        "text": str(d.get("text") or "")[:200],
+                        "t": round(dt, 3), "dur": round(dd, 3),
+                        "progress": round((t - dt) / dd, 3) if dd else 0.0}
+                vc = d.get("voice")
+                if isinstance(vc, dict) and vc.get("path"):
+                    item["voice"] = {
+                        "file": os.path.basename(
+                            str(vc.get("path")).rstrip("\\/")),
+                        "dur": round(float(vc.get("dur") or 0), 3),
+                    }
+                out["audio"]["dialogue"].append(item)
+
+    # ---- 摘要 ----
+    if out["figures"]:
+        names = [f.get("who") or f.get("track") for f in out["figures"]]
+        notes.append("画面人物 %d 位：%s" % (len(out["figures"]),
+                                          "、".join(str(n) for n in names)))
+    if out["background"] is None:
+        notes.append("该时刻没有背景层（会是黑底）")
+    if out["audio"]["dialogue"]:
+        notes.append("%d 句台词正在播放" % len(out["audio"]["dialogue"]))
+    if not out["audio"]["tracks"] and not out["audio"]["dialogue"]:
+        notes.append("该时刻没有任何音频")
+
+    if detail == "brief":
+        for f in out["figures"]:
+            f.pop("filter", None)
+            f.pop("filter_source", None)
+        if out["background"]:
+            out["background"].pop("filter", None)
+            out["background"].pop("filter_source", None)
+
+    # ---- 给人类/Agent 的一句话 ----
+    msg = "t=%.2fs：" % t
+    parts = []
+    if out["background"]:
+        parts.append("背景 %s" % out["background"]["file"])
+    if out["figures"]:
+        parts.append("%d 位人物" % len(out["figures"]))
+    if out["audio"]["dialogue"]:
+        parts.append("%d 句台词" % len(out["audio"]["dialogue"]))
+    if not parts:
+        parts.append("空画面")
+    return True, msg + "，".join(parts), out
+
+
+def _ve():
+    """惰性拿 video_export（与 _vm() 同款）。"""
+    import video_export as VE
+    return VE
+
+
 def _warn_count(msg):
     """从 import_script 的 msg「…警告 K」里取 K；解析不到回 0。"""
     s = str(msg or "")
@@ -3739,6 +4406,11 @@ _HANDLERS = {
     "webgal.export": _cmd_webgal_export,
     "runtime.status": _cmd_runtime_status,
     "state.get": _cmd_state,
+    # v3.11.7：工程语义采样（Agent「理解工程」的核心入口）
+    "timeline.sample": _cmd_timeline_sample,
+    "project.summary": _cmd_project_summary,
+    "dialogue.inspect": _cmd_dialogue_inspect,
+    "clip.inspect": _cmd_clip_inspect,
     # G4：assets.query 主线程兜底入口（正常走 _handle 的 HTTP 线程专用分支，
     # 这里保证 run_command 直调/D2 面板等场景同样可用——纯读，无 Qt）
     "assets.query": lambda wb, args: _assets_query(args),

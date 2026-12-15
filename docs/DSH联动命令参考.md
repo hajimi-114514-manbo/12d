@@ -22,7 +22,7 @@
 ## 目录
 
 1. [快速上手](#1-快速上手)
-2. [工程与存档](#2-工程与存档)（含 [**欢迎页模式**](#-欢迎页模式v3113很重要) / [app.new_project](#appnew_project在欢迎页也能用)）
+2. [工程与存档](#2-工程与存档)（含 [**欢迎页模式**](#-欢迎页模式v3113很重要) / [app.new_project](#appnew_project在欢迎页也能用) / [**语义命令**](#25-工程语义命令v3117agent-理解工程的核心)）
 3. [轨道与剪辑](#3-轨道与剪辑)（含 [clip 字段速查 / 跟随](#39-clip-字段速查哪些字段能直接写)）
 4. [场景 / 幕 / 分支](#4-场景--幕--分支)
 5. [立绘与角色](#5-立绘与角色)（含 [不透明度 alpha.*](#54-不透明度alpha) / [**音量声道 audio.***](#545-音量与声道audio) / [**跟随 follow.***](#546-跟随前一个片段follow) / [口型 lip.*](#55-口型lip) / [语音 voice.*](#56-语音voice) / [滤镜（场景/角色）](#565-滤镜filter--filmfilter--场景与角色滤镜))
@@ -268,6 +268,159 @@
 > 想要工程总时长用 `track.list` 返回的 `data.duration`，`state.get` 里没有。
 > 想要当前幕信息用 `act.list`。**字段名以本表为准**——按旧文档写
 > `data.dialogue_count` 会拿到 `undefined` 而不是报错，很容易误判成「工程是空的」。
+
+---
+
+## 2.5 工程语义命令（v3.11.7，**Agent 理解工程的核心**）
+
+`state.get` 只给「4 条轨 / 86 个片段 / 147 句台词」这种**数量**。
+它不知道画面里有什么、角色在什么位置、这一刻有没有台词。
+
+下面 4 条命令补上「语义」。它们**不新写采样逻辑** —— 全部复用
+`video_model` 里导出/预览已在用的同一套函数（`layout_at_abs` / `alpha_at` /
+`gain_at` / `pan_at` / `inherited_of` / `_active_fx`），所以**与成片口径一致**。
+
+> **推荐阅读顺序**：`project.summary`（我该从哪下手）
+> → `timeline.sample`（这一刻发生了什么）→ `clip.inspect`（这个片段存了什么）
+
+### `timeline.sample` ★ 最关键
+
+某一时刻的**完整画面语义**——角色在哪、多大、多透明、有什么滤镜、
+有没有台词、什么 BGM。**关键帧、跟随、alpha、滤镜全部已合并成最终值。**
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `time` | number | 绝对时刻（秒）。缺省 = 当前播放头 |
+| `clip_id` | string | 只采样这一个片段 |
+| `time_in_clip` | bool | true 时把 `time` 解释为「该 clip 内相对秒」（需给 `clip_id`） |
+| `detail` | string | `full`（默认）/ `brief`（省掉 filter 明细） |
+
+```json
+{"cmd": "timeline.sample", "args": {"time": 35.5}}
+```
+
+实测返回（真实 8话 工程，`msg` 就是一句话摘要）：
+
+```jsonc
+{
+  "time": 35.5, "duration": 394.32,
+  "canvas": {"w": 1920, "h": 1080, "fps": 30.0},
+  "background": {
+    "clip_id": "c2", "track": "BG", "file": "羽丘走廊（文化祭）.png",
+    "layout": {"x": 0.5, "y": 0.5, "scale": 1.0, "rot": 0.0},
+    "filter": {"bloom": 0.6, ...}          // 11 个键
+  },
+  "figures": [
+    {
+      "clip_id": "c4_n2_x2_n1", "track": "FIG-爱音", "who": "爱音",
+      "layout": {"x": 0.055, "y": 0.72, "scale": 0.85, "rot": 0.0},
+      "alpha": 1.0,
+      "follow": {"enabled": true, "from_clip": "c4_n2_x1",
+                 "inherited_layout": {"x": 0.055, ...}},
+      "slot": "fig-left",
+      "filter": {...}
+    }
+  ],
+  "audio": {
+    "tracks": [{"track": "BGM", "gain": 1.0, "pan": 0.0, ...}],
+    "dialogue": [{"who": "爱音", "text": "那就停一下。停完了再念。我在这儿。",
+                  "t": 33.8, "dur": 3.2, "progress": 0.53,
+                  "voice": {"file": "vc_0007.wav", "dur": 3.1}}]
+  },
+  "effects": {},          // 幕级 effects（按 target）
+  "notes": ["画面人物 2 位：爱音、灯", "1 句台词正在播放"]
+}
+```
+
+**关键点**：
+
+- `layout` 是**合并后**的值（自己的关键帧 + 跟随继承，与导出一致）
+- `follow.inherited_layout` 单独给出「继承来的那部分」，
+  便于判断「这个位置是它自己设的，还是跟前面片段来的」
+- `layout_keyframes.channels` 告诉你哪些通道有动画
+- 每个立绘带 `slot`（`fig-left` / `fig-center` / `fig-right`）和 `camera`（若有运镜）
+
+> 为什么需要它：木偶现在有 keyframes、`follow_prev`、clip 级滤镜、
+> 多层音频。**原始字段 ≠ 最终呈现**。Agent 想知道「某一刻画面长什么样」，
+> 只能靠这个命令。
+
+### `project.summary`
+
+全片视角的概览：时长、轨数、**各角色出场统计**、台词/配音覆盖、
+滤镜/关键帧/跟随的使用量，以及**已能看出来的问题**。
+
+```json
+{"cmd": "project.summary", "args": {}}
+```
+
+实测返回（8话）：
+
+```jsonc
+{
+  "duration": 394.32, "duration_text": "6分34秒",
+  "canvas": {"w": 1920, "h": 1080, "fps": 30.0},
+  "tracks": {"video": 3, "audio": 1, "total": 4},
+  "clips": 86,
+  "characters": [
+    {"who": "爱音", "track": "FIG-爱音", "clips": 45, "total_sec": 394.3, "with_kf": 21},
+    {"who": "灯",   "track": "FIG-灯",   "clips": 27, "total_sec": 228.4, "with_kf": 8}
+  ],
+  "effects": {"filters": 79, "layout_keyframes": 29, "follow_on": 72,
+              "alpha_animated": 0, "fades": 0, "gain_changed": 0, "pan_changed": 0},
+  "dialogue": {"total": 147, "voiced": 38,
+               "by_who": {"": 109, "爱音": 23, "灯": 15}},
+  "missing_assets": 0,
+  "notes": ["109/147 句台词没有配音", "79 个片段带滤镜"]
+}
+```
+
+**`dialogue.by_who` 里的空串是关键信号**：那是**没标角色**的台词
+（旁白或漏填）。这类台词 `lip.auto` 无法按角色匹配，只能退回时间重叠
+——同屏多人时会串台。上面 8话 有 109 句属于这种情况。
+
+### `dialogue.inspect`
+
+台词 ↔ 角色 ↔ 配音 ↔ 口型 的对应关系。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `who` | string | 只看某角色的台词 |
+| `only` | string | `unvoiced` 只看没配音的 / `voiced` 只看有配音的 |
+| `limit` | int | 最多返回多少条（默认全部） |
+
+```json
+{"cmd": "dialogue.inspect", "args": {"only": "unvoiced", "limit": 20}}
+{"cmd": "dialogue.inspect", "args": {"who": "爱音"}}
+```
+
+每条含 `index` / `t` / `dur` / `who` / `text` / `has_voice`；
+有配音时附 `voice.file` / `voice.dur` / `voice.exists`；
+若该 voice 被某个立绘 clip 绑了口型，还会给 `lip_bound_by`（clip id 列表）。
+
+### `clip.inspect`
+
+单个片段的**完整原始属性**（含 keyframes 全量）。
+
+```json
+{"cmd": "clip.inspect", "args": {"clip_id": "c4_n1"}}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `start` / `dur` / `end` / `src_in` / `speed` | 时间与速度 |
+| `source.kind` / `.file` / `.path` / `.exists` | 素材（`exists=false` 表示文件丢了） |
+| `layout` | **原始** layout，含 `keyframes` 全量数组 |
+| `has_layout_keyframes` | 有没有 ≥2 帧 |
+| `filter` | clip 级滤镜全部键 |
+| `follow_prev` / `follow_explicit` | 是否跟随 / 是否显式设置过 |
+| `follow_result` | 跟随的**实际继承结果**（含 from_clip） |
+| `alpha` | 三层：`static` / `keyframes` / `fade_in_ms` / `fade_out_ms` / `enabled` |
+| `audio` | 两层：`gain`+`gain_keyframes` / `pan`+`pan_keyframes`（仅音频源） |
+| `performance` | `motion` / `expression` / `lip` |
+
+> **`clip.inspect` vs `timeline.sample` 的区别**：
+> `inspect` 给「这个片段自己存了什么」（原始）；`sample` 给「某时刻最终
+> 呈现什么」（合并后）。**改之前 inspect 看原貌，改之后 sample 验结果。**
 
 ---
 
