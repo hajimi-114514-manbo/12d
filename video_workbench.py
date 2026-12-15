@@ -3797,16 +3797,34 @@ class VideoWorkbench(QWidget):
             self._asset_host_watched = True
 
     def _filter_tree(self):
-        """滤镜页左侧分类树（v3.11.1：场景 / 角色 两组）。"""
+        """滤镜页左侧分类树。
+
+        ★ v3.11.21：从两类扩到**三类**（用户要求，参考素材库那种分组）：
+
+            场景滤镜  13 条  只作用背景层
+            人物滤镜  19 条  只作用立绘层
+            通用滤镜  19 条  与层无关（**高斯模糊**、暗角、胶片、故障、柔光）
+
+        「通用」这一类不是凑数 —— 它装的是与作用层无关的效果。强行归到
+        场景/人物会误导用户以为「模糊只能给背景用」。
+        """
         try:
             import film_filters as FF
             self._tree_add("场景滤镜", "场景滤镜",
                            count=len(FF.SCENE_FILTERS), has_children=False,
                            on_click=lambda _w, s="场景滤镜":
                            self._tree_pick(s))
-            self._tree_add("角色滤镜", "角色滤镜",
+            self._tree_add("人物滤镜", "人物滤镜",
                            count=len(FF.ROLE_FILTERS), has_children=False,
-                           on_click=lambda _w, s="角色滤镜":
+                           on_click=lambda _w, s="人物滤镜":
+                           self._tree_pick(s))
+            _n_common = 0
+            with contextlib.suppress(Exception):
+                import filter_kinds as _FK
+                _n_common = len(_FK.COMMON_FILTERS)
+            self._tree_add("通用滤镜", "通用滤镜",
+                           count=_n_common, has_children=False,
+                           on_click=lambda _w, s="通用滤镜":
                            self._tree_pick(s))
         except Exception:
             pass
@@ -3842,7 +3860,14 @@ class VideoWorkbench(QWidget):
         # 正确做法：读当前选中项，有筛选就只出对应组。
         sel = self._tree_sel.get("filter")
 
-        def _add_group(title, items, kind_cn):
+        def _add_group(title, items, kind_cn, group_kind="scene",
+                       sub_groups=None):
+            """加一组卡片。
+
+            ★ v3.11.21：`group_kind` 区分三类（scene / role / common）。
+            `sub_groups` 用于通用滤镜 —— 它内部再按 模糊/暗角/胶片/电子/柔光
+            分小组，否则 19 张卡片挤在一起很难找。
+            """
             if not items:
                 return
             # 组标题（用一个不可点的窄卡片做分隔，避免引入新控件类型）
@@ -3857,8 +3882,11 @@ class VideoWorkbench(QWidget):
             self.asset_flow.addWidget(_hdr)
             for f in items:
                 _payload = {
-                    "kind": ("filter_scene" if kind_cn == "背景"
-                             else "filter_role"),
+                    # ★ 通用滤镜的 payload kind 是 filter_common ——
+                    # 时间轴那边据此**允许拖到任何片段**（背景或立绘）
+                    "kind": ("filter_scene" if group_kind == "scene"
+                             else ("filter_role" if group_kind == "role"
+                                   else "filter_common")),
                     "name": f["name"],
                     # 复制一份：拖拽 payload 不该与库里的 dict 共享引用
                     "params": dict(f["params"]),
@@ -3876,9 +3904,21 @@ class VideoWorkbench(QWidget):
                 self.asset_flow.addWidget(card)
 
         if sel in (None, "场景滤镜"):
-            _add_group("场景滤镜", FF.SCENE_FILTERS, "背景")
-        if sel in (None, "角色滤镜"):
-            _add_group("角色滤镜", FF.ROLE_FILTERS, "角色")
+            _add_group("场景滤镜", FF.SCENE_FILTERS, "背景", "scene")
+        if sel in (None, "人物滤镜", "角色滤镜"):
+            _add_group("人物滤镜", FF.ROLE_FILTERS, "人物", "role")
+        if sel in (None, "通用滤镜"):
+            # 通用滤镜内部按组细分，否则 19 张挤一起
+            try:
+                import filter_kinds as _FK
+                _by_group = _FK.common_by_group()
+            except Exception:
+                _by_group = [("通用", FF.catalog("common"))]
+            for _g, _items in _by_group:
+                # 小组标题 + 卡片（用 kind_cn="任意" 提示可拖到任何层）
+                _add_group("通用·%s" % _g, _items, "任意", "common")
+            if not _by_group:
+                _add_group("通用滤镜", FF.catalog("common"), "任意", "common")
 
         self.asset_empty.setVisible(False)
         self._watch_asset_host_resize()
@@ -3887,13 +3927,29 @@ class VideoWorkbench(QWidget):
             QTimer.singleShot(0, self._fit_asset_card_widths)
 
     def _apply_layer_filter(self, name, kind_cn):
-        """点卡片：把场景/角色滤镜套到**对应层**。
+        """点卡片：把滤镜套到**对应层**。
 
         有选中 clip 且类型匹配 -> 只作用它；否则作用整幕所有该类型 clip。
         与拖拽的区别只是「范围」，参数与校验完全同源。
+
+        ★ v3.11.21：三类
+          · 「背景」-> 只作用背景片段
+          · 「人物」/「角色」-> 只作用立绘片段
+          · 「任意」-> **通用滤镜**，背景和立绘都套（高斯模糊、暗角等
+            与作用层无关的效果）
         """
         import film_filters as FF
-        if kind_cn == "背景":
+        is_common = kind_cn in ("任意", "通用")
+        if is_common:
+            f = FF.common_by_name(name) if hasattr(FF, "common_by_name") else None
+            if f is None:
+                try:
+                    import filter_kinds as _FK
+                    f = _FK.common_by_name(name)
+                except Exception:
+                    f = None
+            want_bg = None          # None = 不限层
+        elif kind_cn == "背景":
             f = FF.scene_by_name(name)
             want_bg = True
         else:
@@ -3912,7 +3968,8 @@ class VideoWorkbench(QWidget):
                 _tr, _c = None, None
             if isinstance(_c, dict):
                 # 类型不匹配就不套（避免「点了没反应也不知道为什么」）
-                if self._clip_is_bg(_c, _tr) == want_bg:
+                # 通用滤镜 want_bg=None，任何片段都接受
+                if want_bg is None or self._clip_is_bg(_c, _tr) == want_bg:
                     targets = [(_tr, _c)]
                 else:
                     TOAST.toast_warn(
@@ -3930,7 +3987,7 @@ class VideoWorkbench(QWidget):
                 if tr.get("kind") != "video" or tr.get("hidden"):
                     continue
                 for c in (tr.get("clips") or []):
-                    if self._clip_is_bg(c, tr) == want_bg:
+                    if want_bg is None or self._clip_is_bg(c, tr) == want_bg:
                         targets.append((tr, c))
         if not targets:
             TOAST.toast_warn(self, "没有可应用的对象",

@@ -396,18 +396,115 @@ def role_by_name(name):
     return None
 
 
-def catalog(kind="both"):
+def _common_items():
+    """通用滤镜 -> catalog 同构的条目（v3.11.21）。"""
+    try:
+        import filter_kinds as FK
+    except Exception:
+        return []
+    out = []
+    for f in FK.COMMON_FILTERS:
+        out.append({
+            "kind": FK.KIND_COMMON,
+            "name": f.get("name"),
+            "desc": f.get("desc") or "",
+            "credit": "",
+            "params": dict(f.get("params") or {}),
+            "also": [],
+            "note": f.get("note") or "",
+            "group": f.get("group") or "",
+            "paired": False,
+        })
+    return out
+
+
+def catalog(kind="both", group=None):
     """给 UI 用的卡片目录。
 
-    kind: 'scene' / 'role' / 'both'
-    返回 [{kind, name, desc, credit, params, also, note}]
+    kind: 'scene' / 'role' / 'common' / 'both' / 'all'
+    返回 [{kind, name, desc, credit, params, also, note, group?}]
+
+    ## ★ v3.11.21：三类（人物 / 场景 / 通用）
+
+    原来只有 scene / role 两类。新增 **common**（通用）—— 装与作用层
+    无关的效果（高斯模糊、暗角、胶片、故障、柔光）。这些放哪个层都能用，
+    强行归到 scene 或 role 反而误导（用户会以为"模糊只能给背景用"）。
+
+    `kind` 的取值：
+      · 'role'   -> 人物滤镜（19 条）
+      · 'scene'  -> 场景滤镜（13 条）
+      · 'common' -> 通用滤镜（19 条）
+      · 'both'   -> role + scene（**老含义，保持不变**）
+      · 'all'    -> 三类全给（新）
+
+    ★ 'both' 的语义**故意不变**（仍是 role+scene）—— 既有的 UI 代码和
+    测试都按这个语义写，改成"三类"会让它们静默少拿或多拿一批条目。
+
+    group: 只对 common 生效，按 group 过滤（模糊/暗角/胶片/电子/柔光）。
     """
     if kind == "scene":
-        return [dict(f, kind="scene") for f in SCENE_FILTERS]
-    if kind == "role":
-        return [dict(f, kind="role") for f in ROLE_FILTERS]
-    return ([dict(f, kind="scene") for f in SCENE_FILTERS]
-            + [dict(f, kind="role") for f in ROLE_FILTERS])
+        items = [dict(f, kind="scene") for f in SCENE_FILTERS]
+    elif kind == "role":
+        items = [dict(f, kind="role") for f in ROLE_FILTERS]
+    elif kind == "common":
+        items = _common_items()
+    elif kind == "all":
+        items = ([dict(f, kind="role") for f in ROLE_FILTERS]
+                 + [dict(f, kind="scene") for f in SCENE_FILTERS]
+                 + _common_items())
+    else:
+        items = ([dict(f, kind="scene") for f in SCENE_FILTERS]
+                 + [dict(f, kind="role") for f in ROLE_FILTERS])
+    if group and kind in ("common", "all"):
+        g = str(group).strip()
+        items = [x for x in items if str(x.get("group") or "") == g]
+    return items
+
+
+def kind_of_name(name):
+    """某个预设名属于哪一类 -> 'role'/'scene'/'common'/None。
+
+    名字可能在两类里都有（同一条成分配方按层拆开），这时**按优先级**
+    返回 role > scene > common（人物层更具体）。调用方要全部的话用
+    `kinds_of_name`。
+    """
+    ks = kinds_of_name(name)
+    for k in ("role", "scene", "common"):
+        if k in ks:
+            return k
+    return None
+
+
+def kinds_of_name(name):
+    """某个名字出现的所有类别（有序去重）。"""
+    out = []
+    if not name:
+        return out
+    for k, lst in (("role", ROLE_FILTERS), ("scene", SCENE_FILTERS)):
+        if any(f.get("name") == name for f in lst):
+            out.append(k)
+    if any(f.get("name") == name for f in _common_items()):
+        out.append("common")
+    return out
+
+
+def kind_meta():
+    """三类的元信息（给 UI 建标题 / 命令返回用）。"""
+    try:
+        import filter_kinds as FK
+    except Exception:
+        return []
+    out = []
+    for k in FK.KINDS:
+        n = len(catalog(k))
+        if k == FK.KIND_COMMON:
+            groups = [g for g, _ in FK.common_by_group()]
+        else:
+            groups = []
+        out.append({"kind": k, "label": FK.KIND_LABELS[k],
+                    "desc": FK.KIND_DESC[k], "count": n,
+                    "groups": groups})
+    return out
 
 
 def apply_to_clip(clip, preset, kind=None):

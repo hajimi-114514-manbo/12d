@@ -944,15 +944,20 @@ class ClipTimelinePanel(QWidget):
 
         # ★ v3.11.1：**滤镜**拖到单个 clip 上。
         #
-        # 两类严格分开（用户要求「场景滤镜只应用于背景 clip、角色滤镜只
-        # 应用于角色 clip」）：
-        #   kind == "filter_scene" -> 只接受背景 clip
-        #   kind == "filter_role"  -> 只接受角色 clip
+        # 三类（v3.11.21 从两类扩到三类）：
+        #   kind == "filter_scene"  -> 只接受背景 clip
+        #   kind == "filter_role"   -> 只接受角色 clip
+        #   kind == "filter_common" -> **任何 clip 都接受**（通用滤镜：
+        #                              高斯模糊、暗角、胶片、故障、柔光）
+        #
+        # 为什么通用类要单独一个 kind 而不是复用 filter_scene：那些效果
+        # 与作用层无关，强行要求「拖到背景」会误导用户以为模糊只能给
+        # 背景用。
         #
         # 为什么不做「拖哪都套」的静默降级：滤镜改的是画面观感，如果拖到
         # 错误类型上悄悄生效（或悄悄不生效），用户看到的画面不对却不知道
         # 为什么。这里一律给明确提示。
-        if kind in ("filter_scene", "filter_role"):
+        if kind in ("filter_scene", "filter_role", "filter_common"):
             _params = payload.get("params")
             if not isinstance(_params, dict) or not _params:
                 return False
@@ -979,7 +984,8 @@ class ClipTimelinePanel(QWidget):
                     InfoBar.warning(
                         "场景滤镜只能用在背景上",
                         "「%s」是场景滤镜，请拖到背景（BG）片段上。"
-                        "要给角色调色请用角色滤镜。" % _name,
+                        "要给角色调色请用人物滤镜；"
+                        "模糊/暗角这类通用效果请用通用滤镜。" % _name,
                         parent=self, position=InfoBarPosition.TOP,
                         duration=4000)
                 return False
@@ -987,12 +993,13 @@ class ClipTimelinePanel(QWidget):
                 with __import__("contextlib").suppress(Exception):
                     from qfluentwidgets import InfoBar, InfoBarPosition
                     InfoBar.warning(
-                        "角色滤镜只能用在立绘上",
-                        "「%s」是角色滤镜，请拖到 FIG（立绘）片段上。"
+                        "人物滤镜只能用在立绘上",
+                        "「%s」是人物滤镜，请拖到 FIG（立绘）片段上。"
                         "要给背景调色请用场景滤镜。" % _name,
                         parent=self, position=InfoBarPosition.TOP,
                         duration=4000)
                 return False
+            # filter_common 不做层校验 —— 任何片段都接受
 
             # 写工程（走与 UI 一致的校验，非法键丢弃但整体仍写入有效部分）
             try:
