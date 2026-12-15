@@ -107,12 +107,34 @@ def _proj_fingerprint(wb):
 #  幂等表
 # ══════════════════════════════════════════════════════════════════
 
-def idem_get(key):
+def _idem_key(key, project):
+    """幂等键的**完整**键：`(project_id, user_key)`。
+
+    ## 为什么必须含 project_id（GPT 审计 ②）
+
+    原来键就是 `str(key)`。于是：
+
+        工程 A  用了 key="step1"  ->  _IDEMPOTENT["step1"] = A 的结果
+        工程 B  也用了 "step1"    ->  命中 A 的结果，直接返回 A 的数据
+
+    B 会拿到一个**别的工程**的返回值，而且 `ok=True` —— 静默错。
+
+    加上 project_id 之后两个工程天然隔离。
+    """
+    k = str(key or "")
+    if not k:
+        return ""
+    p = str(project or "")
+    return "%s\x1f%s" % (p, k)
+
+
+def idem_get(key, project=""):
     """查幂等键 -> (ok, msg, data) 或 None。"""
-    if not key:
+    full = _idem_key(key, project)
+    if not full:
         return None
     with _LOCK:
-        rec = _IDEMPOTENT.get(str(key))
+        rec = _IDEMPOTENT.get(full)
     if not rec:
         return None
     # 只认 10 分钟内的（过期就当没有，允许重做）
@@ -121,12 +143,13 @@ def idem_get(key):
     return rec[0], rec[1], copy.deepcopy(rec[2])
 
 
-def idem_put(key, ok, msg, data):
-    """记幂等键。"""
-    if not key:
+def idem_put(key, ok, msg, data, project=""):
+    """记幂等键（按工程隔离）。"""
+    full = _idem_key(key, project)
+    if not full:
         return
     with _LOCK:
-        _IDEMPOTENT[str(key)] = (ok, msg, copy.deepcopy(data), _now())
+        _IDEMPOTENT[full] = (ok, msg, copy.deepcopy(data), _now())
         if len(_IDEMPOTENT) > _IDEMPOTENT_MAX:
             # 丢掉最老的 1/4
             items = sorted(_IDEMPOTENT.items(), key=lambda kv: kv[1][3])
@@ -138,7 +161,7 @@ def idem_put(key, ok, msg, data):
 #  事务
 # ══════════════════════════════════════════════════════════════════
 
-def begin(wb, label="", expected_revision=None):
+def begin(wb, label="", expected_revision=None, owner=None):
     """开一个事务 -> (ok, msg, data)。
 
     `expected_revision`：调用方读到的版本号。与当前不符则拒绝。
@@ -174,6 +197,30 @@ def begin(wb, label="", expected_revision=None):
         proj = getattr(wb, "proj", None)
         if not isinstance(proj, dict):
             return False, "没有打开的工程", None
+        # ★ P0-3：**事务所有权**
+        #
+        # 原实现判「嵌套」只看 `_STACK` 非空。于是：
+        #     Agent-A begin
+        #     Agent-B begin        <- 被当成 A 的子事务
+        #     Agent-A rollback     <- B 的也一起滚掉
+        #
+        # 修法：只有**同一 owner** 才算嵌套。不同 owner 直接拒绝，
+        # 让调用方排队 —— 允许多 owner 并发会让"后回滚的覆盖先提交的"，
+        # 这正是 revision 想防的事。
+        me = _owner_key(owner)
+        if _STACK:
+            top_owner = _STACK[-1].get("owner")
+            if top_owner and top_owner != me:
+                return False, "transaction_busy", {
+                    "reason": "transaction_busy",
+                    "project_id": project_id(wb),
+                    "current_owner": top_owner,
+                    "your_owner": me,
+                    "depth": len(_STACK),
+                    "hint": ("另一个会话正在编辑本工程（owner=%s），"
+                             "请等它 commit/rollback 后再试" % top_owner),
+                }
+
         op = uuid.uuid4().hex[:12]
         snap = copy.deepcopy(proj)
         _STACK.append({
@@ -183,6 +230,7 @@ def begin(wb, label="", expected_revision=None):
             "rev0": cur,
             "t0": _now(),
             "depth": len(_STACK) + 1,
+            "owner": me,
         })
         return True, "事务已开始（%s）" % (label or op), {
             "operation_id": op,
@@ -190,6 +238,7 @@ def begin(wb, label="", expected_revision=None):
             "project_revision": cur,
             "label": str(label or ""),
             "fingerprint": _proj_fingerprint(wb),
+            "owner": me,
         }
 
 
@@ -202,7 +251,7 @@ def in_txn():
 def commit(wb, operation_id=None, idempotency_key=None, note=""):
     """提交事务 -> (ok, msg, data)。会进历史栈（人工 undo 也能退回）。"""
     # 幂等
-    hit = idem_get(idempotency_key)
+    hit = idem_get(idempotency_key, project_id(wb))
     if hit is not None:
         return hit[0], hit[1] + "（幂等命中）", hit[2]
 
@@ -233,7 +282,7 @@ def commit(wb, operation_id=None, idempotency_key=None, note=""):
         "fingerprint": _proj_fingerprint(wb),
         "remaining_depth": len(_STACK),
     }
-    idem_put(idempotency_key, True, "事务已提交", data)
+    idem_put(idempotency_key, True, "事务已提交", data, project_id(wb))
     return True, "事务已提交（%s，rev=%d）" % (top["label"] or top["op"], rev), data
 
 
@@ -417,6 +466,32 @@ _PROJ_LOCK = threading.RLock()
 
 # guard 嵌套深度（同线程重入时不必重复置 _proj_locked）
 _GUARD_DEPTH = threading.local()
+
+
+def _owner_key(owner=None):
+    """事务所有者的标识（P0-3）。
+
+    显式给了就用它；没给则按「进程 + 线程」派生。
+
+    ## 为什么默认要带线程
+
+    DSH 的写命令都在**主线程队列**里执行，所以主线程派生的 owner 是
+    同一个。但 `edit.begin` 也可能从 HTTP 线程直接调（`no_wait` 类命令）。
+    带线程名可以天然把这两种情况分开。
+
+    ## 为什么不是"随机 ID"
+
+    随机 ID 会让同一 Agent 的两次 begin 被当成两个 owner，
+    嵌套事务就永远不成立（`edit.begin` 里再套一个会报 busy）。
+    必须**可复现**才是所有权。
+    """
+    if owner:
+        return str(owner)
+    try:
+        th = threading.current_thread().name or "main"
+    except Exception:
+        th = "main"
+    return "pid%d/%s" % (os.getpid(), th)
 
 
 def project_id(wb):

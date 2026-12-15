@@ -1998,11 +1998,33 @@ def _cmd_edit_plan(wb, args):
                 if stop_on_error:
                     break
                 continue
-            # 只允许**非事务类**命令（嵌套事务在计划里没意义）
-            if cmd.startswith("edit.") or cmd in ("project.save",
-                                                  "project.load"):
+            # ★ P0-2：**白名单**决定能不能进预演（原来只有 3 类黑名单）
+            #
+            # 原实现只排除 `edit.*` / `project.save` / `project.load`，
+            # 其余**默认放行**。但预演是在深拷贝上**真实执行**，只恢复
+            # `wb.proj` —— 外部副作用撤不回：
+            #
+            #     voice.synth           生成 .wav
+            #     export.run            启动导出任务
+            #     preview.contact_sheet 生成 PNG
+            #     project.repair_apply  可能写工程文件
+            #
+            # 默认放行的致命处跟本轮反复踩的坑同源：每加一条带副作用的
+            # 命令都要记得回来补一笔，忘一次就是一个能破坏用户文件的「预演」。
+            #
+            # 现在由 `command_effects` 声明表判定，未声明 -> unknown -> 拒绝。
+            # 新命令**不会自动获得预演资格**。
+            try:
+                import command_effects as _CE
+                _allow, _why = _CE.can_plan(cmd)
+                _kind = _CE.kind_of(cmd)
+            except Exception as _e:
+                _allow, _why, _kind = False, ("副作用声明表不可用: %r"
+                                              % (_e,)), "unknown"
+            if not _allow:
                 results.append({"i": i, "cmd": cmd, "ok": False,
-                                "msg": "计划里不能包含 %s" % cmd})
+                                "msg": "计划里不能包含 %s：%s" % (cmd, _why),
+                                "side_effect": _kind})
                 failed_at = i
                 if stop_on_error:
                     break
@@ -2052,7 +2074,21 @@ def _cmd_edit_plan(wb, args):
         len(results),
         "全部可行" if ok_all else ("在第 %d 步失败" % (failed_at + 1)),
         summary)
-    return True, msg, data
+    # ★ P0-2：**外层返回值必须反映预演结果**。
+    #
+    # 原来这里写死 `return True` —— 意思是"预演这个动作本身成功了"。
+    # 但 Agent 看 `ok` 判断「这个计划能不能执行」，于是：
+    #
+    #     预演 3 步，第 2 步失败  ->  外层 ok=True
+    #     Agent: "预演通过，执行吧"  ->  真实执行时第 2 步炸
+    #
+    # 语义正确的做法：预演**本身**没有异常（能跑完）是 true，
+    # 但"计划是否可行"要看 ok_all。折中：外层 ok 跟随 ok_all，
+    # 同时用 `planned_ok` 明确表达"预演过程本身没崩"。
+    data["planned_ok"] = True
+    data["note"] = ("已在工程副本上真实执行过，结果即真实效果；原工程未改。"
+                    "ok 表示**计划是否全部可行**，不是预演动作是否执行。")
+    return ok_all, msg, data
 
 
 # ══════════════════════════════════════════════════════════════════
