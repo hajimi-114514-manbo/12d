@@ -129,6 +129,28 @@ def _sanitize_layout(raw):
             elif k == "rot": out[k] = _num(v, 0.0)
             else:                       # opacity/anchor/crop/blend/keyframes/...
                 out[k] = v              # 不校验不改写，原样带走
+    # ★ v3.11.16：keyframes 里每帧的 `ease`（速度曲线）要做**规范化校验**，
+    # 不能只靠上面的"原样带走" —— 非法缓动名会让 layout_at 退化成线性
+    # （静默无效），而用户以为设上了。这里统一 normalize：
+    #   认识的别名 -> 标准名；不认识 -> 删掉该字段（= 线性，且不留垃圾）
+    _kf = out.get("keyframes")
+    if isinstance(_kf, list):
+        try:
+            import easing as _EZ
+        except Exception:
+            _EZ = None
+        if _EZ is not None:
+            for _k in _kf:
+                if not isinstance(_k, dict):
+                    continue
+                if "ease" not in _k:
+                    continue
+                _raw = _k.get("ease")
+                if _EZ.is_valid(_raw) and _raw:
+                    _k["ease"] = _EZ.norm(_raw)
+                else:
+                    # 非法/空 -> 删字段（回到线性），不写假数据
+                    _k.pop("ease", None)
     return out
 
 
@@ -236,6 +258,23 @@ def _layout_sample(clip, t):
             return float(v) if isinstance(v, (int, float)) else None
 
         nxt = min(idx + 1, len(kfs) - 1)
+        # ★ v3.11.16：缓动（速度曲线）。
+        #
+        # `ease` 挂在**起点帧**（kfs[idx]）上，描述"从这一帧到下一帧"的曲线。
+        # 缺省 = linear = 现有行为逐像素不变（老工程没有这个字段）。
+        #
+        # ⚠ 过冲类（backOut/elasticOut/...）故意返回值 >1，
+        #   所以**不能**把这里的结果夹到 [0,1] —— 夹了就没了"惯性"。
+        _ease = kfs[idx].get("ease") if idx < len(kfs) else None
+        if _ease:
+            try:
+                import easing as _EZ
+                _pe = _EZ.apply(_ease, p)
+            except Exception:
+                _pe = p
+        else:
+            _pe = p
+
         out = {}
         for ch in chans:
             a = _val_at(idx, ch)
@@ -246,7 +285,7 @@ def _layout_sample(clip, t):
                 a = b
             if b is None:
                 b = a
-            out[ch] = a * (1.0 - p) + b * p
+            out[ch] = a * (1.0 - _pe) + b * _pe
         return out or None
     except Exception:
         return None

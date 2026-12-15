@@ -2486,6 +2486,170 @@ def _cmd_voice_batch(wb, args):
     }
 
 
+# ══════════════════════════════════════════════════════════════════
+#  布局关键帧缓动（v3.11.16）
+# ══════════════════════════════════════════════════════════════════
+#
+# 布局关键帧原本是**纯线性插值**，人物平移看起来是"匀速滑动"，机械、
+# 没有重量感。真实动画几乎不用线性：起步加速、停前减速、或带一点回弹。
+#
+# `ease` 挂在**起点帧**上，描述"从这一帧到下一帧"的曲线；缺省 = linear
+# = 现有行为逐像素不变（老工程没有这个字段）。
+#
+# 曲线集合见 easing.py（14 条，含 backOut 惯性过冲 / bounceOut 弹跳 /
+# elasticOut 弹性）。过冲类故意返回 >1 的进度，所以插值时不能夹紧。
+
+def _cmd_figure_ease(wb, args):
+    """figure.ease{clip_id?, index?, ease?, all?} -> 设布局关键帧的缓动曲线。
+
+    ★ v3.11.16：给立绘平移动画加"速度曲线"。
+
+    args:
+      clip_id   string  片段（缺省 = 当前选中）
+      index     int     第几段（0 基）。段 i 是「第 i 帧 -> 第 i+1 帧」
+      ease      string  曲线名（见 easing.py；也认别名 in/out/inOut/back…）
+      all       string  给所有段设同一条曲线（与 index 二选一）
+      reset     bool    true = 清掉指定段的 ease（回到线性）
+
+    返回 data: {clip_id, keyframes:[{i, duration, ease}], curves:[...可用]}
+
+    ## 为什么缓动挂在「起点帧」
+
+    直觉上「我这一段用 easeOut」指的是从这一帧出发的那段，与 CSS
+    `transition-timing-function` 挂在前一个状态同理；也符合"我要人物
+    缓入到这个位置"的说法。
+
+    ## 注意
+
+    · 段 i 的 ease 存在 `keyframes[i]["ease"]`，**最后一帧的 ease 无意义**
+      （它后面没有段）
+    · 过冲类（backOut/elasticOut）会让画面短暂超出目标位置 —— 这是
+      **故意**的（惯性/弹性）。若超出画面边缘请调小幅度或换曲线。
+    """
+    import video_model as V
+    c, err = _clip_of(wb, args)
+    if c is None:
+        return False, err, None
+    lay = c.get("layout")
+    if not isinstance(lay, dict):
+        return False, "该片段没有 layout", None
+    kfs = lay.get("keyframes")
+    if not isinstance(kfs, list) or len(kfs) < 2:
+        return False, ("该片段没有布局关键帧（至少 2 帧才有段可缓动）；"
+                       "先用 figure.move 传 keyframes"), None
+
+    n_seg = len(kfs) - 1          # 段数 = 帧数 - 1
+    try:
+        import easing as EZ
+    except Exception as e:
+        return False, "easing 模块不可用: %r" % (e,), None
+
+    # 清理模式
+    if args.get("reset"):
+        idx = args.get("index")
+        if idx is None:
+            for k in kfs[:-1]:
+                if isinstance(k, dict):
+                    k.pop("ease", None)
+            msg = "已清除全部段的缓动（回到线性）"
+        else:
+            try:
+                i = int(idx)
+            except (TypeError, ValueError):
+                return False, "index 必须是整数", None
+            if not (0 <= i < n_seg):
+                return False, ("index 超出范围 0~%d（段数 %d）"
+                               % (n_seg - 1, n_seg)), None
+            kfs[i].pop("ease", None)
+            msg = "已清除第 %d 段的缓动" % i
+        _push_and_refresh(wb)
+        return True, msg, _kf_report(c, kfs, EZ)
+
+    # 设置模式
+    ease = args.get("ease")
+    if ease is None:
+        return False, "需要 ease（曲线名）或 reset=true", None
+    if not EZ.is_valid(ease):
+        return False, ("未知缓动 %r（可用: %s）"
+                       % (ease, ", ".join(EZ.EASES.keys()))), None
+    name = EZ.norm(ease)
+
+    if args.get("all") is not None or (args.get("index") is None
+                                      and args.get("all") is None):
+        # 全设（index 和 all 都没给 -> 也按全设，方便一行命令）
+        n = 0
+        for k in kfs[:-1]:
+            if isinstance(k, dict):
+                k["ease"] = name
+                n += 1
+        msg = "已给 %d 段设 %s" % (n, name)
+    else:
+        try:
+            i = int(args.get("index"))
+        except (TypeError, ValueError):
+            return False, "index 必须是整数", None
+        if not (0 <= i < n_seg):
+            return False, ("index 超出范围 0~%d（段数 %d）"
+                           % (n_seg - 1, n_seg)), None
+        kfs[i]["ease"] = name
+        msg = "已给第 %d 段设 %s" % (i, name)
+
+    _push_and_refresh(wb)
+    return True, msg, _kf_report(c, kfs, EZ)
+
+
+def _push_and_refresh(wb):
+    """写工程后统一刷新（历史 + UI）。"""
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb.timeline.refresh()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+
+
+def _kf_report(c, kfs, EZ):
+    """关键帧段报告。"""
+    rows = []
+    for i in range(len(kfs) - 1):
+        k = kfs[i] if isinstance(kfs[i], dict) else {}
+        rows.append({
+            "i": i,
+            "duration_ms": k.get("duration"),
+            "ease": k.get("ease") or "linear",
+            "x": k.get("x"), "y": k.get("y"),
+            "scale": k.get("scale"), "rot": k.get("rot"),
+        })
+    return {
+        "clip_id": c.get("id"),
+        "segments": rows,
+        "count": len(rows),
+        "curves": [{"name": n, "cn": v[0], "overshoot": n in EZ.OVERSHOOT}
+                   for n, v in EZ.EASES.items()],
+    }
+
+
+def _cmd_figure_ease_list(wb, args):
+    """ease.list -> 可用缓动曲线清单（含峰值范围，能看出哪些会过冲）。"""
+    try:
+        import easing as EZ
+    except Exception as e:
+        return False, "easing 模块不可用: %r" % (e,), None
+    items = []
+    for n, (cn, desc) in EZ.EASES.items():
+        lo, hi = EZ.peak(n)
+        items.append({"name": n, "cn": cn, "desc": desc,
+                      "overshoot": n in EZ.OVERSHOOT,
+                      "peak_min": lo, "peak_max": hi})
+    return True, "共 %d 条缓动曲线" % len(items), {
+        "curves": items,
+        "usage": ("figure.ease {\"ease\":\"easeInOut\",\"all\":true} 或 "
+                  "figure.ease {\"index\":0,\"ease\":\"backOut\"}"),
+        "note": ("ease 挂在**起点帧**，描述该段曲线；缺省 linear。"
+                 "overshoot=true 的曲线会让画面短暂超出目标位置。"),
+    }
+
+
 def _cmd_state(wb, _args=None):
     tracks = len(wb.proj.get("tracks", []))
     clips = sum(len(t.get("clips", [])) for t in wb.proj.get("tracks", []))
@@ -5628,6 +5792,9 @@ _HANDLERS = {
     "scene.set_bg": _cmd_scene_set_bg,
     "figure.add": _cmd_figure_add,
     "figure.move": _cmd_figure_move,
+    # v3.11.16：布局关键帧缓动（速度曲线）
+    "figure.ease": _cmd_figure_ease,
+    "ease.list": _cmd_figure_ease_list,
     "figure.remove": _cmd_figure_remove,
     # v3.11.18：不透明度（静态 / 关键帧动画 / 淡入淡出）
     "alpha.get": _cmd_alpha_get,

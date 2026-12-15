@@ -2134,6 +2134,50 @@ class VideoWorkbench(QWidget):
         _fxr.addWidget(self.btn_fx_kf)
         rl.addLayout(_fxr)
 
+        # ---- 缓动曲线（v3.11.16）：给布局关键帧的每段设速度曲线 ----
+        #
+        # 布局关键帧原本是纯线性插值，人物平移看起来"匀速滑动"，机械、
+        # 没有重量感。这里给一个下拉，选中片段的所有段统一套用。
+        #
+        # 为什么放在滤镜组下面而不是单独一组：布局关键帧原本没有独立 UI
+        # （只能通过 figure.move 命令传），加一整组面板空间代价太大。
+        # 这条下拉是「够用就好」的最小接入。
+        _ezr = QHBoxLayout()
+        _ezr.setSpacing(6)
+        self.ease_group = StrongBodyLabel("运动缓动", right)
+        self.ease_group.setVisible(False)
+        _ezr.addWidget(self.ease_group)
+        self.cmb_ease = ComboBox(right)
+        self.cmb_ease.setToolTip(
+            "给**布局关键帧**的每一段设速度曲线（立绘平移/缩放/旋转）。\n"
+            "缺省「线性」= 匀速滑动；easeIn 慢起、easeOut 慢停、\n"
+            "easeInOut 两头慢中间快（最常用）、backOut 带惯性过冲。\n"
+            "⚠ 过冲/弹跳类会让画面短暂超出目标位置。")
+        self._ease_items = []
+        try:
+            import easing as _EZ
+            self.cmb_ease.addItem("（不设 / 线性）")
+            self._ease_items.append(None)
+            for _n, (_cn, _d) in _EZ.EASES.items():
+                self.cmb_ease.addItem("%s  %s" % (_n, _cn))
+                self._ease_items.append(_n)
+        except Exception:
+            self.cmb_ease.addItem("（easing 模块不可用）")
+        self.cmb_ease.currentIndexChanged.connect(self._ease_changed)
+        _ezr.addWidget(self.cmb_ease, 1)
+        self.btn_ease_clear = PushButton("清除", right)
+        self.btn_ease_clear.setFixedHeight(26)
+        self.btn_ease_clear.setToolTip("清除该片段所有段的缓动（回到线性）")
+        self.btn_ease_clear.clicked.connect(self._ease_clear)
+        _ezr.addWidget(self.btn_ease_clear)
+        self._ease_row = _ezr
+        rl.addLayout(_ezr)
+
+        self.ease_hint = CaptionLabel("", right)
+        self.ease_hint.setWordWrap(True)
+        self.ease_hint.setVisible(False)
+        rl.addWidget(self.ease_hint)
+
         # 常用参数微调（4 个滑块，覆盖 90% 的调需求）
         self.fx_sliders = {}
         for _lab, _key, _lo, _hi, _init in (
@@ -6707,6 +6751,9 @@ class VideoWorkbench(QWidget):
                     ("已应用：%s（%d 个参数）" % (label, n)) if cur
                     else "无滤镜（可下拉选、或从左侧滤镜页拖卡片到片段上）")
             self.fx_hint.setVisible(True)
+        # v3.11.16：顺带刷缓动面板（布局关键帧的速度曲线）
+        with contextlib.suppress(Exception):
+            self._refresh_ease_ui(c)
 
     def _fx_write(self, params):
         """把参数写进当前 clip 并刷新（统一入口，保证历史/预览一致）。"""
@@ -6866,6 +6913,127 @@ class VideoWorkbench(QWidget):
         with contextlib.suppress(Exception):
             self._refresh_fx_ui(c)
         TOAST.toast_ok(self, "滤镜关键帧", msg, duration=2400)
+
+    # ---------- v3.11.16：布局关键帧的缓动（速度曲线） ----------
+
+    def _ease_changed(self):
+        """下拉切换 -> 给当前片段所有段设这条曲线。"""
+        if getattr(self, "_ease_loading", False):
+            return
+        c = self._fx_current_clip()
+        if not isinstance(c, dict):
+            return
+        lay = c.get("layout")
+        if not isinstance(lay, dict):
+            return
+        kfs = lay.get("keyframes")
+        if not isinstance(kfs, list) or len(kfs) < 2:
+            TOAST.toast_warn(
+                self, "没有布局关键帧",
+                "先给这个片段加布局关键帧（figure.move 传 keyframes），"
+                "才有段可以缓动", duration=3500)
+            self._refresh_ease_ui(c)
+            return
+        idx = self.cmb_ease.currentIndex()
+        name = (self._ease_items[idx]
+                if 0 <= idx < len(self._ease_items) else None)
+        try:
+            import easing as _EZ
+        except Exception:
+            return
+        n = 0
+        for k in kfs[:-1]:
+            if not isinstance(k, dict):
+                continue
+            if name:
+                k["ease"] = _EZ.norm(name)
+            else:
+                k.pop("ease", None)
+            n += 1
+        with contextlib.suppress(Exception):
+            self.push_history()
+        with contextlib.suppress(Exception):
+            self._after_edit()
+        with contextlib.suppress(Exception):
+            self._refresh_ease_ui(c)
+        if name:
+            TOAST.toast_ok(self, "运动缓动",
+                           "已给 %d 段设 %s" % (n, _EZ.norm(name)),
+                           duration=2400)
+        else:
+            TOAST.toast_info(self, "运动缓动", "已回到线性", duration=2000)
+
+    def _ease_clear(self):
+        """清除当前片段所有段的缓动。"""
+        c = self._fx_current_clip()
+        if not isinstance(c, dict):
+            return
+        lay = c.get("layout")
+        if not isinstance(lay, dict):
+            return
+        kfs = lay.get("keyframes")
+        if not isinstance(kfs, list) or len(kfs) < 2:
+            return
+        n = 0
+        for k in kfs[:-1]:
+            if isinstance(k, dict) and "ease" in k:
+                k.pop("ease", None)
+                n += 1
+        with contextlib.suppress(Exception):
+            self.push_history()
+        with contextlib.suppress(Exception):
+            self._after_edit()
+        with contextlib.suppress(Exception):
+            self._refresh_ease_ui(c)
+        TOAST.toast_ok(self, "运动缓动",
+                       ("已清除 %d 段的缓动" % n) if n else "本来就没有缓动",
+                       duration=2200)
+
+    def _refresh_ease_ui(self, c=None):
+        """回填缓动下拉：显示该片段「第一段」用的曲线。"""
+        if c is None:
+            c = self._fx_current_clip()
+        lay = (c or {}).get("layout") if isinstance(c, dict) else None
+        kfs = (lay or {}).get("keyframes") if isinstance(lay, dict) else None
+        has_kf = isinstance(kfs, list) and len(kfs) >= 2
+        for w in (getattr(self, "ease_group", None),
+                  getattr(self, "ease_hint", None)):
+            if w is not None:
+                with contextlib.suppress(Exception):
+                    w.setVisible(True)
+        with contextlib.suppress(Exception):
+            self.cmb_ease.setEnabled(True)
+            self.btn_ease_clear.setEnabled(has_kf)
+        if not has_kf:
+            self._ease_loading = True
+            with contextlib.suppress(Exception):
+                self.cmb_ease.setCurrentIndex(0)
+                self.ease_hint.setText(
+                    "该片段没有布局关键帧（至少 2 帧才有段可缓动）")
+            self._ease_loading = False
+            return
+        first = "linear"
+        n_seg = len(kfs) - 1
+        eased = 0
+        for k in kfs[:-1]:
+            if isinstance(k, dict) and k.get("ease"):
+                eased += 1
+        if isinstance(kfs[0], dict) and kfs[0].get("ease"):
+            first = kfs[0]["ease"]
+        self._ease_loading = True
+        try:
+            want = 0
+            for i, nm in enumerate(self._ease_items):
+                if nm == first:
+                    want = i
+                    break
+            with contextlib.suppress(Exception):
+                self.cmb_ease.setCurrentIndex(want)
+            self.ease_hint.setText(
+                "%d 段关键帧，%d 段有缓动（显示第一段：%s）"
+                % (n_seg, eased, first if first != "linear" else "线性"))
+        finally:
+            self._ease_loading = False
 
     def _fx_params_from_sliders(self):
         """把 4 个滑块的当前值拼成一套滤镜参数（百分比 -> 倍率）。"""
