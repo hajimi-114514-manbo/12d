@@ -2066,6 +2066,27 @@ class VideoWorkbench(QWidget):
         self.chk_follow.stateChanged.connect(self._follow_toggled)
         rl.addWidget(self.chk_follow)
 
+        # ★ v3.11.25：跟随**实际生效值**的提示行
+        #
+        # 为什么必须加（用户 2026-12-15 报「跟随属性好像没有生效」）：
+        #
+        # 属性面板的 x/y/scale 显示的是**本片段自己的** layout，而画面
+        # 实际用的是 `inherited_of` 算出来的前一段末帧值。两者不同时
+        # 面板就在**说谎** —— 用户改了值没反应，就会以为"跟随没生效"。
+        #
+        # 更糟的情况是两者**恰好相同**（7话 c4_m2 -> c7 就是：
+        # 自己的 0.32/0.85 == 前驱末帧 0.32/0.85），此时勾不勾跟随画面
+        # 完全一样，用户根本没法判断跟随到底有没有工作。
+        #
+        # 所以这里明确写出"画面实际用的是哪组值、来自哪个片段"。
+        self.lbl_follow_hint = BodyLabel("", right)
+        self.lbl_follow_hint.setVisible(False)
+        self.lbl_follow_hint.setWordWrap(True)
+        with contextlib.suppress(Exception):
+            self.lbl_follow_hint.setStyleSheet(
+                "color: rgba(255,255,255,0.62); font-size: 11px;")
+        rl.addWidget(self.lbl_follow_hint)
+
         self.lay_group = StrongBodyLabel("布局（舞台）", right)
         self.lay_group.setVisible(False)
         rl.addWidget(self.lay_group)
@@ -7632,8 +7653,64 @@ class VideoWorkbench(QWidget):
             "已开启：沿用前一段末帧的位置/大小/透明度/滤镜" if on
             else "已关闭：本片段用自己的属性", duration=2400)
 
+    def _refresh_follow_hint(self, c, tr):
+        """更新「跟随实际生效值」提示。
+
+        用户报「跟随属性好像没有生效」时，最容易踩的坑是：
+        面板显示自己的 layout，画面用前一段的值，两者不同 -> 用户以为坏了；
+        两者**恰好相同** -> 勾不勾都一样，用户没法验证。
+
+        这里把「画面实际用什么、来自哪」写出来，两种情况都能自证。
+        """
+        lbl = getattr(self, "lbl_follow_hint", None)
+        if lbl is None:
+            return
+        txt = ""
+        with contextlib.suppress(Exception):
+            if not (isinstance(c, dict) and isinstance(tr, dict)):
+                lbl.setVisible(False)
+                return
+            if not V.follow_enabled(c):
+                lbl.setText("跟随已关闭：本片段用自己的属性")
+                lbl.setVisible(True)
+                return
+            prev = V.prev_clip_of(tr, c)
+            if prev is None:
+                lbl.setText("跟随已开启：前面没有片段，用本片段自己的属性")
+                lbl.setVisible(True)
+                return
+            inh = V.inherited_of(tr, c)
+            own = c.get("layout") or {}
+            if isinstance(inh, dict):
+                lay = inh.get("layout") or {}
+                same = True
+                for ch in ("x", "y", "scale", "rot"):
+                    try:
+                        if abs(float(own.get(ch, 0.0))
+                               - float(lay.get(ch, 0.0))) > 1e-6:
+                            same = False
+                            break
+                    except (TypeError, ValueError):
+                        same = False
+                        break
+                txt = ("画面实际：x=%.3f  y=%.3f  scale=%.3f"
+                       "（来自前一段 %s 的末帧）"
+                       % (float(lay.get("x", 0.0)),
+                          float(lay.get("y", 0.0)),
+                          float(lay.get("scale", 1.0)),
+                          prev.get("id") or "?"))
+                if same:
+                    txt += "\n本片段自己的值与此相同，所以勾不勾画面都一样" \
+                           "（改前一段就能看出区别）"
+        if txt:
+            lbl.setText(txt)
+            lbl.setVisible(True)
+        else:
+            lbl.setText("")
+            lbl.setVisible(False)
+
     def _refresh_follow_ui(self, c=None):
-        """刷新跟随开关的可见性 + 状态。
+        """刷新跟随开关的可见性 + 状态 + **实际生效值提示**。
 
         只对**人物轨（FIG）**显示：背景/音频没有"上一个片段接上去"的语义。
         """
@@ -7641,9 +7718,9 @@ class VideoWorkbench(QWidget):
             with contextlib.suppress(Exception):
                 c = self._sel_clip_obj()
         show = False
+        tr = None
         if isinstance(c, dict):
             with contextlib.suppress(Exception):
-                tr = None
                 for _t in V._tracks_of(self.proj,
                                        getattr(self, "_cur_aid", None)):
                     if c in (_t.get("clips") or []):
@@ -7655,7 +7732,10 @@ class VideoWorkbench(QWidget):
         with contextlib.suppress(Exception):
             self.chk_follow.setVisible(show)
         if not show:
+            with contextlib.suppress(Exception):
+                self.lbl_follow_hint.setVisible(False)
             return
+        self._refresh_follow_hint(c, tr)
         self._loading = True
         with contextlib.suppress(Exception):
             self.chk_follow.setChecked(V.follow_enabled(c))
