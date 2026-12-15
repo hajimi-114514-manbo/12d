@@ -574,7 +574,31 @@ def _effective_state_of(track, clip, _guard=None):
         if prev is None:
             # 无前驱 -> 保持自己的属性（用户确认的语义）
             return own_lay, own_a, own_f
-        return _effective_state_of(track, prev, _guard)
+        inh_lay, inh_a, inh_f = _effective_state_of(track, prev, _guard)
+
+        # ★ v3.11.24 修：**按通道合并**，不能整块丢弃自己的关键帧
+        #
+        # 原实现直接 `return _effective_state_of(track, prev, _guard)`，
+        # 一旦开了跟随就把自己 keyframes 的末帧扔了。实测（7话）：
+        #
+        #   前驱 c4_m2  layout.scale=0.85 但有 9 帧 kf -> 末帧实际 1.00
+        #   后续 c7     开了跟随 -> inherited 拿到 0.85（错），
+        #               于是切点处 scale 从 1.00 跳到 0.85，画面缩 15%。
+        #
+        # 而**渲染时**走的是 `merge_layout_with_inherited`（自己有关键帧的
+        # 通道优先），所以 c4_m2 显示的是 1.00 —— 两处口径不一致。
+        #
+        # 现在这里也走同一个合并函数，保证「跟随拿到的值」== 「前驱实际
+        # 显示的值」。这是同一个不变量的第四处体现（前三处是缓存键漏
+        # alpha / 漏 filter / 漏 t）。
+        lay = merge_layout_with_inherited(own_lay, inh_lay, clip)
+
+        # alpha：自己的 alpha 设置（关键帧/淡入淡出/静态<1）优先，否则跟随
+        a = own_a if alpha_enabled(clip) else inh_a
+
+        # filter：自己有非空 filter 优先，否则跟随（与渲染同口径）
+        f = own_f if (isinstance(own_f, dict) and own_f) else inh_f
+        return lay, a, f
     finally:
         _guard.discard(_key)
 
