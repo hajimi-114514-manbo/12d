@@ -2714,6 +2714,21 @@ def _cmd_voice_batch(wb, args):
     if not ok_svc:
         return False, msg_svc, {"total": len(dlg), "planned": len(plan)}
 
+    # ★ P2：登记到任务中心
+    #
+    # 109 句 × 约 5 秒 = 9 分钟。原来这段时间**完全看不到进度**
+    # （voice.batch 是同步命令，只能在结束时一次性返回）。
+    # 现在逐句 update，job.list 能实时看到「第 37/109 句」。
+    import job_registry as _JRb
+    _jvb = _JRb.start(
+        "voice_batch",
+        label="语音批量%s" % ("（仅缺失）" if only_missing else ""),
+        total=len(plan),
+        meta={"who_filter": str(args.get("who") or ""),
+              "only_missing": bool(only_missing)})
+    _JRb.log(_jvb, "开始：计划合成 %d 句（共 %d 句台词）"
+             % (len(plan), len(dlg)))
+
     act = getattr(wb, "_cur_aid", None) or "a0"
     _lang_force = str(args.get("lang") or "").strip().lower() or None
     t_all = time.time()
@@ -2745,11 +2760,17 @@ def _cmd_voice_batch(wb, args):
                 done += 1
                 items.append({"index": i, "who": w, "ok": True,
                               "dur": dur, "elapsed_sec": el})
+                _JRb.update(_jvb, done=done + failed, total=len(plan),
+                            stage="synth")
+                _JRb.log(_jvb, "✓ %s %.2fs" % (w or "?", el))
                 continue
             ok, msg = False, "时长 %.3fs（几乎无声）" % (dur or 0.0)
         failed += 1
         items.append({"index": i, "who": w, "ok": False,
                       "msg": str(msg)[:160], "elapsed_sec": el})
+        _JRb.update(_jvb, done=done + failed, total=len(plan),
+                    stage="synth")
+        _JRb.log(_jvb, "✗ %s %s" % (w or "?", str(msg)[:70]), "error")
         if stop_on_error:
             break
 
@@ -2763,9 +2784,15 @@ def _cmd_voice_batch(wb, args):
     total_el = round(time.time() - t_all, 1)
     msg = "合成 %d 句成功，%d 句失败（共 %d 句待做，用时 %.1fs）" % (
         done, failed, len(plan), total_el)
+    # P2：收尾（有失败也标 ok=False，但任务本身跑完了）
+    _JRb.finish(_jvb, failed == 0, msg)
+    _JRb.log(_jvb, "结束：成功 %d / 失败 %d / 用时 %.1fs"
+             % (done, failed, total_el),
+             "info" if failed == 0 else "warn")
     return True, msg, {
         "total": len(dlg),
         "planned": len(plan),
+        "job_id": _jvb,
         "done": done,
         "failed": failed,
         "skipped": skipped[:20],
@@ -6180,6 +6207,19 @@ def _cmd_export_run(wb, args):
                     return False, "scale 必须是数字（0.1~1.0）", None
                 if not (0.1 <= _scale_v <= 1.0):
                     return False, "scale 只支持 0.1~1.0（1.0 = 跟工程分辨率）", None
+            # ★ P2：登记到 job_registry，让 job.list / job.logs 能看到
+            #
+            # 单进程导出的真实进度在 `video_export.export_progress()` 的快照里
+            # （那个模块自己维护），这里只登记"有这么一个任务" +
+            # 基本信息。查询时由 job.list 被动拉一次快照合并 ——
+            # 不额外起轮询线程（轮询线程要管理生命周期，会漏）。
+            import job_registry as _JR2
+            _jrun = _JR2.start(
+                "export", label=_os.path.basename(str(path)) or "",
+                total=0,
+                meta={"path": path, "scale": _scale_v, "fps": _fps,
+                      "workers": _workers, "segment_sec": _seg_v})
+            _JR2.log(_jrun, "开始单进程导出 -> %s" % path)
             wb._start_export(path, _scale_v, _fps, _workers, bool(anim),
                              segment_sec=_seg_v, time_range=_tr,
                              with_audio=_wa)
@@ -6237,7 +6277,9 @@ def _cmd_export_run(wb, args):
             "clips": _nclips,
             "dialogue": _ndlg,
             "overwriting": _existed,
-            "old_size": _old_size}
+            "old_size": _old_size,
+            # P2：任务 id —— 拿它去 job.logs / job.get 查
+            "job_id": locals().get("_jrun", "")}
     if kind in ("audio", "srt"):
         try:
             wb._export_sidecar(kind, path)

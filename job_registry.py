@@ -193,7 +193,10 @@ def get(job_id):
     """查一个任务（深拷贝）。"""
     with _LOCK:
         j = JOBS.get(str(job_id or ""))
-        return copy.deepcopy(j) if j else None
+        jj = copy.deepcopy(j) if j else None
+    if jj is not None:
+        _merge_live(jj)
+    return jj
 
 
 def list_jobs(kind=None, active_only=False, limit=50):
@@ -213,8 +216,82 @@ def list_jobs(kind=None, active_only=False, limit=50):
     items.sort(key=lambda j: j.get("started") or 0, reverse=True)
     out = []
     for j in items[:max(1, int(limit or 50))]:
-        out.append(copy.deepcopy(j))
+        jj = copy.deepcopy(j)
+        _merge_live(jj)
+        out.append(jj)
     return out
+
+
+def _merge_live(job):
+    """对**单进程导出**任务，从 video_export 的进度快照拉一次实时进度。
+
+    ## 为什么只对 export 类型做
+
+    `export.parallel` 自己就在逐帧 `update()`（进度是准的）。
+    `export.run`（单进程）是异步起 QThread，进度在
+    `video_export.export_progress()` 那个快照里，登记表拿不到。
+
+    ## 为什么不用轮询线程
+
+    轮询线程要管理生命周期（何时停、崩溃谁清理），会漏。
+    而那个快照本来就是**随时可读**的 —— 查询时拉一次最省，
+    也不会泄漏线程。代价是「不查就没有新数据」，但查的时候一定是新的。
+
+    只更新 progress 字段，不动 started/finished（那是登记表的职责）。
+    """
+    if not isinstance(job, dict):
+        return
+    if job.get("kind") not in ("export",):
+        return
+    if job.get("finished"):
+        return
+    try:
+        import video_export as VE
+        snap = VE.export_progress() or {}
+    except Exception:
+        return
+    if not isinstance(snap, dict) or not snap:
+        return
+    # 快照属于别的导出（路径不同）-> 别乱套
+    #
+    # ★ 实测踩到的 bug：约定「p0 为空就不比对」是错的 ——
+    # 手动 `start("export", ...)` 建的任务没有 meta.path，于是
+    # 任何一条 export 任务都会拉到**同一个** video_export 快照，
+    # 三条任务的进度全变成同一个数（实测 10 -> 240）。
+    #
+    # 现在改成：**必须两边都有 path 且文件名一致** 才合并。
+    # 没有 path 的任务（如纯程序化的 Job()）不合并 —— 宁可显示 0，
+    # 也不要张冠李戴。
+    p0 = str((job.get("meta") or {}).get("path") or "")
+    p1 = str(snap.get("path") or "")
+    if not p0 or not p1:
+        return
+    if os.path.basename(p0) != os.path.basename(p1):
+        return
+    pr = job.setdefault("progress", {})
+    for k in ("done", "total", "pct", "stage"):
+        v = snap.get("frames_done") if k == "done" else (
+            snap.get("frames_total") if k == "total" else snap.get(k))
+        if v is not None:
+            pr[k] = v
+    # ★ 重算百分比：快照里的 pct 是它自己按另一种口径算的
+    # （实测 done=660/total=1200 却 pct=0.0，因为那边用的是
+    #  "本次写入帧数 / 全片帧数" 的另一组字段）。
+    # 统一按 done/total 重算，两边口径才对得上。
+    try:
+        _d = float(pr.get("done") or 0)
+        _t = float(pr.get("total") or 0)
+        pr["pct"] = round(100.0 * _d / _t, 2) if _t > 0 else 0.0
+    except (TypeError, ValueError):
+        pass
+    # 快照自己说结束了 -> 同步收尾
+    if snap.get("completed"):
+        job["finished"] = job.get("finished") or _now()
+        job["ok"] = snap.get("ok")
+        job["msg"] = str(snap.get("msg") or "")
+        if job.get("ok") and (pr.get("total") or 0) > 0:
+            pr["done"] = pr["total"]
+            pr["pct"] = 100.0
 
 
 def summary():
