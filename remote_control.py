@@ -1940,6 +1940,130 @@ def _cmd_edit_status(wb, args):
     return ET.status(wb)
 
 
+def _cmd_job_list(wb, args):
+    """列出长任务（进行中 + 最近的已完成）。
+
+    ## 为什么需要
+
+    原来查长任务只能靠 `export.progress`，而它只覆盖**一种**任务、
+    且**只存一个**（后启的覆盖先启的）。同时跑导出 + 语音批量时，
+    前者会把后者的状态冲掉。
+
+    `job_registry` 按 job_id 分开存，互不覆盖。
+
+    ## 参数
+
+        kind        只看某类：export / export_parallel / voice_batch /
+                    voice_synth / webgal_export / repair ...
+        active_only bool，只看还在跑的
+        limit       int，默认 20
+
+    ## 返回
+
+        jobs[]  每个带 id / kind / label / started / finished /
+                ok / msg / progress / log_count
+        summary 一句话概览
+    """
+    import job_registry as JR
+    kind = str(args.get("kind") or "").strip() or None
+    active = bool(args.get("active_only"))
+    try:
+        limit = int(args.get("limit") if args.get("limit") is not None
+                    else 20)
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(200, limit))
+
+    items = JR.list_jobs(kind=kind, active_only=active, limit=limit)
+    out = []
+    for j in items:
+        out.append({
+            "id": j.get("id"),
+            "kind": j.get("kind"),
+            "kind_label": j.get("kind_label"),
+            "label": j.get("label"),
+            "started": j.get("started"),
+            "finished": j.get("finished"),
+            "active": not j.get("finished"),
+            "ok": j.get("ok"),
+            "msg": j.get("msg"),
+            "progress": j.get("progress"),
+            "log_count": len(j.get("log") or []),
+            "meta": j.get("meta") or {},
+        })
+    sm = JR.summary()
+    return True, sm, {"jobs": out, "count": len(out), "summary": sm}
+
+
+def _cmd_job_logs(wb, args):
+    """读某任务的日志。
+
+        job_id  任务 id（job.list 里拿）
+        tail    只取最后 N 条（默认 50，最多 400）
+        since   只要这个时间戳之后的（秒，Unix）
+        level   只要某级别：info / warn / error
+
+    返回 logs[]：[[时间戳, 级别, 文本], ...]
+    """
+    import job_registry as JR
+    jid = str(args.get("job_id") or "").strip()
+    if not jid:
+        return False, ("需要 job_id（用 job.list 或 job.list active_only=true "
+                       "查看现有任务）"), None
+    j = JR.get(jid)
+    if not j:
+        return False, "找不到任务 %r（可能已被清理，用 job.list 看现有）" % jid, None
+
+    logs = j.get("log") or []
+    since = args.get("since")
+    if since is not None:
+        try:
+            s0 = float(since)
+            logs = [x for x in logs if float(x[0]) >= s0]
+        except (TypeError, ValueError, IndexError):
+            pass
+    lv = str(args.get("level") or "").strip().lower()
+    if lv:
+        logs = [x for x in logs if len(x) > 1 and str(x[1]) == lv]
+
+    try:
+        tail = int(args.get("tail") if args.get("tail") is not None else 50)
+    except (TypeError, ValueError):
+        tail = 50
+    tail = max(1, min(JR.LOG_MAX, tail))
+    total = len(logs)
+    logs = logs[-tail:]
+
+    return True, ("任务 %s（%s）共 %d 条日志，返回最后 %d 条"
+                  % (jid, j.get("kind_label") or j.get("kind"),
+                     total, len(logs))), {
+        "job_id": jid,
+        "kind": j.get("kind"),
+        "label": j.get("label"),
+        "active": not j.get("finished"),
+        "ok": j.get("ok"),
+        "msg": j.get("msg"),
+        "progress": j.get("progress"),
+        "logs": logs,
+        "total": total,
+        "returned": len(logs),
+    }
+
+
+def _cmd_job_get(wb, args):
+    """查单个任务的全部信息（含日志）。等价于 job.list 的单条 + 日志。"""
+    import job_registry as JR
+    jid = str(args.get("job_id") or "").strip()
+    if not jid:
+        return False, "需要 job_id", None
+    j = JR.get(jid)
+    if not j:
+        return False, "找不到任务 %r" % jid, None
+    j["active"] = not j.get("finished")
+    return True, ("任务 %s：%s %s"
+                  % (jid, j.get("kind_label") or j.get("kind"),
+                     j.get("progress", {}).get("stage") or "")), j
+
 def _cmd_project_revision(wb, args):
     """读工程版本号（Agent 填 expected_revision 用）。
 
@@ -6736,6 +6860,22 @@ def _cmd_export_parallel(wb, args):
     box = {"done": None, "err": ""}
     wait_it = bool(args.get("wait"))
 
+    # ★ P2：登记到 job_registry，让 `job.list` / `job.logs` 能看到这个任务。
+    #
+    # 为什么不能只靠 video_export 的进度快照：那个快照**只存一个任务**
+    # （后启的覆盖先启的）。同时跑导出 + 语音批量时前者会冲掉后者。
+    # 登记表按 job_id 分开存，互不覆盖。
+    import job_registry as _JR
+    _jid = _JR.start(
+        "export_parallel",
+        label=str(args.get("label") or os.path.basename(str(path)) or ""),
+        total=total,
+        meta={"path": path, "parts": nparts, "parallel": _parallel_eff,
+              "segment_sec": seg_sec, "fps": fps,
+              "size": [W, H], "segmented": bool(_do_seg)})
+    _JR.log(_jid, "开始并行导出：%d 进程 × %d 段，%d 帧 @ %dx%d"
+            % (_parallel_eff, nparts, total, W, H))
+
     def worker():
         try:
             import video_export as _VE
@@ -6763,6 +6903,8 @@ def _cmd_export_parallel(wb, args):
                 with __import__("contextlib").suppress(Exception):
                     if not isinstance(done_f, int) or done_f < 0:
                         _VE.export_progress_set_stage("merging")
+                        _JR.update(_jid, stage="merging")
+                        _JR.log(_jid, "进入合并阶段")
                         return
                     # 用外层已算好的 total（总帧数）。
                     # 原来写的是 total_frames_hint —— 那个变量**从未定义**，
@@ -6773,6 +6915,10 @@ def _cmd_export_parallel(wb, args):
                         v = _last_prog["v"]      # 单调不回退
                     _last_prog["v"] = v
                     _VE.export_progress_update(v, stage="parallel")
+                    # P2：同步到登记表
+                    _JR.update(_jid, done=v, total=total, stage="parallel")
+                    if msg:
+                        _JR.log(_jid, str(msg))
 
             ok, msg, info = _EP.run_parallel(
                 proj, path, fps, (W, H), seg_frames,
@@ -6781,12 +6927,17 @@ def _cmd_export_parallel(wb, args):
                 timeout_per_part=7200, on_progress=_on_prog,
                 time_range=_tr)     # v3.10.2：只导指定秒数区间
             box["done"] = (ok, msg, info)
+            _JR.finish(_jid, bool(ok), str(msg))
+            _JR.log(_jid, "结束：%s" % ("成功" if ok else "失败"),
+                    "info" if ok else "error")
             with __import__("contextlib").suppress(Exception):
                 _VE.export_progress_set_stage("done" if ok else "failed")
                 _VE.export_progress_done(ok, msg)
         except Exception as e:
             box["done"] = (False, "并行导出异常：%r" % (e,), {})
             box["err"] = repr(e)
+            _JR.finish(_jid, False, "并行导出异常：%r" % (e,))
+            _JR.log(_jid, "异常：%r" % (e,), "error")
             with __import__("contextlib").suppress(Exception):
                 import video_export as _VE2
                 _VE2.export_progress_done(False, "并行导出异常：%r" % (e,))
@@ -6821,6 +6972,8 @@ def _cmd_export_parallel(wb, args):
         "parts": nparts, "segment_sec": seg_sec,
         "segmented": bool(_do_seg),
         "no_segment_reason": _no_seg_reason if not _do_seg else "",
+        # P2：任务 id —— 调用方拿它去 job.logs 查详细日志
+        "job_id": _jid,
         "workers": workers, "animate": bool(anim),
         "frames_total": total,
         "time_range": list(_tr) if _tr else None,
@@ -6958,6 +7111,10 @@ _HANDLERS = {
     "timeline.sample": _cmd_timeline_sample,
     "project.summary": _cmd_project_summary,
     "project.revision": _cmd_project_revision,
+
+    "job.list": _cmd_job_list,
+    "job.logs": _cmd_job_logs,
+    "job.get": _cmd_job_get,
     "dialogue.inspect": _cmd_dialogue_inspect,
     "clip.inspect": _cmd_clip_inspect,
     # v3.11.9：工程自动体检（六类，导出前统一入口）

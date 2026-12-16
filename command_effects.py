@@ -120,6 +120,10 @@ EFFECTS = {
     "alpha.get": SIDE_NONE,
     "audio.get": SIDE_NONE,
     "edit.status": SIDE_NONE,
+    # job.* 纯查询（读内存里的登记表）
+    "job.list": SIDE_NONE,
+    "job.logs": SIDE_NONE,
+    "job.get": SIDE_NONE,
     "runtime.status": SIDE_NONE,
     "export.progress": SIDE_NONE,
     "voice.status": SIDE_NONE,
