@@ -397,6 +397,53 @@ def build(clip, track, t_abs, before_data=None, before_eff=None,
             eff["notes"].append("★ 画面**没有变化** —— 改的东西没进渲染")
 
     eff["verified"] = True
+    # ★ P0-5：**整体五阶段汇总**
+    #
+    # 上面的 `eff["verified"] = True` 是历史遗留 —— 它表示的其实是
+    # 「自证流程跑完了」，不是「效果验证通过」。Agent 看到 verified=True
+    # 会以为效果达到了，而实际可能只到「数据写进去了」。
+    #
+    # 这里给一个**真正按阶段存在性**算出来的汇总，放在 eff["stages"]。
+    # 保留旧的 verified 字段不动（既有测试依赖它），但新增
+    # `stage_reached` / `stage_verified` 供 Agent 判读。
+    try:
+        _has_data = "data" in eff
+        _has_san = "sanitize" in eff
+        _has_smp = "sample" in eff
+        _has_px = "pixel" in eff
+        _dropped = (eff.get("sanitize") or {}).get("dropped") or []
+        _data_changed = bool((eff.get("data") or {}).get("changed"))
+        _smp_changed = bool((eff.get("sample") or {}).get("changed"))
+        _px = eff.get("pixel") or {}
+        _px_changed = bool(_px.get("changed")) if _has_px else None
+        _smp_shadow = bool((eff.get("shadow") or {}).get("shadowed"))
+
+        st = make_stages(
+            requested=(intended is not None) or _has_data or True,
+            accepted=(not _dropped) if _has_san else None,
+            applied=(_data_changed or _smp_changed) if (
+                _has_data or _has_smp) else None,
+            observed=(_px_changed if _has_px
+                      else (_smp_changed if _has_smp else None)),
+            verified=None,        # 没给预期 -> 明确是 None
+            notes={
+                STAGE_ACCEPTED: ("被丢弃: %r" % (_dropped,)) if _dropped else "",
+                STAGE_APPLIED: "data=%r sample=%r"
+                % (_data_changed, _smp_changed),
+                STAGE_OBSERVED: ("pixel changed=%r mean=%r"
+                                 % (_px_changed, _px.get("mean_diff")))
+                if _has_px else "未做像素观测（传 verify=\"pixel\" 可开）",
+                STAGE_VERIFIED: ("静态值被覆盖，无法验证最终效果"
+                                 if _smp_shadow else
+                                 "未给预期，只能证明「变了」不能证明「变对了」"),
+            })
+        eff["stages"] = st["stages"]
+        eff["stage_reached"] = st["reached"]
+        eff["stage_verified"] = st["verified_state"]
+        eff["stage_summary"] = describe_stages(st)
+        eff["stage_hint"] = degrade_reason(st)
+    except Exception:
+        pass
     return eff
 
 
@@ -418,4 +465,294 @@ def catch_before(wb, clip, track, t_abs, level=LEVEL_SAMPLE,
     if maxi >= 2 and wb is not None:
         with contextlib.suppress(Exception):
             out["frame"] = render_probe(wb, t_abs)
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════
+#  ⑤ 五阶段语义（P0-5）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么需要
+#
+# 原来只有 `level` + `changed`。Agent 看到 `ok=True, changed=True`
+# 会以为「效果达到了」。但那可能只是**参数写进工程了**，画面没变：
+#
+#     filter.set {"noise": 0.3}  ->  changed=True
+#     但 noise 被 _sanitize_filter 丢了 -> 画面不变
+#
+# 把「写进去了」当成「生效了」，是这一整轮反复踩的同一类错误
+# 在**报告层**的体现。
+
+STAGE_REQUESTED = "requested"
+STAGE_ACCEPTED = "accepted"
+STAGE_APPLIED = "applied"
+STAGE_OBSERVED = "observed"
+STAGE_VERIFIED = "verified"
+
+STAGES = (STAGE_REQUESTED, STAGE_ACCEPTED, STAGE_APPLIED,
+          STAGE_OBSERVED, STAGE_VERIFIED)
+
+STAGE_LABELS = {
+    STAGE_REQUESTED: "已请求（意图记录）",
+    STAGE_ACCEPTED: "已被接受（校验通过的参数）",
+    STAGE_APPLIED: "已写入（工程数据变了）",
+    STAGE_OBSERVED: "已观测（从工程重采样确有差异）",
+    STAGE_VERIFIED: "已验证（差异符合预期）",
+}
+
+#: 五阶段里最高的那个「已证明」阶段。
+#: 用法：`reached = highest_stage(stages)`
+def highest_stage(stages):
+    """返回 stages 里**连续**达到的最高阶段。
+
+    必须连续：`verified=True` 但 `applied=False` 是自相矛盾的，
+    这种情况判 `requested`（最保守）。
+    """
+    if not isinstance(stages, dict):
+        return ""
+    last = ""
+    for k in STAGES:
+        v = stages.get(k)
+        # None = 无法验证，但**阶段本身到达了**（比如 observed=None 表示
+        # 没做观测，那就不算到达）
+        if v is True:
+            last = k
+        elif v is None:
+            # None 表示「这一阶段不适用/没做」-> 不阻断，继续看下一阶段
+            continue
+        else:
+            break
+    return last
+
+
+def make_stages(requested=None, accepted=None, applied=None,
+                observed=None, verified=None, notes=None):
+    """构造 stages 字典（带每阶段的人话说明）。"""
+    out = {
+        STAGE_REQUESTED: requested,
+        STAGE_ACCEPTED: accepted,
+        STAGE_APPLIED: applied,
+        STAGE_OBSERVED: observed,
+        STAGE_VERIFIED: verified,
+    }
+    st = {
+        "stages": out,
+        "reached": highest_stage(out),
+        "verified_state": ("verified" if verified is True
+                           else ("failed" if verified is False
+                                 else "unknown")),
+    }
+    if notes:
+        st["stage_notes"] = dict(notes)
+    return st
+
+
+def describe_stages(st):
+    """把 stages 翻译成一句人话（给 msg 用）。"""
+    if not isinstance(st, dict):
+        return ""
+    reached = st.get("reached") or ""
+    vs = st.get("verified_state") or ""
+    if reached == STAGE_VERIFIED:
+        return "已验证生效"
+    if reached == STAGE_OBSERVED:
+        if vs == "failed":
+            return "有差异但不符合预期"
+        return "已观测到差异（未验证是否符合预期）"
+    if reached == STAGE_APPLIED:
+        return "已写入工程（尚未观测画面）"
+    if reached == STAGE_ACCEPTED:
+        return "参数已被接受（未写入）"
+    if reached == STAGE_REQUESTED:
+        return "仅记录了请求"
+    return "无可用证据"
+
+
+def degrade_reason(st):
+    """为什么没能到 verified（给 Agent 的行动建议）。"""
+    if not isinstance(st, dict):
+        return ""
+    reached = st.get("reached") or ""
+    if reached == STAGE_VERIFIED:
+        return ""
+    if reached == STAGE_OBSERVED:
+        return ("画面确有差异，但没有给预期（方向/量级），"
+                "只能证明「变了」不能证明「变对了」")
+    if reached == STAGE_APPLIED:
+        return ("数据已写入，但没有做画面观测。"
+                "要确认视觉效果请传 verify=\"pixel\"")
+    if reached == STAGE_ACCEPTED:
+        return "参数被接受但工程数据没变（可能目标 clip/字段不对）"
+    if reached == STAGE_REQUESTED:
+        return "只记录了请求，后续阶段全部失败"
+    return "没有任何阶段证据"
+
+
+# ---- 把各 level 的结果统一归到五阶段 ----
+
+def stages_from_data(d):
+    """data 级结果 -> stages。
+
+    data 级能证明：参数被接受（accepted）+ 写进去了（applied）。
+    **不能**证明画面变了 —— 所以 observed / verified 都是 None。
+    """
+    if not isinstance(d, dict):
+        return make_stages()
+    dropped = d.get("dropped") or []
+    changed = bool(d.get("changed"))
+    return make_stages(
+        requested=True,
+        accepted=not dropped,
+        applied=changed,
+        observed=None,
+        verified=None,
+        notes={
+            STAGE_ACCEPTED: ("被丢弃的键: %r" % (dropped,)) if dropped else "",
+            STAGE_APPLIED: "changed_keys=%r" % (d.get("changed_keys"),),
+            STAGE_OBSERVED: "data 级不做渲染观测",
+        })
+
+
+def stages_from_sample(d):
+    """sample 级结果 -> stages。
+
+    sample 级能证明：写进去了（applied）+ 从工程重采样确有差异（observed）。
+    仍然**不能**证明画面变了（影子/被后续覆盖都可能），所以 verified=None。
+    """
+    if not isinstance(d, dict):
+        return make_stages()
+    changed = bool(d.get("changed"))
+    shadowed = bool(d.get("shadowed"))
+    return make_stages(
+        requested=True,
+        accepted=True,
+        applied=changed or shadowed,
+        observed=changed,
+        verified=None,
+        notes={
+            STAGE_OBSERVED: ("changed_keys=%r" % (d.get("changed_keys"),))
+            if changed else "重采样无差异",
+            STAGE_VERIFIED: ("被后续设置遮蔽（%s），无法验证最终效果"
+                             % (d.get("reason") or ""))
+            if shadowed else "",
+        })
+
+
+def stages_from_pixel(d, expect=None):
+    """pixel 级结果 -> stages。
+
+    pixel 级能证明：画面确实变了（observed）。
+    `verified` 要看有没有给预期：
+        expect=None            -> verified=None（只能证明变了）
+        expect={"changed":True} -> verified = 确实变了
+        expect={"changed":False}-> verified = 确实没变
+        expect={"min_diff":x}   -> verified = 差异不低于 x
+    """
+    if not isinstance(d, dict):
+        return make_stages()
+    if not d.get("ok"):
+        return make_stages(
+            requested=True,
+            accepted=True,
+            applied=None,
+            observed=False,
+            verified=False,
+            notes={STAGE_OBSERVED: d.get("error") or "渲染失败"})
+    changed = bool(d.get("changed"))
+    mean_diff = d.get("mean_diff")
+    verified = None
+    if isinstance(expect, dict):
+        if "changed" in expect:
+            verified = (changed == bool(expect["changed"]))
+        elif "min_diff" in expect:
+            try:
+                verified = float(mean_diff or 0.0) >= float(expect["min_diff"])
+            except (TypeError, ValueError):
+                verified = None
+    return make_stages(
+        requested=True,
+        accepted=True,
+        applied=True,
+        observed=changed,
+        verified=verified,
+        notes={
+            STAGE_OBSERVED: "mean_diff=%r changed_pct=%r"
+            % (d.get("mean_diff"), d.get("changed_pct")),
+            STAGE_VERIFIED: ("给了预期 %r" % (expect,)) if expect else
+            "未给预期，只能证明「变了」",
+        })
+
+
+def attach_stages(result, level=None):
+    """给一个既有结果**补上** stages 字段（向后兼容用）。
+
+    ## 两种输入形态（必须区分，否则会算错）
+
+    ① **扁平**结果（单个 `verify_data` / `verify_sample` / `verify_pixel`
+       的返回）—— 按 level 直接算 stages。
+
+    ② **嵌套**结果（`build()` 的返回：`{data, sample, pixel, sanitize, ...}`）
+       —— 它内部**已经**生成了 `stages` / `stage_reached`，
+       这里**直接返回**，不要覆盖。
+
+    第一版没区分形态，对 `build()` 的返回又算了一遍，
+    结果 `level` 被当成顶层值，stages 全空。
+    """
+    if not isinstance(result, dict):
+        return result
+    # ① 嵌套形态：build() 已经算好了
+    if "stages" in result:
+        return result
+    # ② 嵌套但没算（老数据）-> 按子块推断
+    if any(k in result for k in ("data", "sample", "pixel", "sanitize")):
+        out = dict(result)
+        try:
+            _dropped = (result.get("sanitize") or {}).get("dropped") or []
+            _dc = bool((result.get("data") or {}).get("changed"))
+            _sc = bool((result.get("sample") or {}).get("changed"))
+            _px = result.get("pixel") or {}
+            _has_px = "pixel" in result
+            st = make_stages(
+                requested=True,
+                accepted=(not _dropped) if "sanitize" in result else None,
+                applied=(_dc or _sc) if ("data" in result
+                                         or "sample" in result) else None,
+                observed=(bool(_px.get("changed")) if _has_px
+                          else (_sc if "sample" in result else None)),
+                verified=None,
+            )
+            out["stages"] = st["stages"]
+            out["stage_reached"] = st["reached"]
+            out["stage_verified"] = st["verified_state"]
+            out["stage_summary"] = describe_stages(st)
+            out["stage_hint"] = degrade_reason(st)
+            # 兼容裸名（与扁平分支一致，避免两套名字并存）
+            out.setdefault("reached", st["reached"])
+            out.setdefault("verified_state", st["verified_state"])
+            out.setdefault("stage_notes", st.get("stage_notes") or {})
+        except Exception:
+            pass
+        return out
+    # ③ 扁平形态
+    lv = str(level or result.get("level") or "").strip().lower()
+    if lv == LEVEL_PIXEL:
+        st = stages_from_pixel(result)
+    elif lv == LEVEL_SAMPLE:
+        st = stages_from_sample(result)
+    else:
+        st = stages_from_data(result)
+    out = dict(result)
+    # ★ 统一键名：`make_stages()` 返回的是 `reached` / `verified_state`，
+    # 但写命令侧读的是 `stage_reached` / `stage_verified`。
+    # 第一版直接 update 导致两套名字并存，Agent 读到哪个看运气。
+    # 三个都写，保证任何一处读都能拿到。
+    out["stages"] = st["stages"]
+    out["stage_reached"] = st["reached"]
+    out["stage_verified"] = st["verified_state"]
+    out["stage_summary"] = describe_stages(st)
+    out["stage_hint"] = degrade_reason(st)
+    # 兼容：也保留裸名，老调用方若读 reached 也能用
+    out.setdefault("reached", st["reached"])
+    out.setdefault("verified_state", st["verified_state"])
+    out.setdefault("stage_notes", st.get("stage_notes") or {})
     return out

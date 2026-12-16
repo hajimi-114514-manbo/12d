@@ -1837,6 +1837,26 @@ def _effect_wrap(fn, shadow_key=None, level="sample"):
                 eff["now"] = _EV.sample_clip_effective(_clip, _track, _t_abs)
             except Exception:
                 pass
+            # ★ P0-5：补五阶段语义
+            #
+            # 原来只有 level + changed。Agent 看到 `ok=True, changed=True`
+            # 会以为「效果达到了」—— 但那可能只是**参数写进工程了**。
+            #
+            # 五阶段把「写进去了(applied)」和「画面真变了(observed)」
+            # 以及「变对了(verified)」分开。verified 允许 None：
+            # 没给预期时确实只能证明到 observed，硬给 False 会让
+            # Agent 误判失败。
+            #
+            # ⚠ 必须是**合并**不是替换：`build()` 的返回是嵌套结构
+            # （data / sample / pixel / sanitize），第一版用
+            # clear() + update() 把那些子块全清了，Agent 反而看不到细节。
+            try:
+                _st = _EV.attach_stages(eff, level=_lv)
+                if isinstance(_st, dict) and _st is not eff:
+                    for _k, _v in _st.items():
+                        eff.setdefault(_k, _v)
+            except Exception:
+                pass
             if isinstance(data, dict):
                 data = dict(data)
                 data["effect"] = eff
