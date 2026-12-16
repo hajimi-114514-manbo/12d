@@ -179,6 +179,9 @@ EFFECTS = {
     "stage.effect": SIDE_MEMORY,
     "transition.set": SIDE_MEMORY,
     "camera.apply": SIDE_MEMORY,
+    # camera.move 是 camera.apply 的便捷入口（只生成 keyframes 后
+    # 调 camera.apply 写 proj["effects"]），副作用同 memory
+    "camera.move": SIDE_MEMORY,
     "bgm.fade": SIDE_MEMORY,
     "audio.set": SIDE_MEMORY,
     # 场景/镜头

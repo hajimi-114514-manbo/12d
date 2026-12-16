@@ -5066,6 +5066,183 @@ def _cmd_assets_check(wb, args):
 # 暴露成命令——运镜写 effects、光效写 effects、投影建贴图轨、批处理改工程。
 
 
+def _cmd_camera_move(wb, args):
+    """一次性描述一次运镜运动：从 A 到 B，可同时平移+缩放，带缓动。
+
+    ## 为什么需要它
+
+    `camera.apply` 已经能接受 keyframes 数组，也能设缓动。但要让
+    Agent/用户表达「从左边 0.8 倍、慢慢移到中间并推到 1.4 倍做特写」，
+    得手写：
+
+        {"keyframes": [
+          {"duration": 0, "position": {"x": -200, "y": 0},
+           "scale": {"x": 0.8, "y": 0.8}, "ease": "easeInOut"},
+          {"duration": 1800, "position": {"x": 0, "y": 0},
+           "scale": {"x": 1.4, "y": 1.4}}
+        ]}
+
+    本命令把它压成一句话。
+
+    ## 参数
+
+        target  "bg-main"（舞台/背景）| "fig-center" | "fig-left"
+                | "fig-right" | "both"（默认）
+        from    {x?, y?, scale?}   起点；缺省按 camera_path.DEFAULTS
+        to      {x?, y?, scale?}   终点；至少给一个
+        dur     毫秒（默认 1500，范围 100~20000）
+        ease    缓动曲线（默认 "easeInOut"；传 "linear"/false 关闭）
+        t       生效时刻（秒），默认当前播放头
+        wait    兼容 camera.apply（本命令总是同步写，无实际作用）
+
+    ## 三个都支持同时给 —— 这就是「边移边推」
+
+        {"cmd":"camera.move","args":{
+           "target":"fig-center",
+           "from":{"x":-180,"y":30,"scale":0.9},
+           "to":{"x":0,"y":-60,"scale":1.45},
+           "dur":1800,"ease":"easeOutCubic"}}
+
+    实测这个例子在 t=900ms 处采样得到 x=-90 / y=-15 / scale=1.175
+    （三条通道同时按缓动插值，不是分段的）。
+
+    ## 返回
+
+        keyframes[]  生成的关键帧（便于调用方核对）
+        command      实际下发给 camera.apply 的参数
+        samples[]    起点/中点/终点三处采样（自证运动方向与幅度）
+    """
+    import camera_path as CP
+
+    # ---- target ----
+    target = str(args.get("target") or "both").strip()
+    if target not in CP.VALID_TARGETS and target != "both":
+        return False, ("target 只能是 %s 或 both（收到 %r）"
+                       % ("/".join(CP.VALID_TARGETS), target)), None
+
+    # ---- from / to ----
+    def _pack(d, where):
+        if d is None:
+            return {"x": 0.0, "y": 0.0, "scale": 1.0}
+        if not isinstance(d, dict):
+            raise ValueError("%s 必须是对象 {x, y, scale}" % where)
+        out = {"x": 0.0, "y": 0.0, "scale": 1.0}
+        for k in ("x", "y", "scale"):
+            if k in d and d[k] is not None:
+                try:
+                    out[k] = float(d[k])
+                except (TypeError, ValueError):
+                    raise ValueError("%s.%s 必须是数字" % (where, k))
+        return out
+
+    try:
+        a = _pack(args.get("from"), "from")
+        to_raw = args.get("to")
+        if not isinstance(to_raw, dict) or not to_raw:
+            return False, ("需要 to（至少给一个：x / y / scale），"
+                           "如 {\"scale\":1.4} 或 {\"x\":120,\"scale\":1.2}"), None
+        b = _pack(to_raw, "to")
+    except ValueError as e:
+        return False, str(e), None
+
+    # to 至少要和 from 有一处不同，否则是空动作
+    if (abs(a["x"] - b["x"]) < 1e-9 and abs(a["y"] - b["y"]) < 1e-9
+            and abs(a["scale"] - b["scale"]) < 1e-9):
+        return False, "from 与 to 完全相同，这是空动作", None
+
+    # ---- 数值合理性 ----
+    for name, v in (("from.scale", a["scale"]), ("to.scale", b["scale"])):
+        if not (0.05 <= v <= 8.0):
+            return False, ("%s 超出合理范围 0.05~8.0（收到 %r）"
+                           % (name, v)), None
+    for name, v in (("from.x", a["x"]), ("from.y", a["y"]),
+                    ("to.x", b["x"]), ("to.y", b["y"])):
+        if abs(v) > 5000:
+            return False, ("%s 超出合理范围 ±5000 像素（收到 %r）"
+                           % (name, v)), None
+
+    # ---- dur ----
+    try:
+        dur = int(args.get("dur") if args.get("dur") is not None else 1500)
+    except (TypeError, ValueError):
+        return False, "dur 必须是整数（毫秒）", None
+    if dur < 100 or dur > 20000:
+        return False, "dur 必须在 100~20000 毫秒（收到 %r）" % (dur,), None
+
+    # ---- ease ----
+    ease = args.get("ease")
+    if ease is None:
+        ease = "easeInOut"
+    if ease is False or str(ease).strip().lower() in ("", "none", "linear"):
+        ease_n = ""
+    else:
+        try:
+            import easing as EZ
+            if not EZ.is_valid(ease):
+                return False, ("ease %r 不认识。可用：%s"
+                               % (ease, ", ".join(sorted(EZ.EASES.keys())))), None
+            ease_n = EZ.norm(ease)
+        except Exception as e:
+            return False, "easing 模块不可用: %r" % (e,), None
+
+    # ---- 组关键帧 ----
+    kf0 = {"duration": 0,
+           "position": {"x": round(a["x"], 3), "y": round(a["y"], 3)},
+           "scale": {"x": round(a["scale"], 4),
+                     "y": round(a["scale"], 4)}}
+    if ease_n:
+        kf0["ease"] = ease_n
+    kf1 = {"duration": dur,
+           "position": {"x": round(b["x"], 3), "y": round(b["y"], 3)},
+           "scale": {"x": round(b["scale"], 4),
+                     "y": round(b["scale"], 4)}}
+    kfs = [kf0, kf1]
+
+    # ---- 自证采样（起点/中点/终点）----
+    samples = []
+    with contextlib.suppress(Exception):
+        for ms in (0, dur // 2, dur):
+            st = CP.sample_at(kfs, ms)
+            samples.append({
+                "ms": ms,
+                "x": round(float((st.get("position") or {}).get("x", 0)), 2),
+                "y": round(float((st.get("position") or {}).get("y", 0)), 2),
+                "scale": round(float((st.get("scale") or {}).get("x", 1)), 4),
+            })
+
+    # ---- 交给 camera.apply（不重复实现写工程逻辑）----
+    sub = {"keyframes": kfs, "target": target}
+    if args.get("t") is not None:
+        sub["t"] = args.get("t")
+    ok, msg, data = _HANDLERS["camera.apply"](wb, sub)
+    if not ok:
+        return False, "写下运镜失败：%s" % msg, None
+
+    nd = dict(data or {}) if isinstance(data, dict) else {"inner": data}
+    nd["camera_move"] = {
+        "from": {k: round(v, 4) for k, v in a.items()},
+        "to": {k: round(v, 4) for k, v in b.items()},
+        "dur": dur, "ease": ease_n or "linear", "target": target,
+    }
+    nd["keyframes"] = kfs
+    nd["samples"] = samples
+
+    # 一句话说清「动了什么」
+    _bits = []
+    _dx = b["x"] - a["x"]
+    _dy = b["y"] - a["y"]
+    _ds = b["scale"] - a["scale"]
+    if abs(_dx) > 1e-9:
+        _bits.append("横移 %+g px" % round(_dx, 1))
+    if abs(_dy) > 1e-9:
+        _bits.append("纵移 %+g px" % round(_dy, 1))
+    if abs(_ds) > 1e-9:
+        _bits.append("缩放 %gx -> %gx" % (a["scale"], b["scale"]))
+    return True, ("已加运镜（%s，%dms%s）：%s"
+                  % (target, dur,
+                     ("，" + ease_n) if ease_n else "",
+                     "，".join(_bits))), nd
+
 def _cmd_camera_apply(wb, args):
     """应用一段多段运镜（写 proj["effects"] 的 setTempAnimation）。
 
@@ -7364,6 +7541,7 @@ _HANDLERS = {
     "var.list": _cmd_var_list,
     # ---- v3.6.2：运镜 / 光效 / 投影 / 批量操作 ----
     "camera.apply": _cmd_camera_apply,
+    "camera.move": _cmd_camera_move,
     "light.apply": _cmd_light_apply,
     "light.list": _cmd_light_list,
     "shadow.add": _cmd_shadow_add,

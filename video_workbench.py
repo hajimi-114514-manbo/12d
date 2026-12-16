@@ -424,6 +424,72 @@ class _FullWidthRow(QFrame):
             pass
 
 
+class _FilterGroupHeader(_FullWidthCard):
+    """滤镜页的分组标题条：整行宽、薄、不可点不可拖。
+
+    ## 为什么必须新造一个控件（用户报「目前滤镜未分类」的直接原因）
+
+    原来 `_add_group()` 是拿 `_TemplateCard` 冒充标题的：先
+    `setFixedSize(168, 72)`，指望「矮一点就当分隔条」。但
+    `_rebuild_filter_cards()` 末尾会调 `_fit_asset_card_widths()`，那里用
+    `isinstance(w, _TemplateCard)` 把布局里**所有**卡片收进来统一
+    `setFixedSize(w, 148)` —— 标题被一并同化，实测变成和普通卡完全一样的
+    237×148（见 tests/test_filter_ui_groups.py 的几何断言）。
+
+    于是 7 个分组标题看起来就是 7 张卡：同尺寸、同底色、还各带一个
+    「应用」按钮。用户的观感自然是「一堆卡平铺，没有分类」。
+
+    这个控件不是 `_TemplateCard`，所以：
+      · `_fit_asset_card_widths()` 不会收它 → 高度保住 34/28，不被拉成 148；
+      · 没有「应用」按钮、没有 `_drag_payload` → 不会被误当成可拖卡片。
+    宽度靠 `_FullWidthCard.sync_width()` + `asset_host.register_card()`
+    跟随内容区宽（和 `_RoleHeaderCard` / `_FullWidthRow` 同一套机制），
+    实测在 495px 的内容区里占满 493px，真正「通栏不占卡片位」。
+    """
+
+    #: 一级（场景/人物/通用）与二级（通用内部的模糊/暗角/…）用不同的
+    #: 缩进与字号，让人一眼看出「通用滤镜」下面还有一层。
+    INDENT = {1: 12, 2: 30}
+    HEIGHT = {1: 34, 2: 28}
+
+    def __init__(self, title, count, hint="", level=1, parent=None):
+        super().__init__(parent)
+        self.level = int(level)
+        self.title = str(title)
+        self.count = int(count)
+        self.setFixedHeight(self.HEIGHT.get(self.level, 28))
+        # 标题只承担「分段」，不该出现手型光标暗示可点
+        self.setCursor(Qt.ArrowCursor)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(self.INDENT.get(self.level, 12), 2, 12, 2)
+        lay.setSpacing(8)
+        name = ("◆ %s（%d）" % (title, count) if self.level == 1
+                else "· %s（%d）" % (title, count))
+        if self.level == 1:
+            self.lbl = StrongBodyLabel(name, self)
+            self.lbl.setStyleSheet(
+                "color:%s; font-size:13px; border:none;" % TH.t("text_hi"))
+        else:
+            self.lbl = BodyLabel(name, self)
+            self.lbl.setStyleSheet(
+                "color:%s; font-size:12px; border:none;" % TH.t("text_dim"))
+        lay.addWidget(self.lbl, 1)
+        if hint:
+            cap = CaptionLabel(hint, self)
+            cap.setStyleSheet(
+                "color:%s; font-size:11px; border:none;" % TH.t("text_dim"))
+            lay.addWidget(cap)
+        if self.level == 1:
+            # 一级标题下压一条细线，把「上一组的卡片」和「这一组的标题」
+            # 在视觉上切开 —— 只靠加粗字形，在满屏卡片里还是不够明显。
+            # ★ 不要写死 rgba(255,255,255,0.10)：那是深色主题下才可见的
+            # 白线，浅色主题（text_bg 是白的）上等于透明，分隔效果直接消失。
+            # 用主题的 panel_border，两套主题下都是「比底色深一点」的线。
+            self.setStyleSheet(
+                "_FilterGroupHeader{border:none;"
+                "border-bottom:1px solid %s;}" % TH.t("panel_border"))
+
+
 class _RoleHeaderCard(_FullWidthCard):
     """角色页的角色标题卡：中文名 + 模型数，点击展开/收起该角色的模型。"""
 
@@ -3836,7 +3902,11 @@ class VideoWorkbench(QWidget):
           · 只处理 `_TemplateCard`，整宽行（转场时长）由 `_FullWidthRow`
             自己跟随宽度，不参与这里。
 
-        其它页签（角色/音频/背景/特效）布局不变，直接返回。
+        ★ 2026-12-17 注意：滤镜页的组标题是 `_FilterGroupHeader`，**故意
+        不是** `_TemplateCard` —— 它的高度（34/28）不能被这里统一成 148，
+        否则标题又变成「和卡片一模一样」，用户报的「未分类」立刻复发。
+        改下面这个 isinstance 过滤时务必想清楚这一点
+        （tests/test_filter_ui_headers.py 会拦住回退）。
         """
         if self._asset_tab not in ("filter", "transition"):
             return
@@ -3846,6 +3916,8 @@ class VideoWorkbench(QWidget):
             for i in range(lay.count()):
                 it = lay.itemAt(i)
                 w = it.widget() if it else None
+                # 只收真卡片。组标题（_FilterGroupHeader）必须被排除，
+                # 理由见上；它自己通过 register_card 跟随宽度。
                 if isinstance(w, _TemplateCard):
                     cs.append(w)
         if not cs:
@@ -3951,25 +4023,63 @@ class VideoWorkbench(QWidget):
         # 正确做法：读当前选中项，有筛选就只出对应组。
         sel = self._tree_sel.get("filter")
 
+        # ★★ 2026-12-17 修：**重建前必须先清场** ★★
+        #
+        # 这是个真 bug，症状就是用户报的「目前滤镜未分类」：
+        # 左边卡片区只看到一个「场景滤镜（13）」标题，其它组不知道哪去了。
+        #
+        # 根因：本函数只 `addWidget` 不清空，于是每次重建都在**累加**。
+        # 实测（选中项依次 None / 场景 / 人物 / 通用）：
+        #
+        #     控件数  72 -> 86 -> 106 -> 130     <- 一路涨
+        #     真卡片  51 -> 64 ->  83 -> 102     <- 53/32/19 张是重复的
+        #
+        # 第一次（None）的 51 张是对的，后面全是叠加的旧卡片。
+        # 叠加后视觉上后加的分组压住前面的，看起来就「只剩场景滤镜」。
+        #
+        # 为什么之前没暴露：`_apply_layer_filter` 之类只改工程不重建，
+        # 而切分类才会重建 —— 一直没在一个会话里切过四次分类。
+        while self.asset_flow.count():
+            _it = self.asset_flow.takeAt(0)
+            if _it is None:
+                continue
+            # ⚠ `asset_flow` 里存的**不全是 QLayoutItem** ——
+            # 实测有 `_RoleHeaderCard` 这类对象被直接 addWidget 进来，
+            # 取出来就是 widget 本身（没有 .widget() 方法）。
+            # 第一版按布局项写，直接 AttributeError。
+            _w = _it.widget() if hasattr(_it, "widget") else _it
+            if _w is not None:
+                _w.setParent(None)
+                _w.deleteLater()
+
         def _add_group(title, items, kind_cn, group_kind="scene",
-                       sub_groups=None):
+                       sub_groups=None, level=1):
             """加一组卡片。
 
             ★ v3.11.21：`group_kind` 区分三类（scene / role / common）。
             `sub_groups` 用于通用滤镜 —— 它内部再按 模糊/暗角/胶片/电子/柔光
             分小组，否则 19 张卡片挤在一起很难找。
+
+            ★ 2026-12-17：组标题改用 `_FilterGroupHeader`（通栏横条），
+            不再拿 `_TemplateCard` 冒充。原写法见下方注释留档，原因：
+            标题一旦是 `_TemplateCard`，`_fit_asset_card_widths()` 就会
+            把它当卡片统一拉到 237×148，和普通卡同尺寸同底色还带「应用」
+            按钮 —— 用户报的「目前滤镜未分类」就是这么来的。
+            `level` 1/2 对应一级分组与通用内部的二级小组。
             """
             if not items:
                 return
-            # 组标题（用一个不可点的窄卡片做分隔，避免引入新控件类型）
-            _hdr = _TemplateCard(
-                "◆ %s（%d）" % (title, len(items)),
-                "按住任一张卡片，拖到时间轴的%s片段上" % kind_cn,
-                (lambda: None), self.asset_host)
-            with contextlib.suppress(Exception):
-                _hdr.setFixedSize(168, 72)
-                _hdr.setCursor(Qt.ArrowCursor)
-                _hdr._drag_payload = None
+            # 组标题：整行宽横条，不可点、不可拖、不参与卡片宽度重算
+            # ★ 作用层提示只给一级标题：二级（通用内部的模糊/暗角…）向上
+            # 紧邻的「◆ 通用滤镜（19）」已经写了「拖到任意片段上」，再重复
+            # 一遍会把 5 条小标题撑得又长又杂，反而削弱层级感。
+            _hdr = _FilterGroupHeader(
+                title, len(items),
+                hint=(("拖到时间轴的%s片段上" % kind_cn)
+                      if (kind_cn and level == 1) else ""),
+                level=level, parent=self.asset_host)
+            # 必须登记到 host，才有 resize 时跟随内容区宽度（通栏的前提）
+            self.asset_host.register_card(_hdr)
             self.asset_flow.addWidget(_hdr)
             for f in items:
                 _payload = {
@@ -3999,16 +4109,29 @@ class VideoWorkbench(QWidget):
         if sel in (None, "人物滤镜", "角色滤镜"):
             _add_group("人物滤镜", FF.ROLE_FILTERS, "人物", "role")
         if sel in (None, "通用滤镜"):
-            # 通用滤镜内部按组细分，否则 19 张挤一起
+            # 通用滤镜内部按组细分，否则 19 张挤一起。
+            # ★ 2026-12-17：总是先出一个「通用滤镜」母标题（一级），
+            # 再列模糊/暗角/胶片/电子/柔光（二级）。
+            # 原来只出「通用·模糊（6）」这种小组标题，于是「通用滤镜」
+            # 这个类名在卡片区**根本不出现** —— 用户看到一堆没归类的
+            # 模糊/暗角卡片，自然认为「未分类」。
             try:
                 import filter_kinds as _FK
                 _by_group = _FK.common_by_group()
+                _n_common = len(_FK.COMMON_FILTERS)
             except Exception:
                 _by_group = [("通用", FF.catalog("common"))]
-            for _g, _items in _by_group:
-                # 小组标题 + 卡片（用 kind_cn="任意" 提示可拖到任何层）
-                _add_group("通用·%s" % _g, _items, "任意", "common")
-            if not _by_group:
+                _n_common = len(FF.catalog("common"))
+            if _by_group:
+                _hdr = _FilterGroupHeader(
+                    "通用滤镜", _n_common, hint="拖到任意片段上",
+                    level=1, parent=self.asset_host)
+                self.asset_host.register_card(_hdr)
+                self.asset_flow.addWidget(_hdr)
+                for _g, _items in _by_group:
+                    # 二级小组标题 + 卡片（kind_cn="任意" 提示可拖到任何层）
+                    _add_group(_g, _items, "任意", "common", level=2)
+            else:
                 _add_group("通用滤镜", FF.catalog("common"), "任意", "common")
 
         self.asset_empty.setVisible(False)
