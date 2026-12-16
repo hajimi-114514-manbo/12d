@@ -65,6 +65,13 @@ def main():
          "hidden": False, "locked": False, "clips": []},
     ]
     wb._cur_aid = None
+    # ★ r8 审计后加：事务 owner 互斥按**工程**隔离，
+    # 而 project_id() 在没 proj_dir 时返回 ""。
+    # 两个空 id 无法判断是不是同一工程 -> 不互斥
+    # （误拒绝未保存的新工程比误放行更糟）。
+    # 所以本测试必须给工程身份，否则测的不是真实场景。
+    wb.proj_dir = os.path.join(os.environ.get("TEMP", "."), "_txnowner")
+    os.makedirs(wb.proj_dir, exist_ok=True)
     wb._seed_history()
     app.processEvents()
 

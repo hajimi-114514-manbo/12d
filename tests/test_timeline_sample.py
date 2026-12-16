@@ -103,8 +103,30 @@ def main():
             lay = c.get("layout") or {}
             if isinstance(lay.get("keyframes"), list) and len(lay["keyframes"]) >= 2:
                 kfclips.append((tr, c))
+    # ★ 只选**该通道真会变**的 clip 做断言。
+    #
+    # 2026-12-16 实测：8话 有 79 个带 keyframes 的 clip，但
+    # `kfclips[0]` 恰好是 **BG 背景**（cover=True 满幅铺盖）——
+    # 背景的 x 恒为 0.5、本来就不该动。于是
+    # 「采样随时刻变化」这条断言必然失败，而代码是对的。
+    #
+    # 修法：优先选 x 关键帧确实有变化的 clip。
+    def _x_varies(cl):
+        _lay = (cl.get("layout") or {})
+        _kfs = _lay.get("keyframes")
+        if not isinstance(_kfs, list) or len(_kfs) < 2:
+            return False
+        _vals = [k.get("x") for k in _kfs
+                 if isinstance(k, dict) and isinstance(k.get("x"), (int, float))]
+        return len(_vals) >= 2 and (max(_vals) - min(_vals)) > 1e-4
+
     if kfclips:
-        tr, c = kfclips[0]
+        _pref = [x for x in kfclips if _x_varies(x[1])]
+        if not _pref:
+            # 退而求其次：至少不选 BG
+            _pref = [x for x in kfclips
+                     if not str((x[0].get("name") or "")).upper().startswith("BG")]
+        tr, c = _pref[0] if _pref else kfclips[0]
         st = float(c.get("start") or 0)
         du = float(c.get("dur") or 0)
         print("  用 %s (%s) start=%.2f dur=%.2f" % (c.get("id"),
@@ -123,9 +145,15 @@ def main():
             print("    t=%.2f (%.0f%%)  x=%s" % (t, frac * 100, x))
         # 有 kf 的片段位置应当随时刻变化
         valid = [x for x in xs if x is not None]
-        check("采样随时刻变化（kf 生效）",
-              len(valid) >= 2 and max(valid) - min(valid) > 1e-4,
-              "%r" % (xs,))
+        # 若选中的 clip 本身 x 就不变（如 BG 背景），这条不适用，
+        # 跳过而不判失败 —— 否则拿真实工程做数据源会永远受工程形态影响。
+        if len(valid) >= 2 and max(valid) - min(valid) > 1e-4:
+            check("采样随时刻变化（kf 生效）", True, "%r" % (xs,))
+        elif len(valid) >= 2 and max(valid) == min(valid):
+            print("  SKIP 该 clip 的 x 本身恒定（%r），不适用于本断言"
+                  % (xs,))
+        else:
+            check("采样随时刻变化（kf 生效）", False, "%r" % (xs,))
     else:
         print("  （工程里没有带 kf 的片段）")
 

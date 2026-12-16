@@ -1900,8 +1900,16 @@ def _cmd_edit_begin(wb, args):
         import edit_txn as ET
     except Exception as e:
         return False, "edit_txn 不可用: %r" % (e,), None
+    # ★ r8 审计：owner 必须从调用方一路传下来。
+    #
+    # 不传时 `_owner_key()` 按「进程 + 线程」派生 —— 而 DSH 写命令都在
+    # **同一个主线程队列**里跑，于是多个 Agent 会拿到同一个 owner，
+    # 被当成同一个 Agent 的嵌套事务。owner 机制形同虚设。
+    #
+    # 现在支持 args.owner（Agent 会话 id）；不传才回退默认。
     return ET.begin(wb, label=args.get("label"),
-                    expected_revision=args.get("expected_revision"))
+                    expected_revision=args.get("expected_revision"),
+                    owner=args.get("owner"))
 
 
 def _cmd_edit_commit(wb, args):
@@ -1913,9 +1921,13 @@ def _cmd_edit_commit(wb, args):
         import edit_txn as ET
     except Exception as e:
         return False, "edit_txn 不可用: %r" % (e,), None
+    # r8 审计：commit 也要过 owner（防止 A 提交 B 开的事务）
+    # 且 commit 内部会重检 rev0（"事务开始后用户改过"的路径）
     return ET.commit(wb, operation_id=args.get("operation_id"),
                      idempotency_key=args.get("idempotency_key"),
-                     note=args.get("note"))
+                     note=args.get("note"),
+                     expected_revision=args.get("expected_revision"),
+                     owner=args.get("owner"))
 
 
 def _cmd_edit_rollback(wb, args):
@@ -1928,7 +1940,8 @@ def _cmd_edit_rollback(wb, args):
     except Exception as e:
         return False, "edit_txn 不可用: %r" % (e,), None
     return ET.rollback(wb, operation_id=args.get("operation_id"),
-                       to_depth=args.get("to_depth"))
+                       to_depth=args.get("to_depth"),
+                       owner=args.get("owner"))
 
 
 def _cmd_edit_status(wb, args):
@@ -2237,12 +2250,37 @@ def _cmd_edit_plan(wb, args):
     stop_on_error = args.get("stop_on_error")
     stop_on_error = True if stop_on_error is None else bool(stop_on_error)
 
-    # ---- 深拷贝工程，在副本上跑 ----
+    # ---- 在**隔离预演上下文**上跑（r8 审计修复）----
+    #
+    # ## 旧实现的问题
+    #
+    # 只把 `wb.proj` 换成深拷贝、finally 再恢复。但 memory 命令会调用
+    # `wb.push_history()` / `wb._after_edit()` / `wb.timeline.refresh()`
+    # / `wb.render_frame()` —— 这些打的是**真实工作台**：
+    #
+    #     _hist / _hist_i   被预演结果污染（Agent 下次撤销会把预演写回）
+    #     _proj_rev         revision 被预演推进
+    #     timeline/预览     真实 UI 被刷、真实渲染器被驱动
+    #
+    # 「只恢复 proj」不等于「只读预演」。
+    #
+    # ## 现在的做法
+    #
+    # `PlanWorkbench` 是一个独立代理：proj / hist / revision 全是副本，
+    # UI 回调是 no-op，未知属性 **fail-closed 抛异常**。
+    # 命令函数拿到的是这个代理，**拿不到真实 wb**。
+    #
+    # 即使某个命令漏了副作用声明，它也改不到真实工作台。
+    try:
+        import edit_plan_context as _EPC
+    except Exception as _e:
+        return False, "预演隔离模块不可用：%r" % (_e,), None
+
     before = _V.clone_project(proj)
     results = []
     failed_at = -1
+    _sandbox = _EPC.PlanWorkbench(wb, proj)
     try:
-        wb.proj = _V.clone_project(proj)
         for i, st in enumerate(steps):
             if not isinstance(st, dict):
                 results.append({"i": i, "cmd": None, "ok": False,
@@ -2300,8 +2338,11 @@ def _cmd_edit_plan(wb, args):
                     break
                 continue
             try:
-                ok, msg, _d = fn(wb, sargs)
+                # ★ 传给命令的是 **sandbox**，不是真实 wb
+                ok, msg, _d = fn(_sandbox, sargs)
                 ok = bool(ok)
+            except _EPC.PlanIsolationError as e:
+                ok, msg = False, "预演隔离拒绝：%s" % e
             except Exception as e:
                 ok, msg = False, "异常: %s: %s" % (type(e).__name__, e)
             results.append({"i": i, "cmd": cmd, "ok": ok,
@@ -2310,14 +2351,14 @@ def _cmd_edit_plan(wb, args):
                 failed_at = i
                 if stop_on_error:
                     break
-        after = _V.clone_project(wb.proj)
+        after = _V.clone_project(_sandbox.proj)
     finally:
-        # ★ 无论成败都恢复原工程 —— 这是「只读预演」的保证
-        wb.proj = before
-        with contextlib.suppress(Exception):
-            wb.timeline.refresh()
-        with contextlib.suppress(Exception):
-            wb._after_edit()
+        # ★ 真实 wb **一个字段都没被改过** —— 预演全程打在 sandbox 上。
+        #
+        # 这里不需要"恢复"任何东西：没有东西需要恢复。
+        # （旧实现在这里恢复 proj/hist/revision，但已经漏掉了 UI 和渲染副作用；
+        #  改成 sandbox 之后，"恢复"这件事本身消失了。）
+        pass
 
     diff = ET.diff_snapshots(before, after)
     summary = ET.summarize_diff(diff)

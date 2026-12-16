@@ -207,18 +207,27 @@ def list_jobs(kind=None, active_only=False, limit=50):
         active_only 只看还在跑的
         limit       最多几个
     """
+    # ★ r8 审计：**深拷贝必须在锁内**。
+    #
+    # 原实现只在锁内取 `list(JOBS.values())`，随后释放锁再逐个 deepcopy。
+    # 期间后台线程可能 update()/log()/finish() 改这些对象 ——
+    # 可能出现不一致快照，极端情况下深拷贝撞上并发修改。
+    #
+    # 现在：过滤 + 深拷贝都在锁内做完，锁外只对**独立副本**做
+    # 排序和实时进度合并。
+    cap = max(1, int(limit or 50))
     with _LOCK:
-        items = list(JOBS.values())
-    if kind:
-        items = [j for j in items if j.get("kind") == kind]
-    if active_only:
-        items = [j for j in items if not j.get("finished")]
-    items.sort(key=lambda j: j.get("started") or 0, reverse=True)
-    out = []
-    for j in items[:max(1, int(limit or 50))]:
-        jj = copy.deepcopy(j)
+        picked = []
+        for j in JOBS.values():
+            if kind and j.get("kind") != kind:
+                continue
+            if active_only and j.get("finished"):
+                continue
+            picked.append(j)
+        picked.sort(key=lambda j: j.get("started") or 0, reverse=True)
+        out = [copy.deepcopy(j) for j in picked[:cap]]
+    for jj in out:
         _merge_live(jj)
-        out.append(jj)
     return out
 
 
@@ -262,11 +271,23 @@ def _merge_live(job):
     # 现在改成：**必须两边都有 path 且文件名一致** 才合并。
     # 没有 path 的任务（如纯程序化的 Job()）不合并 —— 宁可显示 0，
     # 也不要张冠李戴。
+    # ★ r8 审计：**必须比较规范化后的完整路径**，不能只比 basename。
+    #
+    # 只比文件名时，`D:/episodeA/output/final.mp4` 和
+    # `D:/episodeB/output/final.mp4` 会被判成同一个任务 ——
+    # 两个导出并行时进度会互相串。
     p0 = str((job.get("meta") or {}).get("path") or "")
     p1 = str(snap.get("path") or "")
     if not p0 or not p1:
         return
-    if os.path.basename(p0) != os.path.basename(p1):
+
+    def _norm(x):
+        try:
+            return os.path.normcase(os.path.normpath(os.path.abspath(x)))
+        except Exception:
+            return os.path.normcase(os.path.normpath(str(x)))
+
+    if _norm(p0) != _norm(p1):
         return
     pr = job.setdefault("progress", {})
     for k in ("done", "total", "pct", "stage"):

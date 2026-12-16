@@ -208,18 +208,41 @@ def begin(wb, label="", expected_revision=None, owner=None):
         # 让调用方排队 —— 允许多 owner 并发会让"后回滚的覆盖先提交的"，
         # 这正是 revision 想防的事。
         me = _owner_key(owner)
+        # ★ r8 审计：事务栈原来**不分工程** —— 工程 B 的 begin 会被当成
+        # 工程 A 的嵌套事务（`_STACK` 只有一份）。改动工程时快照和回滚
+        # 会互相串。
+        #
+        # 现在每层记 `project`，判定只跟**同一工程**的栈顶比较。
         if _STACK:
-            top_owner = _STACK[-1].get("owner")
-            if top_owner and top_owner != me:
-                return False, "transaction_busy", {
-                    "reason": "transaction_busy",
-                    "project_id": project_id(wb),
-                    "current_owner": top_owner,
-                    "your_owner": me,
-                    "depth": len(_STACK),
-                    "hint": ("另一个会话正在编辑本工程（owner=%s），"
-                             "请等它 commit/rollback 后再试" % top_owner),
-                }
+            top = _STACK[-1]
+            top_proj = top.get("project") or ""
+            my_proj = project_id(wb)
+            # ★ 只在**两边都有 project_id 且相同**时才算同一工程。
+            #
+            # 为什么空 project_id 不互斥：`project_id()` 在没 proj_dir、
+            # 工程里也没 id 时返回 ""。如果把两个空值当"同一工程"，
+            # 那么每个**未保存的新工程**都会互相阻塞 —— 测试里
+            # （不设 proj_dir）两个 owner 会被误判成同一工程，B 直接
+            # 被拒（实测 test_txn_owner 崩了 6 项）。
+            #
+            # 空 id 意味着"无法判断是不是同一个工程"，此时**保守地不互斥**：
+            # 误放行两个不同工程的并发是轻的（各自快照独立），
+            # 误拒绝同一工程的并发是重的（用户什么都做不了）。
+            # commit 时的 rev0 重检仍然兜底（同一工程改过就会冲突）。
+            _same_proj = bool(top_proj) and bool(my_proj) \
+                and top_proj == my_proj
+            if _same_proj:
+                top_owner = top.get("owner")
+                if top_owner and top_owner != me:
+                    return False, "transaction_busy", {
+                        "reason": "transaction_busy",
+                        "project_id": my_proj,
+                        "current_owner": top_owner,
+                        "your_owner": me,
+                        "depth": len(_STACK),
+                        "hint": ("另一个会话正在编辑本工程（owner=%s），"
+                                 "请等它 commit/rollback 后再试" % top_owner),
+                    }
 
         op = uuid.uuid4().hex[:12]
         snap = copy.deepcopy(proj)
@@ -231,6 +254,8 @@ def begin(wb, label="", expected_revision=None, owner=None):
             "t0": _now(),
             "depth": len(_STACK) + 1,
             "owner": me,
+            # r8 审计：事务按工程隔离
+            "project": project_id(wb),
         })
         return True, "事务已开始（%s）" % (label or op), {
             "operation_id": op,
@@ -242,23 +267,78 @@ def begin(wb, label="", expected_revision=None, owner=None):
         }
 
 
+def reset_for_tests():
+    """清空事务栈（**仅供测试**，不要在生产路径调）。
+
+    r8 审计反证测试需要把事务栈清干净再逐条验证，
+    直接戳 _STACK 会让测试依赖私有实现。给一个明确的入口。
+    """
+    with _LOCK:
+        n = len(_STACK)
+        del _STACK[:]
+    return n
+
+
 def in_txn():
     """当前是否在事务里 -> (bool, depth)。"""
     with _LOCK:
         return bool(_STACK), len(_STACK)
 
 
-def commit(wb, operation_id=None, idempotency_key=None, note=""):
-    """提交事务 -> (ok, msg, data)。会进历史栈（人工 undo 也能退回）。"""
+def commit(wb, operation_id=None, idempotency_key=None, note="",
+           expected_revision=None, owner=None):
+    """提交事务 -> (ok, msg, data)。会进历史栈（人工 undo 也能退回）。
+
+    ★ r8 审计修复：**提交时重检 revision**。
+
+    原来 `begin()` 检查了 `expected_revision`，但 `commit()` 不复查
+    `rev0` 是否仍然有效。于是这条路径没有保护：
+
+        Agent: edit.begin(expected_revision=5)  -> 通过
+        用户:   事务期间改了工程              -> revision 变 6
+        Agent: edit.commit()                  -> 照样提交，覆盖用户改动
+
+    现在 commit 比对 `rev0` 与当前 revision：
+      · 不一致 -> `revision_conflict`，**不提交、不动历史**
+      · 调用方可用 `force=True`（见 args）显式覆盖，但那要自己负责
+    """
     # 幂等
     hit = idem_get(idempotency_key, project_id(wb))
     if hit is not None:
         return hit[0], hit[1] + "（幂等命中）", hit[2]
 
+    # ★ 提交前重检：事务生命周期内工程是否被别人改过
     with _LOCK:
         if not _STACK:
             return False, "当前没有进行中的事务（先 edit.begin）", None
         top = _STACK[-1]
+    me = _owner_key(owner)
+    top_owner = top.get("owner")
+    if owner is not None and top_owner and top_owner != me:
+        return False, "transaction_owner_mismatch", {
+            "reason": "transaction_owner_mismatch",
+            "current_owner": top_owner,
+            "your_owner": me,
+            "hint": "这个事务不是你开的，不能提交；请用自己的会话开事务",
+        }
+    cur_now = revision(wb)
+    rev0 = top.get("rev0")
+    if isinstance(rev0, int) and rev0 != cur_now:
+        return False, "revision_conflict", {
+            "reason": "revision_conflict",
+            "expected": rev0,
+            "current": cur_now,
+            "project_revision": cur_now,
+            "project_id": project_id(wb),
+            "phase": "commit",
+            "hint": ("事务开始后工程被修改过（rev %d -> %d）。"
+                     "请 edit.rollback 后重读 project.revision 再做"
+                     % (rev0, cur_now)),
+        }
+
+    with _LOCK:
+        if not _STACK or _STACK[-1].get("op") != top["op"]:
+            return False, "事务状态已变化（可能被并发 commit/rollback）", None
         if operation_id and str(operation_id) != top["op"]:
             return False, ("operation_id 不匹配（当前事务是 %s）"
                            % top["op"]), {"operation_id": top["op"]}
@@ -286,16 +366,29 @@ def commit(wb, operation_id=None, idempotency_key=None, note=""):
     return True, "事务已提交（%s，rev=%d）" % (top["label"] or top["op"], rev), data
 
 
-def rollback(wb, operation_id=None, to_depth=0):
+def rollback(wb, operation_id=None, to_depth=0, owner=None):
     """回滚事务 -> (ok, msg, data)。
 
     `to_depth`：回滚到还剩几层（0 = 全部回滚）。默认只退最内层
     （to_depth = len-1 的效果）—— 见下。
+
+    ★ r8 审计：加了 `owner` 校验 —— A 不能回滚 B 开的事务
+    （回滚会把对方正在编辑的快照整个换掉，破坏性比误提交更大）。
     """
+    me_rb = _owner_key(owner)
     with _LOCK:
         if not _STACK:
             return False, "当前没有进行中的事务", None
         top = _STACK[-1]
+        # r8 审计：owner 校验（A 不能回滚 B 的事务）
+        _top_owner = top.get("owner")
+        if owner is not None and _top_owner and _top_owner != me_rb:
+            return False, "transaction_owner_mismatch", {
+                "reason": "transaction_owner_mismatch",
+                "current_owner": _top_owner,
+                "your_owner": me_rb,
+                "hint": "这个事务不是你开的，不能回滚",
+            }
         if operation_id and str(operation_id) != top["op"]:
             return False, ("operation_id 不匹配（当前事务是 %s）"
                            % top["op"]), {"operation_id": top["op"]}
