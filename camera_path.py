@@ -309,6 +309,94 @@ TEMPLATES = {
         "stage": [{"duration": 0}, {"duration": 0}],
         "fig": [{"duration": 0}, {"duration": 0}],
     },
+
+    # ══════════════════════════════════════════════════════════════
+    #  组合运镜（2026-12-17）：边平移边推拉
+    # ══════════════════════════════════════════════════════════════
+    #
+    # 上面 9 个模板里 8 个只动一个通道。实际剪辑里「推轨」「摇臂」
+    # 「甩镜」都是**平移 + 缩放同时**的，单通道模板表达不了。
+    #
+    # 这一组全部：①至少动 2 通道 ②带 ease ③stage/fig 两套。
+    # 参数幅度参考既有模板（position ±200 明显、scale 1.0~1.6）。
+
+    "斜向推近": {
+        # 从左上往右下推近 —— 最常用的「推轨（dolly in）」。
+        # 用于：角色特写前的逼近、强调某句台词。
+        "stage": [{"duration": 0, "position": {"x": -120, "y": 60},
+                   "scale": {"x": 1.0, "y": 1.0}, "ease": "easeInOut"},
+                  {"duration": 1600, "position": {"x": 40, "y": -20},
+                   "scale": {"x": 1.22, "y": 1.22}}],
+        "fig": [{"duration": 0, "position": {"x": -80, "y": 40},
+                 "scale": {"x": 1.0, "y": 1.0}, "ease": "easeInOut"},
+                {"duration": 1600, "position": {"x": 20, "y": -30},
+                 "scale": {"x": 1.35, "y": 1.35}}],
+    },
+    "斜向拉远": {
+        # 「斜向推近」的反向 —— 从特写退开，露出环境。
+        # 用于：情绪收束、场景交代。
+        "stage": [{"duration": 0, "position": {"x": 40, "y": -20},
+                   "scale": {"x": 1.22, "y": 1.22}, "ease": "easeInOut"},
+                  {"duration": 1600, "position": {"x": -120, "y": 60},
+                   "scale": {"x": 1.0, "y": 1.0}}],
+        "fig": [{"duration": 0, "position": {"x": 20, "y": -30},
+                 "scale": {"x": 1.35, "y": 1.35}, "ease": "easeInOut"},
+                {"duration": 1600, "position": {"x": -80, "y": 40},
+                 "scale": {"x": 1.0, "y": 1.0}}],
+    },
+    "摇臂上升": {
+        # 机位上升 + 轻微拉远 —— 「摇臂（crane）」的手感。
+        # 用于：段落结尾、情绪拉开距离。
+        "stage": [{"duration": 0, "position": {"x": 0, "y": 80},
+                   "scale": {"x": 1.15, "y": 1.15}, "ease": "easeOut"},
+                  {"duration": 2000, "position": {"x": 0, "y": -60},
+                   "scale": {"x": 1.0, "y": 1.0}}],
+        "fig": [{"duration": 0, "position": {"x": 0, "y": 60},
+                 "scale": {"x": 1.2, "y": 1.2}, "ease": "easeOut"},
+                {"duration": 2000, "position": {"x": 0, "y": -40},
+                 "scale": {"x": 1.05, "y": 1.05}}],
+    },
+    "甩镜": {
+        # 短促大位移 + 收尾回正 —— 「甩镜（whip pan）」。
+        # ease 用 easeOut：起手就要快，尾巴缓停。
+        # 用于：转场、情绪冲击。配 blur 更明显（这里给 3px）。
+        "stage": [{"duration": 0, "position": {"x": 240, "y": 0},
+                   "scale": {"x": 1.05, "y": 1.05}, "blur": 3.0,
+                   "ease": "easeOut"},
+                  {"duration": 420, "position": {"x": 0, "y": 0},
+                   "scale": {"x": 1.0, "y": 1.0}, "blur": 0.0}],
+        "fig": [{"duration": 0, "position": {"x": 180, "y": 0},
+                 "scale": {"x": 1.05, "y": 1.05}, "blur": 2.0,
+                 "ease": "easeOut"},
+                {"duration": 420, "position": {"x": 0, "y": 0},
+                 "scale": {"x": 1.0, "y": 1.0}, "blur": 0.0}],
+    },
+    "推向人物": {
+        # 背景后退 + 放大 + 虚化收小 —— 模拟「注意力集中到人身上」。
+        # stage 往后退（scale 变小）而 fig 往前推（scale 变大），
+        # 拉开前后景层次。用于：对话里的情绪重音。
+        "stage": [{"duration": 0, "position": {"x": 0, "y": 0},
+                   "scale": {"x": 1.10, "y": 1.10}, "blur": 0.0,
+                   "ease": "easeInOut"},
+                  {"duration": 1800, "position": {"x": 0, "y": 20},
+                   "scale": {"x": 0.96, "y": 0.96}, "blur": 2.5}],
+        "fig": [{"duration": 0, "position": {"x": 0, "y": 0},
+                 "scale": {"x": 1.0, "y": 1.0}, "ease": "easeInOut"},
+                {"duration": 1800, "position": {"x": 0, "y": -50},
+                 "scale": {"x": 1.28, "y": 1.28}}],
+    },
+    "侧面特写": {
+        # 从左侧拉近到中间偏左 —— 与「人物特写」不同的机位角度。
+        # 用于：同一个人连续两个特写时换角度，避免看起来像重播。
+        "stage": [{"duration": 0, "position": {"x": -200, "y": 0},
+                   "scale": {"x": 1.05, "y": 1.05}, "ease": "easeInOut"},
+                  {"duration": 1400, "position": {"x": -60, "y": -30},
+                   "scale": {"x": 1.28, "y": 1.28}}],
+        "fig": [{"duration": 0, "position": {"x": -160, "y": 20},
+                 "scale": {"x": 1.1, "y": 1.1}, "ease": "easeInOut"},
+                {"duration": 1400, "position": {"x": -50, "y": -70},
+                 "scale": {"x": 1.42, "y": 1.42}}],
+    },
 }
 
 TEMPLATE_NAMES = tuple(TEMPLATES.keys())
