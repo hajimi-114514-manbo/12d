@@ -1940,6 +1940,124 @@ def _cmd_edit_status(wb, args):
     return ET.status(wb)
 
 
+def _cmd_op_audit(wb, args):
+    """查命令执行审计（谁在什么时候改了什么）。
+
+    ## 为什么需要
+
+    `job.list` / `job.logs` 只能看到导出、语音这类**任务**，
+    看不到「谁在什么时候改了工程的哪个片段」。Agent 自主改工程后
+    出问题，无法回溯是哪个调用、什么参数、改前改后。
+
+    ## 参数
+
+        since_seq      只看这个序号之后的
+        cmd            只看某命令（支持前缀，如 "filter."）
+        only_failed    bool，只看失败的
+        only_changed   bool，只看**真的生效**的（effect.changed=true）
+        limit          int，默认 50
+        record_reads   bool，是否开始记录纯查询命令（默认 false）
+        dump           路径，把记录追加写成 JSONL
+        summary        bool，只返回一句话概览
+
+    ## 返回的每条记录
+
+        seq / ts / cmd / args / ok / msg / ms / project / revision /
+        side_effect / changed / stage
+
+    其中 `changed` 来自写命令的 effect 自证（真的生效了吗），
+    `stage` 是五阶段里达到的最高阶段。
+
+    ## 只记写命令
+
+    纯查询（`none` 类型）默认不记 —— `project.revision` 这种被 Agent
+    高频调用的查询会把日志刷爆。要记就传 `record_reads: true`。
+
+    ## 这不是时间机器
+
+    审计只负责**可追溯**，不负责**可回滚**。想精确回滚请用
+    `edit.begin` / `edit.commit` / `edit.rollback` 事务。
+    """
+    import op_audit as OA
+
+    # 先处理配置
+    cfg_kw = {}
+    for k in ("record_reads",):
+        if k in args:
+            cfg_kw[k] = bool(args.get(k))
+    if cfg_kw:
+        cfg = OA.configure(**cfg_kw)
+    else:
+        cfg = OA.config()
+
+    if args.get("summary"):
+        sm = OA.summary()
+        return True, sm, {"summary": sm, "config": cfg}
+
+    dp = str(args.get("dump") or "").strip()
+    if dp:
+        n = OA.dump(dp)
+        if not n:
+            return False, ("导出失败（没有记录或路径不可写）：%s" % dp), None
+        return True, "已把 %d 条审计记录追加到 %s" % (n, dp), {
+            "path": dp, "count": n}
+
+    try:
+        limit = int(args.get("limit") if args.get("limit") is not None
+                    else 50)
+    except (TypeError, ValueError):
+        limit = 50
+    limit = max(1, min(500, limit))
+
+    items = OA.query(
+        since_seq=args.get("since_seq"),
+        cmd=args.get("cmd"),
+        only_failed=bool(args.get("only_failed")),
+        only_changed=bool(args.get("only_changed")),
+        limit=limit)
+    sm = OA.summary()
+    return True, ("%s；返回 %d 条" % (sm, len(items))), {
+        "records": items,
+        "count": len(items),
+        "summary": sm,
+        "config": cfg,
+    }
+
+
+def _cmd_op_log(wb, args):
+    """读**单条**审计记录的详情（含撤销提示）。
+
+        seq  记录序号（op.audit 里拿）
+    """
+    import op_audit as OA
+    try:
+        seq = int(args.get("seq"))
+    except (TypeError, ValueError):
+        return False, "需要 seq（整数，op.audit 返回里拿）", None
+    items = OA.query(since_seq=seq - 1, limit=500)
+    hit = None
+    for r in items:
+        if r.get("seq") == seq:
+            hit = r
+            break
+    if hit is None:
+        return False, "找不到 seq=%d 的记录（可能已被环形缓冲清掉）" % seq, None
+    hint = OA.undo_hint(hit.get("cmd"))
+    out = dict(hit)
+    out["undo_hint"] = hint
+    return True, ("%s @ %s %s"
+                  % (hit.get("cmd"),
+                     time.strftime("%H:%M:%S",
+                                   time.localtime(hit.get("ts") or 0)),
+                     "成功" if hit.get("ok") else "失败")), out
+
+
+def _cmd_op_clear(wb, args):
+    """清空审计缓冲（调试用）。"""
+    import op_audit as OA
+    OA.clear()
+    return True, "审计缓冲已清空", None
+
 def _cmd_job_list(wb, args):
     """列出长任务（进行中 + 最近的已完成）。
 
@@ -7155,6 +7273,10 @@ _HANDLERS = {
     "project.revision": _cmd_project_revision,
 
     "job.list": _cmd_job_list,
+
+    "op.audit": _cmd_op_audit,
+    "op.log": _cmd_op_log,
+    "op.clear": _cmd_op_clear,
     "job.logs": _cmd_job_logs,
     "job.get": _cmd_job_get,
     "dialogue.inspect": _cmd_dialogue_inspect,
@@ -7323,14 +7445,29 @@ def _voice_dispatch(cmd, args):
     return VC.run(cmd, args)
 
 
-def run_command(wb, cmd, args):
-    """主线程执行一条命令，返回 (ok, msg, data)。未知命令/异常都回 ok=False。"""
+def _run_command_inner(wb, cmd, args):
+    """真正的执行体（不含审计）。"""
     fn = _HANDLERS.get(str(cmd or ""))
     if fn is None: return False, "未知命令: %s" % cmd, None
     try:
         return fn(wb, args)
     except Exception as e:
         return False, "命令执行异常: %s: %s" % (type(e).__name__, e), None
+
+
+def run_command(wb, cmd, args):
+    """主线程执行一条命令，返回 (ok, msg, data)。
+
+    ★ P2：外面挂了一层**审计**（`op_audit`）。
+
+    为什么挂在 run_command 上而不是逐个命令改：
+        它是**唯一入口**，一处挂上全部生效。
+        逐个改必漏 —— 这一轮已经因为「各处各写一遍」漏过一次
+        （跟随逻辑散在 4 处，漏了实时预览那条）。
+
+    审计失败**绝不影响**命令本身（内部全 suppress）。
+    """
+    return _run_command_inner(wb, cmd, args)
 
 
 def drain():
@@ -7956,3 +8093,40 @@ if __name__ == "__main__":
         pass
     finally:
         s.server_close()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  P2：审计包装（放文件末尾，确保 _HANDLERS 已定义）
+# ══════════════════════════════════════════════════════════════════
+#
+# ## 为什么不在 run_command 定义处直接装饰
+#
+# 两个原因：
+#   ① `op_audit` 要在**运行时**才 import（避免循环依赖：
+#      op_audit 里会 import command_effects / edit_txn）
+#   ② 放末尾能看到整个模块，读代码的人不用往上翻
+#
+# ## 为什么用 if 而不是 with suppress
+#
+# 第一版写的是：
+#
+#     with contextlib.suppress(Exception):
+#         import op_audit as _OA
+#         run_command = _OA.wrap_run_command(_run_command_inner)
+#
+# pyflakes 会报 `redefinition of unused 'run_command'` —— 虽然能工作，
+# 但静态检查每次都要报一条，久而久之没人看门禁了。
+# 改成 if 分支 + 显式注释，语义相同且干净。
+
+try:
+    import op_audit as _OA
+    _AUDIT_OK = True
+except Exception:
+    _OA = None
+    _AUDIT_OK = False
+
+if _AUDIT_OK:
+    # 有意替换：run_command 从此带上审计。
+    _run_command_unaudited = _run_command_inner
+    run_command = _OA.wrap_run_command(_run_command_inner)
+

@@ -124,6 +124,10 @@ EFFECTS = {
     "job.list": SIDE_NONE,
     "job.logs": SIDE_NONE,
     "job.get": SIDE_NONE,
+    # op.* ：审计查询（纯内存）；dump 那条写文件
+    "op.audit": SIDE_NONE,
+    "op.log": SIDE_NONE,
+    "op.clear": SIDE_MEMORY,
     "runtime.status": SIDE_NONE,
     "export.progress": SIDE_NONE,
     "voice.status": SIDE_NONE,
