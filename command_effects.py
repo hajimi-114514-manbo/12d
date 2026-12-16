@@ -153,6 +153,8 @@ EFFECTS = {
     "figure.move": SIDE_MEMORY,
     "figure.remove": SIDE_MEMORY,
     "figure.ease": SIDE_MEMORY,
+    # figure.curves 可能写 SVG 文件（svg=true 时）
+    "figure.curves": SIDE_FS,
     "motion.set": SIDE_MEMORY,
     "motion.play": SIDE_MEMORY,
     "expression.set": SIDE_MEMORY,
@@ -204,6 +206,10 @@ EFFECTS = {
     # ---------- 写文件（filesystem）----------
     "snapshot": SIDE_FS,
     "preview.contact_sheet": SIDE_FS,
+    # P1 视觉能力：三个都**产文件**（PNG），不能进预演
+    "preview.frame": SIDE_FS,
+    "preview.compare": SIDE_FS,
+    "preview.range": SIDE_FS,
     "project.repair_apply": SIDE_FS,
     "webgal.export": SIDE_FS,
     "runtime.import": SIDE_FS,

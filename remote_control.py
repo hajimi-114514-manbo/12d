@@ -3007,6 +3007,457 @@ def _cmd_project_repair_apply(wb, args):
     return True, res.get("summary") or "修复完成", res
 
 
+def _cmd_figure_curves(wb, args):
+    """角色属性曲线 + 断点检测（用户需求）。
+
+    ## 为什么需要
+
+    Agent 排查「这个角色为什么突然跳了一下」时，现在的办法是
+    `timeline.sample` 逐点采样再自己比对。本命令一次调用搞定，
+    并且**自动标出断点**。
+
+    ## 参数
+
+        role      角色名（支持「爱音」匹配「FIG-爱音」，或按模型路径）
+        from_sec  起（默认该角色第一个 clip 的开头）
+        to_sec    止（默认最后一个 clip 的结尾）
+        step      基础采样步长（秒，默认 0.1，范围 0.02~2.0）
+        channels  要哪些曲线，默认全部：
+                    x / y / size(scale) / rot / alpha
+        svg       bool，默认 true —— 生成 SVG 折线图
+        svg_path  指定输出路径（默认临时目录）
+
+    ## 断点类型（区分严重度）
+
+        jump       数值突变（视觉上会"跳"）           high
+        gap        该角色没有 clip（画面消失）        high
+        kink       一阶差分方向突变（"顿一下"）        medium
+        clip_edge  jump 恰好落在片段边界（跟随问题）   标记在 jump 上
+        flat       长时间完全不变（可能忘了做动画）    low
+
+    ## 采样策略
+
+    不用固定间隔盲采：**关键帧时刻和 clip 边界必采（含左右邻 ±1ms）**，
+    中间用 `step` 均匀补。理由：断点几乎总在这些位置，
+    均匀粗采样会把突变"糊"成缓变 —— 那正是查不出问题的原因。
+
+    ## 返回
+
+        series {channel: {t:[], v:[], min, max}}
+        breaks [...]  每条带 kind / t / severity / detail
+        svg           SVG 文本（也可写文件）
+    """
+    import figure_curves as FC
+    proj = getattr(wb, "proj", None) or {}
+    if not proj.get("tracks"):
+        return False, "当前没有打开工程", None
+    role = str(args.get("role") or "").strip()
+    if not role:
+        return False, ("需要 role（角色名，如「爱音」或「FIG-爱音」）。"
+                       "可用 track.list 查看现有轨道"), None
+
+    chans = args.get("channels")
+    if isinstance(chans, str):
+        chans = [x.strip() for x in chans.split(",") if x.strip()]
+    elif not isinstance(chans, (list, tuple)):
+        chans = None
+
+    data = FC.sample_series(
+        wb, proj, role,
+        from_sec=args.get("from_sec"), to_sec=args.get("to_sec"),
+        step=args.get("step"),
+        channels=list(chans) if chans else None,
+        aid=getattr(wb, "_cur_aid", None))
+    if not data.get("ok"):
+        return False, data.get("error") or "采样失败", data
+
+    # SVG
+    if args.get("svg") is not False:
+        with contextlib.suppress(Exception):
+            svg = FC.render_svg(data)
+            if svg:
+                data["svg"] = svg
+                data["svg_size"] = len(svg)
+                out = str(args.get("svg_path") or "").strip()
+                if not out:
+                    import preview_vision as PV
+                    out = PV._uniq_name("curves", ".svg")
+                try:
+                    with open(out, "w", encoding="utf-8") as f:
+                        f.write(svg)
+                    data["svg_path"] = out
+                    data["viewable"] = True
+                    data["media_type"] = "image/svg+xml"
+                except Exception:
+                    pass
+
+    return True, FC.summarize(data), data
+
+def _cmd_preview_frame(wb, args):
+    """渲染一帧并保存为 PNG，返回**可直接给多模态模型看**的路径。
+
+    ## 与 `snapshot` 的区别
+
+    `snapshot` 是「存一张图」，`preview.frame` 是「给 Agent 看一张图」：
+
+        - 返回体明确标 `viewable: true`（调用方据此知道这是图不是数据）
+        - 默认降到可读尺寸（不喂 4K 给模型，浪费 token）
+        - 带结构化分析（前景位置/大小/是否出界），**不看图也能用**
+
+    参数：
+        t        秒（默认当前播放头）
+        width    渲染宽（默认 960，够看清人物；给 0 = 跟工程原尺寸）
+        height   高（默认按宽等比）
+        crop     裁切框 [x,y,w,h]（归一化 0~1），只存这块
+        subtitle bool，默认 true（要看清台词）
+        analyze  bool，默认 true（附结构化分析）
+
+    ## 为什么 width 默认 960 而不是原尺寸
+
+    1080p 一帧是 1920x1080，喂给视觉模型要么被缩（细节丢），
+    要么烧 token。960 宽在「看清是谁 + 什么姿势 + 表情」这个需求上够用，
+    token 只有 1/4。要看细节传 `width=0` 用原尺寸。
+    """
+    import preview_vision as PV
+    import video_model as _V
+    proj = getattr(wb, "proj", None) or {}
+    if not proj.get("tracks"):
+        return False, "当前没有打开工程", None
+    try:
+        t = float(args.get("t") if args.get("t") is not None
+                  else getattr(wb, "_t", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False, "t 必须是数字", None
+    if t < 0:
+        return False, "t 不能为负", None
+
+    # 尺寸
+    pw = int(proj.get("width") or 1920)
+    ph = int(proj.get("height") or 1080)
+    try:
+        want_w = int(args.get("width") if args.get("width") is not None
+                     else 960)
+    except (TypeError, ValueError):
+        want_w = 960
+    if want_w <= 0:
+        W, H = pw, ph
+    else:
+        W = max(64, min(3840, want_w))
+        H = max(36, int(round(W * ph / max(1.0, pw))))
+    with contextlib.suppress(Exception):
+        hh = args.get("height")
+        if hh is not None:
+            H = max(36, min(2160, int(hh)))
+
+    subtitle = args.get("subtitle")
+    subtitle = True if subtitle is None else bool(subtitle)
+
+    arr, err = PV._render(wb, proj, t, W, H, subtitle=subtitle)
+    if arr is None:
+        return False, "渲染失败：%s" % err, {"t": t}
+
+    # 裁切（归一化坐标）
+    crop = args.get("crop")
+    crop_info = None
+    if isinstance(crop, (list, tuple)) and len(crop) == 4:
+        with contextlib.suppress(Exception):
+            import numpy as np
+            cx, cy, cw, ch = [float(x) for x in crop]
+            cx = max(0.0, min(0.99, cx))
+            cy = max(0.0, min(0.99, cy))
+            cw = max(0.01, min(1.0 - cx, cw))
+            ch = max(0.01, min(1.0 - cy, ch))
+            Hh, Ww = arr.shape[0], arr.shape[1]
+            x0, y0 = int(cx * Ww), int(cy * Hh)
+            x1 = min(Ww, x0 + max(1, int(cw * Ww)))
+            y1 = min(Hh, y0 + max(1, int(ch * Hh)))
+            arr = np.ascontiguousarray(arr[y0:y1, x0:x1])
+            crop_info = [x0, y0, x1, y1]
+
+    path = PV._uniq_name("frame")
+    if not PV._save_png(arr, path):
+        return False, "保存 PNG 失败：%s" % path, None
+
+    data = {
+        "t": round(t, 3),
+        "image_path": path,
+        "image_size": [int(arr.shape[1]), int(arr.shape[0])],
+        "project_size": [pw, ph],
+        # ★ 关键：告诉调用方「这是一张图，能给视觉模型看」
+        "viewable": True,
+        "media_type": "image/png",
+        "hint": ("这张图可以直接交给支持视觉的模型查看。"
+                 "返回体里另有结构化分析，不看图也能判断构图。"),
+    }
+    if crop_info:
+        data["crop"] = crop_info
+
+    if args.get("analyze") is not False:
+        with contextlib.suppress(Exception):
+            data["analysis"] = PV.analyze_frame(arr)
+    return True, "已渲染 t=%.2fs 一帧（%dx%d）-> %s" % (
+        t, arr.shape[1], arr.shape[0], os.path.basename(path)), data
+
+
+def _cmd_preview_compare(wb, args):
+    """对比两个时刻/两次修改前后的画面，返回**结构化差异**。
+
+    ## 这是 P1 里最有价值的命令
+
+    Agent 改完一个东西后要能回答：
+
+        我把人物放大了 20%，实际画面是不是确实放大了？
+        有没有出界？有没有遮挡背景？
+
+    这三个问题的答案是**结构化的**（bbox 面积变化 / touches_edge /
+    fg_area_pct），**不需要多模态就能答**。同时也存两张图给人看。
+
+    参数：
+        t1, t2      两个时刻（秒）。t2 默认 = t1
+        before/after 可选：直接给两张已有图片路径（用于跨命令对比）
+        width       渲染宽（默认 960）
+        save        是否保存两张 PNG（默认 true）
+        subtitle    默认 true
+
+    ## 为什么支持 before/after 图片路径
+
+    有些场景要对比的不是「两个时刻」，而是「同一次操作前后」：
+
+        preview.frame -> 存一张 before.png
+        改工程
+        preview.compare {"before": "...before.png", "after_t": 5.0}
+
+    这样能对比「改了之后 vs 改之前」，而不用两次 run_command 的时序配合。
+    """
+    import preview_vision as PV
+    import numpy as np
+    proj = getattr(wb, "proj", None) or {}
+    if not proj.get("tracks"):
+        return False, "当前没有打开工程", None
+
+    pw = int(proj.get("width") or 1920)
+    ph = int(proj.get("height") or 1080)
+    try:
+        want_w = int(args.get("width") if args.get("width") is not None
+                     else 960)
+    except (TypeError, ValueError):
+        want_w = 960
+    W = pw if want_w <= 0 else max(64, min(3840, want_w))
+    H = max(36, int(round(W * ph / max(1.0, pw))))
+    subtitle = args.get("subtitle")
+    subtitle = True if subtitle is None else bool(subtitle)
+
+    def _load(p):
+        try:
+            import cv2
+            im = cv2.imread(str(p))
+            if im is None:
+                return None, "读不出图片: %s" % p
+            return cv2.cvtColor(im, cv2.COLOR_BGR2RGB), ""
+        except Exception as e:
+            return None, "读图异常: %r" % (e,)
+
+    # ---- A 帧 ----
+    ba = args.get("before")
+    if ba:
+        a_arr, err = _load(ba)
+        if a_arr is None:
+            return False, err, None
+        a_desc = {"source": "file", "path": str(ba)}
+    else:
+        try:
+            t1 = float(args.get("t1") if args.get("t1") is not None
+                       else getattr(wb, "_t", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return False, "t1 必须是数字", None
+        a_arr, err = PV._render(wb, proj, t1, W, H, subtitle=subtitle)
+        if a_arr is None:
+            return False, "before 渲染失败：%s" % err, None
+        a_desc = {"source": "render", "t": round(t1, 3)}
+
+    # ---- B 帧 ----
+    af = args.get("after")
+    if af:
+        b_arr, err = _load(af)
+        if b_arr is None:
+            return False, err, None
+        b_desc = {"source": "file", "path": str(af)}
+    else:
+        try:
+            t2 = float(args.get("t2") if args.get("t2") is not None
+                       else (args.get("t1")
+                             if args.get("t1") is not None else
+                             getattr(wb, "_t", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            return False, "t2 必须是数字", None
+        b_arr, err = PV._render(wb, proj, t2, W, H, subtitle=subtitle)
+        if b_arr is None:
+            return False, "after 渲染失败：%s" % err, None
+        b_desc = {"source": "render", "t": round(t2, 3)}
+
+    cmp = PV.compare_frames(a_arr, b_arr, "before", "after")
+    cmp["before_info"] = a_desc
+    cmp["after_info"] = b_desc
+    cmp["summary"] = PV.summarize_compare(cmp)
+
+    if args.get("save") is not False:
+        pa = PV._uniq_name("cmp_before")
+        pb = PV._uniq_name("cmp_after")
+        if PV._save_png(a_arr, pa) and PV._save_png(b_arr, pb):
+            cmp["images"] = {"before": pa, "after": pb,
+                             "viewable": True,
+                             "media_type": "image/png"}
+    return True, cmp.get("summary") or "对比完成", cmp
+
+
+def _cmd_preview_range(wb, args):
+    """一段镜头的连续关键帧（看「这一段发生了什么」）。
+
+    参数：
+        from_sec / to_sec  区间（默认当前时刻前后各 1 秒）
+        samples            取几帧（2~24，默认 6）
+        width              每帧宽（默认 480，拼图用）
+        cols               每行几帧（默认 samples）
+        save               默认 true
+
+    返回：
+        frames[]   每帧的 t + 结构化分析
+        events[]   **自动判定出的视觉事件**（切镜/黑场/人物进出/亮度突变）
+        sheet_path 拼图（可选）
+    """
+    import preview_vision as PV
+    import numpy as np
+    proj = getattr(wb, "proj", None) or {}
+    if not proj.get("tracks"):
+        return False, "当前没有打开工程", None
+
+    try:
+        t_now = float(getattr(wb, "_t", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        t_now = 0.0
+    try:
+        t0 = float(args.get("from_sec") if args.get("from_sec") is not None
+                   else max(0.0, t_now - 1.0))
+        t1 = float(args.get("to_sec") if args.get("to_sec") is not None
+                   else t_now + 1.0)
+    except (TypeError, ValueError):
+        return False, "from_sec / to_sec 必须是数字", None
+    if t1 <= t0:
+        return False, "to_sec 必须大于 from_sec（%.2f <= %.2f）" % (t1, t0), None
+
+    try:
+        n = int(args.get("samples") if args.get("samples") is not None
+                else 6)
+    except (TypeError, ValueError):
+        n = 6
+    if n < 2 or n > 24:
+        return False, "samples 必须在 2~24（收到 %r）" % (n,), None
+
+    try:
+        want_w = int(args.get("width") if args.get("width") is not None
+                     else 480)
+    except (TypeError, ValueError):
+        want_w = 480
+    pw = int(proj.get("width") or 1920)
+    ph = int(proj.get("height") or 1080)
+    W = max(64, min(1920, want_w))
+    H = max(36, int(round(W * ph / max(1.0, pw))))
+
+    # 采样点取格中心（与 contact_sheet 同款，避免总是从 t0 开始）
+    step = (t1 - t0) / float(n)
+    times = [round(t0 + step * (i + 0.5), 3) for i in range(n)]
+
+    frames = []
+    arrs = []
+    for t in times:
+        arr, err = PV._render(wb, proj, t, W, H, subtitle=True)
+        if arr is None:
+            frames.append({"t": t, "error": err})
+            continue
+        arrs.append((t, arr))
+        a = PV.analyze_frame(arr)
+        frames.append({"t": t, "analysis": a})
+
+    if not arrs:
+        return False, "区间内一帧都渲染不出来", {"frames": frames}
+
+    # ---- 自动判定视觉事件 ----
+    #
+    # 这些是「不看图也能发现的东西」，Agent 应该优先关注：
+    #   切镜    相邻帧 mean_diff 突增
+    #   黑场/淡入淡出  black_pct 大幅变化
+    #   人物进出  fg_area_pct 从 ~0 变正（或反之）
+    #   亮度突变  mean 变化超过阈值
+    events = []
+    for i in range(1, len(arrs)):
+        _ta, a1 = arrs[i - 1]
+        _tb, a2 = arrs[i]
+        try:
+            ca = PV.compare_frames(a1, a2, "prev", "cur")
+        except Exception:
+            continue
+        if not ca.get("ok"):
+            continue
+        tb = arrs[i][0]
+        if ca.get("mean_diff", 0) > 24 and ca.get("changed_pct", 0) > 40:
+            events.append({"kind": "cut", "t": tb,
+                           "detail": "mean_diff %.1f / %.0f%%（疑似切镜）"
+                           % (ca.get("mean_diff", 0),
+                              ca.get("changed_pct", 0))})
+        pa = ca.get("prev", {}).get("black_pct", 0)
+        pb = ca.get("cur", {}).get("black_pct", 0)
+        if abs(pb - pa) > 40:
+            events.append({"kind": "black", "t": tb,
+                           "detail": "黑场占比 %.1f%% -> %.1f%%" % (pa, pb)})
+        fa = ca.get("prev", {}).get("fg_area_pct", 0)
+        fb = ca.get("cur", {}).get("fg_area_pct", 0)
+        if fa < 1.0 <= fb:
+            events.append({"kind": "figure_in", "t": tb,
+                           "detail": "前景出现（%.1f%% -> %.1f%%）"
+                           % (fa, fb)})
+        elif fb < 1.0 <= fa:
+            events.append({"kind": "figure_out", "t": tb,
+                           "detail": "前景消失（%.1f%% -> %.1f%%）"
+                           % (fa, fb)})
+
+    data = {
+        "from_sec": round(t0, 3),
+        "to_sec": round(t1, 3),
+        "samples": len(frames),
+        "frames": frames,
+        "events": events,
+        "event_kinds": sorted({e["kind"] for e in events}),
+    }
+
+    # ---- 拼图 ----
+    if args.get("save") is not False and arrs:
+        try:
+            cols = int(args.get("cols") if args.get("cols") is not None
+                       else min(len(arrs), 6))
+            cols = max(1, min(8, cols))
+            rows = (len(arrs) + cols - 1) // cols
+            sheet = np.zeros((rows * H, cols * W, 3), np.uint8)
+            for idx, (_t, a) in enumerate(arrs):
+                r, c = divmod(idx, cols)
+                sheet[r * H:(r + 1) * H, c * W:(c + 1) * W] = a
+            pa = PV._uniq_name("range")
+            if PV._save_png(sheet, pa):
+                data["sheet_path"] = pa
+                data["sheet_size"] = [int(sheet.shape[1]),
+                                      int(sheet.shape[0])]
+                data["viewable"] = True
+                data["media_type"] = "image/png"
+        except Exception:
+            pass
+
+    msg = "区间 %.2f~%.2fs 采样 %d 帧" % (t0, t1, len(frames))
+    if events:
+        msg += "，发现 %d 个视觉事件（%s）" % (
+            len(events), "/".join(data["event_kinds"]))
+    else:
+        msg += "，无明显视觉事件"
+    return True, msg, data
+
 def _cmd_preview_contact_sheet(wb, args):
     """preview.contact_sheet -> 整片缩略图总览（**一格一图 + 量化数据**）。
 
@@ -6438,7 +6889,8 @@ _HANDLERS = {
     "figure.move": _cmd_figure_move,
     # v3.11.16：布局关键帧缓动（速度曲线）
     "figure.ease": _cmd_figure_ease,
-    "ease.list": _cmd_figure_ease_list,
+
+    "figure.curves": _cmd_figure_curves,    "ease.list": _cmd_figure_ease_list,
     "figure.remove": _cmd_figure_remove,
     # v3.11.18：不透明度（静态 / 关键帧动画 / 淡入淡出）
     "alpha.get": _cmd_alpha_get,
@@ -6483,6 +6935,10 @@ _HANDLERS = {
     "project.repair_apply": _cmd_project_repair_apply,
     # v3.11.20：整片缩略图总览
     "preview.contact_sheet": _cmd_preview_contact_sheet,
+
+    "preview.frame": _cmd_preview_frame,
+    "preview.compare": _cmd_preview_compare,
+    "preview.range": _cmd_preview_range,
     # v3.11.14：编辑事务与计划（阶段 4）
     "edit.begin": _cmd_edit_begin,
     "edit.commit": _cmd_edit_commit,
