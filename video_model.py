@@ -515,10 +515,243 @@ def _clip_has_kf_channel(clip, ch):
     return False
 
 
-def merge_layout_with_inherited(own_lay, inh_lay, clip):
-    """把「自己算的 layout」与「继承来的 layout」按通道合并。
+def _clip_first_kf_ms(clip):
+    """clip 的 layout 关键帧里，第一段对应的绝对时刻（毫秒）。"""
+    lay = (clip or {}).get("layout") if isinstance(clip, dict) else None
+    kfs = lay.get("keyframes") if isinstance(lay, dict) else None
+    if not isinstance(kfs, list) or not kfs:
+        return None
+    with contextlib.suppress(Exception):
+        return float(kfs[0].get("duration") or 0.0)
+    return None
 
-    规则：**本 clip 有关键帧的通道优先用自己的**，其余用继承值。
+
+def layout_with_follow(track, clip, t_abs):
+    """**统一入口**：算某 clip 在某时刻的 layout，含跟随。
+
+    ## 为什么要这个函数
+
+    跟随的正确语义（用户 2026-12-16）是：
+
+    > 使该 clip 第一帧的属性匹配上一个 clip 的最后一帧，
+    > 相当于默认给所有带跟随的 clip 的第一帧打上了关键帧。
+
+    实现上分两步：
+        ① `align_first_frame()` 把继承值写进首帧关键帧（改数据）
+        ② `layout_at_abs()` 按既有插值采样（不改插值）
+
+    这两步必须**一起**做。分开调用的话，有人只做 ② 就得到旧语义
+    （整段用自己的关键帧 -> 跳变），正是 8话 那 7 个断点的成因。
+
+    所以封装成一个入口，4 条渲染路径（导出 2 处 / 预览 / 语义命令）
+    都调它 —— 少一处就是漏一处。
+
+    ## 返回
+
+        (layout, alpha_or_None, info)
+        layout  已含跟随的 layout（dict）
+        alpha   若跟随影响 alpha 则给出，否则 None
+        info    {"follow": bool, "aligned": [...], "prev_id": ...}
+    """
+    info = {"follow": False, "aligned": [], "prev_id": None}
+    if not isinstance(clip, dict):
+        return dict(LAYOUT_DEFAULT), None, info
+
+    lay = layout_at_abs(clip, t_abs)
+
+    # ★ alpha 的兜底：即便不走跟随，也给出该时刻的 alpha
+    #
+    # 第一版只在「跟随影响 alpha」时返回非 None，导致
+    # `layout_with_follow(a)` 对**自己有 alpha_keyframes** 的 clip
+    # 返回 None —— 调用方会以为"没有 alpha"，退回默认 1.0。
+    #
+    # 实测（tests/test_follow_semantics ⑧）：a 末帧 alpha 本该是 0.4，
+    # 却返回 None，边界连续性检查无法进行。
+    #
+    # 现在：只要该 clip 有 alpha 相关设置，就返回真实值。
+    def _alpha_now(c=clip):
+        try:
+            if not alpha_enabled(c):
+                return None
+            dur = float(c.get("dur") or 0.0)
+            st = float(c.get("start") or 0.0)
+            tt = max(0.0, min(float(t_abs) - st, dur if dur > 0 else 1e9))
+            return float(alpha_at(c, tt))
+        except (TypeError, ValueError):
+            return None
+
+    if not follow_enabled(clip):
+        return lay, _alpha_now(), info
+
+    prev = prev_clip_of(track, clip)
+    if prev is None:
+        # 无前驱 -> 跟随无事可做，用自己
+        return lay, _alpha_now(), info
+
+    inh = inherited_of(track, clip)
+    if not isinstance(inh, dict):
+        return lay, _alpha_now(), info
+
+    info["follow"] = True
+    info["prev_id"] = inh.get("prev_id")
+
+    # ① 对齐首帧（改数据）
+    aligned_clip, changed = align_first_frame(
+        clip, inh.get("layout") or {}, inh.get("alpha"))
+    info["aligned"] = list(changed)
+
+    # ② 用对齐后的数据重新采样
+    if aligned_clip is not None and changed:
+        base_ch = set(c for c in _LAYOUT_CHANNELS)
+        if base_ch & set(changed):
+            lay = layout_at_abs(aligned_clip, t_abs)
+
+    # ③ 没有关键帧的通道 -> 整段用继承值
+    lay = merge_layout_with_inherited(lay, inh.get("layout") or {}, clip)
+
+    # ④ alpha
+    a_out = _alpha_now()
+    if "alpha" in changed:
+        # 对齐过 -> 用对齐后的序列采样
+        try:
+            dur = float(clip.get("dur") or 0.0)
+            st = float(clip.get("start") or 0.0)
+            tt = max(0.0, min(float(t_abs) - st, dur if dur > 0 else 1e9))
+            a_out = float(alpha_at(aligned_clip or clip, tt))
+        except (TypeError, ValueError):
+            a_out = inh.get("alpha")
+    elif a_out is None:
+        ia = inh.get("alpha")
+        if isinstance(ia, (int, float)) and ia < 0.999:
+            a_out = float(ia)
+    return lay, a_out, info
+
+
+def align_first_frame(clip, inh_lay, inh_alpha=None):
+    """按「跟随 = 给首帧打关键帧」的语义，算出对齐后的 clip。
+
+    ## 用户定义（2026-12-16）
+
+    > 跟随应当是使该 clip 第一帧的属性匹配上一个 clip 的最后一帧，
+    > 也可以说是默认给所有带跟随的 clip 的第一帧打上了关键帧。
+
+    ## 为什么改数据而不是改插值
+
+    `_layout_sample` 的 `_val_at(i, ch)` 会**向前回溯**找最近的已定义帧。
+    所以只要把继承值写进首帧，既有插值就自动算出
+    「从继承值过渡到自己曲线」，不需要第二套算法。
+
+    ## 返回
+
+        (new_clip, changed)
+        new_clip  浅拷贝 + 新的 layout/alpha_keyframes（**不修改入参**）
+        changed   被对齐的通道名列表
+
+    未开启跟随 / 无前驱 / 无关键帧时返回 (None, [])，调用方走原路径。
+    """
+    if not isinstance(clip, dict) or not follow_enabled(clip):
+        return None, []
+    if not isinstance(inh_lay, dict) or not inh_lay:
+        return None, []
+
+    changed = []
+    out = None
+
+    # ---- layout 关键帧 ----
+    lay = clip.get("layout")
+    kfs = lay.get("keyframes") if isinstance(lay, dict) else None
+    if isinstance(kfs, list) and len(kfs) >= 2:
+        kfs2 = [dict(k) if isinstance(k, dict) else {} for k in kfs]
+        first_ms = 0.0
+        with contextlib.suppress(Exception):
+            first_ms = float(kfs2[0].get("duration") or 0.0)
+
+        # 哪些通道要参与对齐：keyframes 里出现过的布局通道
+        chans = set()
+        for k in kfs2:
+            for ch in _LAYOUT_CHANNELS:
+                if isinstance(k.get(ch), (int, float)):
+                    chans.add(ch)
+        want = [(ch, float(inh_lay[ch])) for ch in _LAYOUT_CHANNELS
+                if ch in chans and isinstance(inh_lay.get(ch),
+                                              (int, float))]
+
+        if want:
+            if first_ms <= 1e-6:
+                # 情况 B：首帧就在 0 处 -> 改值
+                for ch, v in want:
+                    with contextlib.suppress(Exception):
+                        if abs(float(kfs2[0].get(ch, 0.0)) - v) > 1e-9:
+                            kfs2[0][ch] = v
+                            changed.append(ch)
+            else:
+                # 情况 C：0~first_ms 是空档 -> 插入继承值帧
+                ins = {"duration": round(first_ms, 1)}
+                for ch, v in want:
+                    ins[ch] = v
+                kfs2[0]["duration"] = 0.0
+                kfs2.insert(0, ins)
+                changed.extend([ch for ch, _v in want])
+
+        if changed:
+            out = dict(clip)
+            new_lay = dict(lay)
+            new_lay["keyframes"] = kfs2
+            out["layout"] = new_lay
+
+    # ---- alpha 关键帧 ----
+    aks = clip.get("alpha_keyframes")
+    if (isinstance(aks, list) and len(aks) >= 2
+            and isinstance(inh_alpha, (int, float))):
+        a2 = [dict(k) if isinstance(k, dict) else {} for k in aks]
+        try:
+            f_ms = float(a2[0].get("t") or 0.0)
+        except (TypeError, ValueError):
+            f_ms = 0.0
+        target = float(inh_alpha)
+        did = False
+        if f_ms <= 1e-6:
+            with contextlib.suppress(Exception):
+                if abs(float(a2[0].get("v") or 0.0) - target) > 1e-9:
+                    a2[0]["v"] = target
+                    did = True
+        else:
+            a2.insert(0, {"t": 0.0, "v": target})
+            with contextlib.suppress(Exception):
+                a2[1]["t"] = 0.0
+            did = True
+        if did:
+            if out is None:
+                out = dict(clip)
+            out["alpha_keyframes"] = a2
+            changed.append("alpha")
+
+    return (out, changed) if out is not None else (None, [])
+
+
+def merge_layout_with_inherited(own_lay, inh_lay, clip):
+    """把「自己算的 layout」与「继承来的 layout」合并。
+
+    ## ★ 语义变更（2026-12-16，用户定义）
+
+    旧：`自己有关键帧的通道 -> **整段**用自己的`
+
+        实测后果（8话）：前段末帧 scale=0.92，本段 keyframes scale 全程
+        0.85 -> 本段整段 0.85 -> 边界处跳变。7 个 high 断点里 6 个是这个。
+
+    新：`跟随 = 给首帧打关键帧`（首帧值 = 前一段末帧）
+
+        **但本函数不做这件事** —— 它由 `align_first_frame()` 在采样前
+        改数据完成。到了这里，`own_lay` 已经是"对齐后"的采样值，
+        所以直接用它就是对的。
+
+    ## 那本函数还剩什么职责
+
+    只处理**没有关键帧**的通道：整段用继承值。
+
+    这是必要的：`clip` 没有 keyframes 时，`own_lay` 是静态 layout
+    （比如 0.85），而用户开跟随的意图是"整段沿用前一段"。
+
     返回新 dict（不改入参）。
     """
     out = dict(inh_lay or {})
@@ -528,7 +761,9 @@ def merge_layout_with_inherited(own_lay, inh_lay, clip):
         if ch not in own_lay:
             continue
         if _clip_has_kf_channel(clip, ch):
+            # ★ 有该通道的关键帧 -> 用采样值（它已被 align_first_frame 对齐过）
             out[ch] = own_lay[ch]
+        # 没有关键帧 -> out[ch] 保持继承值（来自 dict(inh_lay)）
     return out
 
 

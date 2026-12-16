@@ -3799,43 +3799,36 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 continue
             if img is None or img.size == 0: continue
             # v3.11.1：传绝对时刻，让 layout 关键帧生效
-            _lay0 = V.layout_at_abs(clip, t)
-            # ★ v3.11.2：「跟随前一个 clip」—— 只对人物轨（FIG）生效。
             #
-            # 用户需求：跟随开关默认开启，开启时本 clip 自动应用**前一个
-            # clip 最后一帧**的位置/大小/alpha/滤镜；前面没有 clip 则默认。
+            # ★ 2026-12-16：改用 `layout_with_follow` 统一入口。
             #
-            # 为什么在渲染时算而不写进工程：跟随是"派生值"。写进去之后
-            # 前一个 clip 一改就要同步所有后继（很容易漏）；渲染时现算
-            # 永远一致。代价是每帧一次 prev 查找（几十个 clip 线性扫描，
-            # 微秒级，可忽略）。
+            # 用户定义了跟随语义：「使该 clip 第一帧的属性匹配上一个 clip
+            # 的最后一帧，相当于默认给所有带跟随的 clip 的第一帧打上关键帧」。
+            #
+            # 旧实现是「自己有关键帧的通道 -> 整段用自己的」，导致
+            # 8话 出现 7 个 high 跳变（实测：前段末帧 scale 0.92，
+            # 本段 keyframes 全程 0.85 -> 边界跳变）。
+            #
+            # 新入口内部两步：align_first_frame（改数据）+ layout_at_abs
+            # （采样）。两步必须一起做 —— 分开调用就会有人只做后一步，
+            # 退化成旧语义。4 条渲染路径都调这一个入口。
+            _lay0, _fol_a, _fol_info = V.layout_with_follow(tr, clip, t)
             _inh = None
-            if str(tr.get("name") or "").upper().startswith("FIG"):
+            if _fol_info.get("follow"):
                 with contextlib.suppress(Exception):
                     _inh = V.inherited_of(tr, clip)
+            # ★ 2026-12-16：merge 已由 `layout_with_follow` 内部完成
+            # （含"没有关键帧的通道整段用继承值"），这里**不再重复 merge**。
+            #
+            # 重复 merge 本身无害（幂等），但会让"语义在哪一层生效"变模糊 ——
+            # 上一轮就是因为跟随逻辑分散在 4 处各写一遍，才漏了预览路径。
+            #
+            # 这里只保留 alpha 的兜底（align_first_frame 只处理
+            # **有 alpha_keyframes** 的情况；纯静态 alpha 的继承走这里）。
             if _inh is not None:
-                # ★ v3.11.4（剧本创作实测反馈）：**按通道合并**，不要整体替换。
-                #
-                # 原来写 `_lay0 = dict(_inh["layout"])` —— 本 clip 自己的
-                # layout_at_abs 采样被整个丢掉，于是它自己写的位移/缩放/
-                # 旋转关键帧全失效。实测（合成工程，c2 有 x 0.30→0.90）：
-                #     跟随开启 -> 位移 0.0 px（卡在前驱值一动不动）
-                #     跟随关闭 -> 位移 333 px
-                # 在 8话 上表现为「FIG-爱音 45 个片段 x 全是 0.055」。
-                #
-                # 合并规则：本 clip **有关键帧的通道**用自己算的，
-                # 其余通道用继承值（那才是「跟随」的语义）。
-                _lay0 = V.merge_layout_with_inherited(_lay0, _inh["layout"],
-                                                      clip)
-                # alpha：clip 自己有关键帧/淡入淡出时**优先自己的**（更具体，
-                # 且用户显式设过），否则用继承值
-                try:
-                    if not V.alpha_enabled(clip):
-                        _ia = _inh.get("alpha", 1.0)
-                        if isinstance(_ia, (int, float)) and _ia < 0.999:
-                            _lay0["alpha"] = float(_ia)
-                except Exception:
-                    pass
+                with contextlib.suppress(Exception):
+                    if not V.alpha_enabled(clip) and _fol_a is not None:
+                        _lay0["alpha"] = float(_fol_a)
             _is_fig0 = str(tr.get("name") or "").startswith("FIG")
             if _is_fig0 and not placeholder_is_known_ok(clip):
                 # v3.8.3：无滤镜路径也要查占位卡（大多数工程走这条）
@@ -3886,7 +3879,10 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             clip = _track_clip_at(tr, t)
             if clip is None: continue
             # v3.11.1：传绝对时刻，让 layout 关键帧生效
-            lay = V.layout_at_abs(clip, t)
+            #
+            # ★ 2026-12-16：滤镜分层路径也用统一入口（与无滤镜路径同口径）。
+            # 跟随语义见 `V.layout_with_follow` 的 docstring。
+            lay, _fol_a2, _fol_info2 = V.layout_with_follow(tr, clip, t)
             is_fig = str(tr.get("name") or "").startswith("FIG")
             if is_fig and _cam_any:
                 # 本轨的槽位（按轨道名提示 / layout.x 推断）
@@ -3994,15 +3990,12 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 # 而不是所有立绘共用最后一组。
                 _fkey_slot = _fig_slot_of_track(tr, lay)
                 # ★ v3.11.2：「跟随前一个 clip」—— 与无滤镜路径同一口径。
-                # 这里要额外处理**滤镜继承**：跟随开启且前驱有 filter、
-                # 本 clip 自己没 filter 时，用前驱的。
+                # 这里**只处理滤镜继承** —— layout/alpha 的跟随已由
+                # `V.layout_with_follow` 统一完成（2026-12-16）。
                 with contextlib.suppress(Exception):
                     if V.follow_enabled(clip):
                         _inh2 = V.inherited_of(tr, clip)
                         if _inh2 is not None:
-                            # ★ v3.11.4：按通道合并（与无滤镜路径同口径）
-                            lay = V.merge_layout_with_inherited(
-                                lay, _inh2["layout"], clip)
                             _fkey_slot = _fig_slot_of_track(tr, lay)
                             _if2 = _inh2.get("filter")
                             if (isinstance(_if2, dict) and _if2

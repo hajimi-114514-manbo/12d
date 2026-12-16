@@ -829,21 +829,29 @@ if HAS_WEBENGINE:
                 # v3.11.1：传当前时刻，让 layout 关键帧（x/y/scale/rot）
                 # 在 WebGAL 预览里也动起来。原来不传 t -> 永远静态。
                 lay = VM.layout_at_abs(c, t)
-                # ★ v3.11.26：**实时预览也要应用跟随**
+                # ★ 2026-12-16：**实时预览也要应用跟随**（与导出口径统一）
                 #
                 # 用户报「跟随属性好像没有生效」时，工作台开着「实时预览」，
-                # 走的是本文件而不是 video_export 的合成路径。这里原来只取
-                # `layout_at_abs`（本 clip 自己的），完全没有 inherited_of ——
-                # 于是实时预览里跟随**从来没工作过**，而导出是对的。
+                # 走的是本文件而不是 video_export 的合成路径。
                 #
-                # 与导出同口径：按通道合并（自己有关键帧的通道优先）。
+                # 现在改用 `layout_with_follow` 统一入口 —— 它内部把
+                # "首帧对齐"（改数据）和"按关键帧采样"两步一起做完。
+                # 跟随语义（用户 2026-12-16）：
+                #   使该 clip 第一帧的属性匹配上一个 clip 的最后一帧，
+                #   相当于默认给带跟随的 clip 的第一帧打上关键帧。
+                #
+                # 上一轮我在各处手写 inherited_of + merge，漏了这里一次；
+                # 现在只有一个入口，不会再漏。
                 with contextlib.suppress(Exception):
                     _tr_f = _tr_of_clip.get(cid)
-                    if isinstance(_tr_f, dict) and VM.follow_enabled(c):
-                        _inh_a = VM.inherited_of(_tr_f, c)
-                        if isinstance(_inh_a, dict):
-                            lay = VM.merge_layout_with_inherited(
-                                lay, _inh_a.get("layout") or {}, c)
+                    if isinstance(_tr_f, dict):
+                        _lay2, _fa2, _fi2 = VM.layout_with_follow(
+                            _tr_f, c, t)
+                        if isinstance(_lay2, dict):
+                            lay = _lay2
+                        if _fa2 is not None:
+                            lay = dict(lay)
+                            lay["alpha"] = float(_fa2)
                 # 按本槽位取运镜并叠加进 layout（导出侧同一函数，口径一致）
                 if _cam_any:
                     with contextlib.suppress(Exception):

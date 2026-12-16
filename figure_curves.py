@@ -144,29 +144,27 @@ def _track_of_role(proj, role):
 
 def _sample_at(V, track, clip, t, channel):
     """某时刻某通道的值（含跟随）。返回 (value, source)。"""
-    lay = V.layout_at_abs(clip, t)
-    src = "clip"
-    with contextlib.suppress(Exception):
-        if V.follow_enabled(clip):
-            inh = V.inherited_of(track, clip)
-            if isinstance(inh, dict):
-                lay = V.merge_layout_with_inherited(
-                    lay, inh.get("layout") or {}, clip)
-                src = "follow"
+    # ★ 2026-12-16：用统一入口 `layout_with_follow`。
+    #
+    # 它内部做两步：align_first_frame（把前段末帧值写进首帧关键帧）
+    # + layout_at_abs（按既有插值采样）。
+    #
+    # 之前这里手写 `layout_at_abs` + `merge_layout_with_inherited`，
+    # 用的是**旧语义**（自己有关键帧的通道整段优先），
+    # 于是本命令报出的曲线和实际渲染**不一致** —— 那正是 8话
+    # 7 个 high 跳点在新语义下仍然报出来的原因。
+    #
+    # 曲线的唯一职责是**如实反映渲染**，所以必须走同一条入口。
+    lay, fa, fi = V.layout_with_follow(track, clip, t)
+    src = "follow" if (fi or {}).get("follow") else "clip"
     if channel == ALPHA:
+        if fa is not None:
+            return float(fa), "follow"
         a = 1.0
         with contextlib.suppress(Exception):
             if V.alpha_enabled(clip):
                 a = float(V.alpha_at(
                     clip, max(0.0, t - float(clip.get("start") or 0.0))))
-            else:
-                inh = None
-                with contextlib.suppress(Exception):
-                    if V.follow_enabled(clip):
-                        inh = V.inherited_of(track, clip)
-                if isinstance(inh, dict) and inh.get("alpha") is not None:
-                    a = float(inh.get("alpha"))
-                    src = "follow"
         return a, src
     key = CHANNELS.get(channel, ("x", "", ""))[0]
     with contextlib.suppress(Exception):
