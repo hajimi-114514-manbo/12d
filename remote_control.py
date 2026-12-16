@@ -6708,7 +6708,30 @@ def _cmd_export_parallel(wb, args):
         total = max(1, _f1 - _f0)
     else:
         total = _full_total
-    nparts = max(1, (total + seg_frames - 1) // seg_frames)
+
+    # ★ 2026-12-16（用户）：「一分钟以内的视频就不用分段了」
+    #
+    # 判定用**实际要导的时长**（配 time_range 时是区间长度，不是全片）。
+    # 60 秒以内直接单片直出：
+    #   · 分段边界有 I 帧，PSNR 掉到 28.4 dB（GOP 固有代价）
+    #   · 子进程冷启动 1~3 秒，短片上占比太高
+    #   · 短片撞上崩溃的概率远低于上述代价
+    #
+    # 口径统一在 `export_segments.should_segment()` —— 两个入口
+    # （export.run / export.parallel）必须给出同一个结论。
+    #
+    # 注意：`_SEG2` 是别的函数里的局部导入，这里要自己导入一次。
+    import export_segments as _SEG3
+    _seg_total_sec = total / max(1e-9, fps)
+    _do_seg, _no_seg_reason = _SEG3.should_segment(_seg_total_sec, seg_sec)
+    if not _do_seg:
+        nparts = 1
+        # 直接按单段走（run_parallel 内部看到 1 段会退化成普通流程）
+        seg_frames = max(int(total), int(seg_frames))
+        _parallel_eff = 1
+    else:
+        nparts = max(1, (total + seg_frames - 1) // seg_frames)
+        _parallel_eff = parallel
 
     box = {"done": None, "err": ""}
     wait_it = bool(args.get("wait"))
@@ -6754,7 +6777,7 @@ def _cmd_export_parallel(wb, args):
             ok, msg, info = _EP.run_parallel(
                 proj, path, fps, (W, H), seg_frames,
                 proj_path=proj_snapshot, aid=aid, animate=bool(anim),
-                workers=workers, scale=scale, parallel=parallel,
+                workers=workers, scale=scale, parallel=_parallel_eff,
                 timeout_per_part=7200, on_progress=_on_prog,
                 time_range=_tr)     # v3.10.2：只导指定秒数区间
             box["done"] = (ok, msg, info)
@@ -6778,17 +6801,26 @@ def _cmd_export_parallel(wb, args):
         # time_range / frames_total / frames_full（见 export_parallel）。
         # 这里补上本次调用的进程数与段时长，免得调用方只能看到 parts。
         if isinstance(info, dict):
-            info.setdefault("parallel", parallel)
+            info.setdefault("parallel", _parallel_eff)
             info.setdefault("segment_sec", seg_sec)
         return ok, msg, info
 
     # v3.10.2：文案与 info 都带上区间信息，否则配 from_sec/to_sec 时
     # 调用方看到「%d 段」不知道那是区间内的段数还是全片的。
     _rng_txt = ("，区间 %.1f~%.1fs" % _tr) if _tr else ""
-    return True, ("已启动并行导出（%d 进程 × %d 段，每段 %.0f 秒%s）-> %s"
-                  % (parallel, nparts, seg_sec, _rng_txt, path)), {
-        "path": path, "async": True, "parallel": parallel,
+    # ★ 2026-12-16：不分段时不要把「每段 N 秒」写进消息 ——
+    # 那是用户传的参数，但实际没切段，写出来会让人以为分了段。
+    if not _do_seg:
+        _msg = ("已启动导出（单片直出，%.1fs / %d 帧%s）-> %s；%s"
+                % (_seg_total_sec, total, _rng_txt, path, _no_seg_reason))
+    else:
+        _msg = ("已启动并行导出（%d 进程 × %d 段，每段 %.0f 秒%s）-> %s"
+                % (_parallel_eff, nparts, seg_sec, _rng_txt, path))
+    return True, _msg, {
+        "path": path, "async": True, "parallel": _parallel_eff,
         "parts": nparts, "segment_sec": seg_sec,
+        "segmented": bool(_do_seg),
+        "no_segment_reason": _no_seg_reason if not _do_seg else "",
         "workers": workers, "animate": bool(anim),
         "frames_total": total,
         "time_range": list(_tr) if _tr else None,

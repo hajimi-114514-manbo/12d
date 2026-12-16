@@ -55,6 +55,56 @@ MIN_SEG_FRAMES = 15
 # 段数上限：防止用户设「1 秒一段」把硬盘写爆、合并时开几十个文件
 MAX_SEGMENTS = 50
 
+#: 短于此长度的片子**不分段**（用户 2026-12-16：「一分钟以内的视频就不用分段了」）
+#:
+#: ## 为什么
+#:
+#: 分段导出的收益是「崩溃后可续传」+「多进程并行加速」，代价是：
+#:   · 每段独立 H.264，段头是 I 帧 -> 边界 PSNR 掉到 28.4 dB（GOP 固有）
+#:   · 要落 manifest、要合并、要清临时目录
+#:   · 子进程冷启动 1~3 秒（段太短时启动开销占比高）
+#:
+#: 对 60 秒以内的片子，撞上崩溃的概率远低于上述代价 ——
+#: 直接单文件直出更干净，也没有分段边界画质损失。
+#:
+#: ## 怎么用
+#:
+#: `should_segment(total_sec, want_segment)` 统一判定，两个导出入口
+#: （`export.run` / `export.parallel`）都调它。放这里而不是各写一遍，
+#: 是因为「分段与否」必须是**一个口径** —— 两个入口给出不同结论时，
+#: 用户会看到「同样的片子，换个命令就分成 2 段」。
+NO_SEGMENT_BELOW_SEC = 60.0
+
+
+def should_segment(total_sec, segment_sec=None):
+    """这片子该不该分段。
+
+    参数：
+        total_sec    实际要导出的时长（秒；配 time_range 时是区间长度）
+        segment_sec  调用方想要的段长；None/<=0 表示「本来就不分」
+
+    返回 (do_segment, reason)：
+        (False, "...") 不分段，reason 说明原因（给调用方拼进 msg）
+        (True,  "")    照常分段
+    """
+    try:
+        t = float(total_sec or 0.0)
+    except (TypeError, ValueError):
+        t = 0.0
+    try:
+        seg = float(segment_sec or 0.0)
+    except (TypeError, ValueError):
+        seg = 0.0
+    if seg <= 0:
+        return False, "未指定分段长度"
+    if t <= 0:
+        return False, "没有可导出的时长"
+    if t <= NO_SEGMENT_BELOW_SEC:
+        return False, ("总长 %.1fs 未超过 %.0fs，单片直出（分段会有边界"
+                       "画质损失且省不下多少时间）"
+                       % (t, NO_SEGMENT_BELOW_SEC))
+    return True, ""
+
 
 def proj_hash(proj, aid=None):
     """工程内容指纹，用于**防止拿旧段拼新片**。
