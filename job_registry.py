@@ -107,6 +107,8 @@ def start(kind, label="", total=0, job_id=None, meta=None):
             "msg": "",
             "progress": {"done": 0, "total": max(0, int(total or 0)),
                          "pct": 0.0, "stage": ""},
+            # P3-10：running / done / failed
+            "status": "running",
             "log": [],
             "meta": dict(meta or {}),
         }
@@ -166,6 +168,12 @@ def finish(job_id, ok=True, msg=""):
         j["finished"] = _now()
         j["ok"] = bool(ok)
         j["msg"] = str(msg or "")
+        # ★ P3-10：明确写终态。
+        #
+        # 原来只写 finished/ok，`progress.stage` 可能还停在 "composing"。
+        # Agent 靠 status 判断终态时永远判不到（实测导出完成后连续
+        # 轮询 8 分钟 stage 一直是 composing）。
+        j["status"] = "done" if ok else "failed"
         # 收尾时把进度补到 100%（成功的话）
         if ok:
             p = j["progress"]
@@ -310,6 +318,8 @@ def _merge_live(job):
         job["finished"] = job.get("finished") or _now()
         job["ok"] = snap.get("ok")
         job["msg"] = str(snap.get("msg") or "")
+        # P3-10：从快照同步终态时也要写 status，否则 status 停在 running
+        job["status"] = "done" if snap.get("ok") else "failed"
         if job.get("ok") and (pr.get("total") or 0) > 0:
             pr["done"] = pr["total"]
             pr["pct"] = 100.0

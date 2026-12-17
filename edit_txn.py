@@ -59,6 +59,37 @@ _LOCK = threading.RLock()
 _STACK = []
 
 
+#: 「当前正在执行事务内的命令」。由 `mark_cmd(wb)` 上下义标记。
+#:
+#: ## 为什么必须有这个标记
+#:
+#: 事务期间 push_history 会被两条路径触发：
+#:   · 事务内的命令（figure.move / clip.trim ...）  -> **本事务的写入**
+#:   · 用户在 UI 上直接拖动                          -> **外部修改**
+#:
+#: 两者都会 bump_revision、都会在栈非空时到达 bump 函数。
+#: 只靠「栈非空」无法区分 —— 那会把用户的拖动也记成自己的写入，
+#: 于是 commit 永远不冲突，P0-1 想防的事（覆盖用户修改）又回来了。
+#:
+#: 用这个标记可以把两者分开：只有命令执行期间的推进才算自己的。
+_TXN_CMD_DEPTH = [0]
+_CMD_LOCAL = threading.local()
+
+
+def mark_cmd(wb=None, enter=True):
+    """进入/退出「事务内命令」状态。返回是否需要调用方恢复。"""
+    if enter:
+        _TXN_CMD_DEPTH[0] += 1
+        return True
+    _TXN_CMD_DEPTH[0] = max(0, _TXN_CMD_DEPTH[0] - 1)
+    return False
+
+
+def in_txn_cmd():
+    """当前是否在事务内命令的执行期。"""
+    return _TXN_CMD_DEPTH[0] > 0
+
+
 def _now():
     return time.time()
 
@@ -77,13 +108,26 @@ def revision(wb):
 
 
 def bump_revision(wb):
-    """自增版本号（commit / rollback / 结构性改动后调用）。"""
+    """自增版本号（commit / rollback / 结构性改动后调用）。
+
+    ★ P0-1 修复：如果这次推进发生在**事务内命令**的执行期，
+    把新值同步写进栈顶的 `own_rev` —— 表示「这个 revision 是我自己写的」。
+
+    commit 比对的是 `own_rev` 而不是 `rev0`，这样：
+        · 事务自己的写入        -> own_rev 跟着变，不冲突
+        · 用户在事务期间改工程  -> 栈外推进，own_rev 不动 -> 冲突
+    """
     with _LOCK:
         rev = revision(wb) + 1
         try:
             wb._proj_rev = rev
         except Exception:
             return 0
+        # 只有「事务内命令」造成的推进才算自己的
+        if _STACK and in_txn_cmd():
+            top = _STACK[-1]
+            if top.get("project") == project_id(wb) or not top.get("project"):
+                top["own_rev"] = rev
         return rev
 
 
@@ -256,6 +300,10 @@ def begin(wb, label="", expected_revision=None, owner=None):
             "owner": me,
             # r8 审计：事务按工程隔离
             "project": project_id(wb),
+            # P0-1：本事务最后一次写入后的 revision。
+            # 初始 = 开始时的值；每次事务内命令推进 revision 时同步更新。
+            # commit 比对它（而不是 rev0），才不会把「自己写的」当外部修改。
+            "own_rev": cur,
         })
         return True, "事务已开始（%s）" % (label or op), {
             "operation_id": op,
@@ -322,18 +370,30 @@ def commit(wb, operation_id=None, idempotency_key=None, note="",
             "hint": "这个事务不是你开的，不能提交；请用自己的会话开事务",
         }
     cur_now = revision(wb)
-    rev0 = top.get("rev0")
-    if isinstance(rev0, int) and rev0 != cur_now:
+    # ★ P0-1 修复：比对 own_rev（本事务最后一次写入后的值），不是 rev0。
+    #
+    # 原来比 rev0（事务开始时的值），于是**事务自己的写入**也会被当成
+    # 外部修改 —— 实测 figure.move 把 rev 1 推到 2，commit 立刻
+    # revision_conflict，正常事务完全不可用。
+    #
+    # 正确语义：「外部修改」= 不在本事务内的写入。own_rev 只在
+    # 「事务内命令」推进 revision 时更新，所以：
+    #     own_rev == cur_now   -> 自上次自己写入后没人动过 -> 可以提交
+    #     own_rev != cur_now   -> 事务外有人改过           -> 冲突
+    expect = top.get("own_rev", top.get("rev0"))
+    if isinstance(expect, int) and expect != cur_now:
         return False, "revision_conflict", {
             "reason": "revision_conflict",
-            "expected": rev0,
+            "expected": expect,
             "current": cur_now,
+            "rev_at_begin": top.get("rev0"),
+            "own_rev": expect,
             "project_revision": cur_now,
             "project_id": project_id(wb),
             "phase": "commit",
-            "hint": ("事务开始后工程被修改过（rev %d -> %d）。"
-                     "请 edit.rollback 后重读 project.revision 再做"
-                     % (rev0, cur_now)),
+            "hint": ("事务期间工程被**外部**修改过（事务内最后一次写入后"
+                     "是 rev %d，当前 %d）。请 edit.rollback 后重读 "
+                     "project.revision 再做" % (expect, cur_now)),
         }
 
     with _LOCK:

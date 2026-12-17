@@ -3421,6 +3421,25 @@ def _cmd_preview_frame(wb, args):
         crop     裁切框 [x,y,w,h]（归一化 0~1），只存这块
         subtitle bool，默认 true（要看清台词）
         analyze  bool，默认 true（附结构化分析）
+        animate  bool，**默认 true**（★ P0-2）
+
+    ## ★ P0-2：animate 为什么必须默认 true
+
+    原来本命令只做 `PV._render(...)`，也就是裸调
+    `compose_frame(wb._sources.get)`。而 `wb._sources` 里的 PuppetSource
+    是工作台启动时构造的 —— 那时既没立绘预渲染也没渲染泵，`PuppetSource`
+    于是把它自己定成了**剪影占位卡**（`_atlas` + `is_static=True`）。
+
+    后果：所有 preview.frame 的图里背景正常、**人物是纯灰剪影**，而且
+    不报错。Agent 因此永远看不出表情对不对、叉腰笑有没有做、放大后糊不糊
+    —— 而「让 Agent 能看见画面」是 r9 文档三大能力之首。
+
+    现在默认 animate=true，走**和导出完全相同**的姿势（详见
+    `video_export.l2d_begin` / `l2d_session`）：预渲染 + 泵 + 新开
+    SourceManager。返回体里的 `render_mode` 明确告诉 Agent 这次走的是
+    哪条路（"animated" / "static"），免得它以为看到了真立绘。
+
+    animate=False 保留老的快速静态路径（一幅几毫秒），有时就是要快。
 
     ## 为什么 width 默认 960 而不是原尺寸
 
@@ -3462,31 +3481,39 @@ def _cmd_preview_frame(wb, args):
     subtitle = args.get("subtitle")
     subtitle = True if subtitle is None else bool(subtitle)
 
-    arr, err = PV._render(wb, proj, t, W, H, subtitle=subtitle)
-    if arr is None:
-        return False, "渲染失败：%s" % err, {"t": t}
+    # ★ P0-2：默认走动画路径（与导出同款）。None -> True。
+    animate = args.get("animate")
+    animate = True if animate is None else bool(animate)
 
-    # 裁切（归一化坐标）
-    crop = args.get("crop")
-    crop_info = None
-    if isinstance(crop, (list, tuple)) and len(crop) == 4:
-        with contextlib.suppress(Exception):
-            import numpy as np
-            cx, cy, cw, ch = [float(x) for x in crop]
-            cx = max(0.0, min(0.99, cx))
-            cy = max(0.0, min(0.99, cy))
-            cw = max(0.01, min(1.0 - cx, cw))
-            ch = max(0.01, min(1.0 - cy, ch))
-            Hh, Ww = arr.shape[0], arr.shape[1]
-            x0, y0 = int(cx * Ww), int(cy * Hh)
-            x1 = min(Ww, x0 + max(1, int(cw * Ww)))
-            y1 = min(Hh, y0 + max(1, int(ch * Hh)))
-            arr = np.ascontiguousarray(arr[y0:y1, x0:x1])
-            crop_info = [x0, y0, x1, y1]
+    with PV.open_session(wb, proj, W, H, animate=animate) as sess:
+        arr, err = PV._render(wb, proj, t, W, H, subtitle=subtitle,
+                              session=sess)
+        mode, mode_text = PV.render_mode_of(sess)
+        cert = sess.get("cert") or {}
+        if arr is None:
+            return False, "渲染失败：%s" % err, {"t": t, "animate": animate}
 
-    path = PV._uniq_name("frame")
-    if not PV._save_png(arr, path):
-        return False, "保存 PNG 失败：%s" % path, None
+        # 裁切（归一化坐标）
+        crop = args.get("crop")
+        crop_info = None
+        if isinstance(crop, (list, tuple)) and len(crop) == 4:
+            with contextlib.suppress(Exception):
+                import numpy as np
+                cx, cy, cw, ch = [float(x) for x in crop]
+                cx = max(0.0, min(0.99, cx))
+                cy = max(0.0, min(0.99, cy))
+                cw = max(0.01, min(1.0 - cx, cw))
+                ch = max(0.01, min(1.0 - cy, ch))
+                Hh, Ww = arr.shape[0], arr.shape[1]
+                x0, y0 = int(cx * Ww), int(cy * Hh)
+                x1 = min(Ww, x0 + max(1, int(cw * Ww)))
+                y1 = min(Hh, y0 + max(1, int(ch * Hh)))
+                arr = np.ascontiguousarray(arr[y0:y1, x0:x1])
+                crop_info = [x0, y0, x1, y1]
+
+        path = PV._uniq_name("frame")
+        if not PV._save_png(arr, path):
+            return False, "保存 PNG 失败：%s" % path, None
 
     data = {
         "t": round(t, 3),
@@ -3496,17 +3523,27 @@ def _cmd_preview_frame(wb, args):
         # ★ 关键：告诉调用方「这是一张图，能给视觉模型看」
         "viewable": True,
         "media_type": "image/png",
+        # ★ P0-2：本帧走的哪条渲染路径。Agent 据此判断「人物是不是
+        # 真立绘」—— 而不是又一次把灰剪影当成"表情没问题"。
+        "render_mode": mode,
+        "render_mode_text": mode_text,
+        "animate": bool(animate),
+        "lip_ready": bool(mode == "animated"),
         "hint": ("这张图可以直接交给支持视觉的模型查看。"
                  "返回体里另有结构化分析，不看图也能判断构图。"),
     }
+    if mode != "animated":
+        data["hint"] = ("这张图可以直接交给支持视觉的模型查看。"
+                        "注意本次 render_mode=%s（人物可能是剪影/定格）：%s"
+                        % (mode, mode_text))
     if crop_info:
         data["crop"] = crop_info
 
     if args.get("analyze") is not False:
         with contextlib.suppress(Exception):
             data["analysis"] = PV.analyze_frame(arr)
-    return True, "已渲染 t=%.2fs 一帧（%dx%d）-> %s" % (
-        t, arr.shape[1], arr.shape[0], os.path.basename(path)), data
+    return True, "已渲染 t=%.2fs 一帧（%dx%d，render_mode=%s）-> %s" % (
+        t, arr.shape[1], arr.shape[0], mode, os.path.basename(path)), data
 
 
 def _cmd_preview_compare(wb, args):
@@ -3528,6 +3565,17 @@ def _cmd_preview_compare(wb, args):
         width       渲染宽（默认 960）
         save        是否保存两张 PNG（默认 true）
         subtitle    默认 true
+        animate     bool，**默认 true**（★ P0-2，与 preview.frame 同款）
+
+    ## ★ P0-2：为什么这个命令也必须默认动画
+
+    对比剪影和剪影是**没有意义**的：灰剪影是一个固定的圆头圆肩图标，
+    「放大 20%」「叉腰笑」「表情变了」在剪影上全都不体现。原来
+    `preview.compare` 走静态路径，所以它的 bbox/面积/中心位移判定虽然
+    数学上对，看到的却是占位卡的轮廓 —— Agent 据此下的结论会系统性偏移。
+
+    现在两帧都走动画路径（**共用一个会话**，只付一次启动成本），
+    返回体里带 `render_mode` 说明本次走哪条路。
 
     ## 为什么支持 before/after 图片路径
 
@@ -3556,6 +3604,9 @@ def _cmd_preview_compare(wb, args):
     H = max(36, int(round(W * ph / max(1.0, pw))))
     subtitle = args.get("subtitle")
     subtitle = True if subtitle is None else bool(subtitle)
+    # ★ P0-2：与 preview.frame 同款，默认 True
+    animate = args.get("animate")
+    animate = True if animate is None else bool(animate)
 
     def _load(p):
         try:
@@ -3567,48 +3618,71 @@ def _cmd_preview_compare(wb, args):
         except Exception as e:
             return None, "读图异常: %r" % (e,)
 
-    # ---- A 帧 ----
-    ba = args.get("before")
-    if ba:
-        a_arr, err = _load(ba)
-        if a_arr is None:
-            return False, err, None
-        a_desc = {"source": "file", "path": str(ba)}
-    else:
-        try:
-            t1 = float(args.get("t1") if args.get("t1") is not None
-                       else getattr(wb, "_t", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            return False, "t1 必须是数字", None
-        a_arr, err = PV._render(wb, proj, t1, W, H, subtitle=subtitle)
-        if a_arr is None:
-            return False, "before 渲染失败：%s" % err, None
-        a_desc = {"source": "render", "t": round(t1, 3)}
+    # 需要自己渲染吗（两边都给图就不用开会话，省一次启动）
+    _need_render = not (args.get("before") and args.get("after"))
+    _sess_cm = PV.open_session(wb, proj, W, H, animate=animate) \
+        if _need_render else None
+    sess = _sess_cm.__enter__() if _sess_cm is not None else None
+    try:
+        # ★ 两边都是外部图片时**根本没渲染**，不能报成 "static"（那会让
+        # Agent 以为人物是灰剪影）。这里如实标注 "file"。
+        mode, mode_text = (PV.render_mode_of(sess) if sess is not None
+                           else ("file", "未渲染（两帧都来自外部图片）"))
 
-    # ---- B 帧 ----
-    af = args.get("after")
-    if af:
-        b_arr, err = _load(af)
-        if b_arr is None:
-            return False, err, None
-        b_desc = {"source": "file", "path": str(af)}
-    else:
-        try:
-            t2 = float(args.get("t2") if args.get("t2") is not None
-                       else (args.get("t1")
-                             if args.get("t1") is not None else
-                             getattr(wb, "_t", 0.0) or 0.0))
-        except (TypeError, ValueError):
-            return False, "t2 必须是数字", None
-        b_arr, err = PV._render(wb, proj, t2, W, H, subtitle=subtitle)
-        if b_arr is None:
-            return False, "after 渲染失败：%s" % err, None
-        b_desc = {"source": "render", "t": round(t2, 3)}
+        # ---- A 帧 ----
+        ba = args.get("before")
+        if ba:
+            a_arr, err = _load(ba)
+            if a_arr is None:
+                return False, err, None
+            a_desc = {"source": "file", "path": str(ba)}
+        else:
+            try:
+                t1 = float(args.get("t1") if args.get("t1") is not None
+                           else getattr(wb, "_t", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return False, "t1 必须是数字", None
+            a_arr, err = PV._render(wb, proj, t1, W, H, subtitle=subtitle,
+                                    session=sess)
+            if a_arr is None:
+                return False, "before 渲染失败：%s" % err, None
+            a_desc = {"source": "render", "t": round(t1, 3),
+                      "render_mode": mode}
 
-    cmp = PV.compare_frames(a_arr, b_arr, "before", "after")
-    cmp["before_info"] = a_desc
-    cmp["after_info"] = b_desc
-    cmp["summary"] = PV.summarize_compare(cmp)
+        # ---- B 帧 ----
+        af = args.get("after")
+        if af:
+            b_arr, err = _load(af)
+            if b_arr is None:
+                return False, err, None
+            b_desc = {"source": "file", "path": str(af)}
+        else:
+            try:
+                t2 = float(args.get("t2") if args.get("t2") is not None
+                           else (args.get("t1")
+                                 if args.get("t1") is not None else
+                                 getattr(wb, "_t", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                return False, "t2 必须是数字", None
+            b_arr, err = PV._render(wb, proj, t2, W, H, subtitle=subtitle,
+                                    session=sess)
+            if b_arr is None:
+                return False, "after 渲染失败：%s" % err, None
+            b_desc = {"source": "render", "t": round(t2, 3),
+                      "render_mode": mode}
+
+        cmp = PV.compare_frames(a_arr, b_arr, "before", "after")
+        cmp["before_info"] = a_desc
+        cmp["after_info"] = b_desc
+        # ★ P0-2：本次对比的渲染路径（Agent 据此判断结论可不可信）
+        cmp["render_mode"] = mode
+        cmp["render_mode_text"] = mode_text
+        cmp["animate"] = bool(animate)
+        cmp["summary"] = PV.summarize_compare(cmp)
+    finally:
+        if _sess_cm is not None:
+            with contextlib.suppress(Exception):
+                _sess_cm.__exit__(None, None, None)
 
     if args.get("save") is not False:
         pa = PV._uniq_name("cmp_before")
@@ -3625,15 +3699,20 @@ def _cmd_preview_range(wb, args):
 
     参数：
         from_sec / to_sec  区间（默认当前时刻前后各 1 秒）
-        samples            取几帧（2~24，默认 6）
+        samples            取几帧（2~60，默认 6）
+                           ★ P2-7：上限从 24 提到 60。用户实测 24 秒的戏要分
+                           6 段分别调（每段 8 帧）才能看全。代码已是 min(60,..)，
+                           这里是文档滞后。
         width              每帧宽（默认 480，拼图用）
         cols               每行几帧（默认 samples）
         save               默认 true
+        animate            bool，**默认 true**（★ P0-2，与 preview.frame 同款）
 
     返回：
         frames[]   每帧的 t + 结构化分析
         events[]   **自动判定出的视觉事件**（切镜/黑场/人物进出/亮度突变）
         sheet_path 拼图（可选）
+        render_mode "animated" / "static"（★ P0-2：本次走哪条渲染路径）
     """
     import preview_vision as PV
     import numpy as np
@@ -3672,6 +3751,9 @@ def _cmd_preview_range(wb, args):
     ph = int(proj.get("height") or 1080)
     W = max(64, min(1920, want_w))
     H = max(36, int(round(W * ph / max(1.0, pw))))
+    # ★ P0-2：默认动画。N 帧共用**一个**会话 —— 预渲染/起泵只付一次成本
+    animate = args.get("animate")
+    animate = True if animate is None else bool(animate)
 
     # 采样点取格中心（与 contact_sheet 同款，避免总是从 t0 开始）
     step = (t1 - t0) / float(n)
@@ -3679,17 +3761,26 @@ def _cmd_preview_range(wb, args):
 
     frames = []
     arrs = []
-    for t in times:
-        arr, err = PV._render(wb, proj, t, W, H, subtitle=True)
-        if arr is None:
-            frames.append({"t": t, "error": err})
-            continue
-        arrs.append((t, arr))
-        a = PV.analyze_frame(arr)
-        frames.append({"t": t, "analysis": a})
+    _cm = PV.open_session(wb, proj, W, H, animate=animate)
+    sess = _cm.__enter__()
+    try:
+        mode, mode_text = PV.render_mode_of(sess)
+        for t in times:
+            arr, err = PV._render(wb, proj, t, W, H, subtitle=True,
+                                  session=sess)
+            if arr is None:
+                frames.append({"t": t, "error": err})
+                continue
+            arrs.append((t, arr))
+            a = PV.analyze_frame(arr)
+            frames.append({"t": t, "analysis": a})
+    finally:
+        with contextlib.suppress(Exception):
+            _cm.__exit__(None, None, None)
 
     if not arrs:
-        return False, "区间内一帧都渲染不出来", {"frames": frames}
+        return False, "区间内一帧都渲染不出来", {"frames": frames,
+                                          "render_mode": mode}
 
     # ---- 自动判定视觉事件 ----
     #
@@ -3737,6 +3828,10 @@ def _cmd_preview_range(wb, args):
         "frames": frames,
         "events": events,
         "event_kinds": sorted({e["kind"] for e in events}),
+        # ★ P0-2：本次走哪条渲染路径（animated = 真立绘 / static = 定格·剪影）
+        "render_mode": mode,
+        "render_mode_text": mode_text,
+        "animate": bool(animate),
     }
 
     # ---- 拼图 ----
@@ -7664,14 +7759,141 @@ def _voice_dispatch(cmd, args):
     return VC.run(cmd, args)
 
 
+def _unwrap_ps_arrays(v, depth=0):
+    """把 PowerShell `ConvertTo-Json` 的数组包装拆掉。
+
+    ## 为什么需要
+
+    PowerShell 遇到 `Object[]` 会序列化成：
+
+        {"value": [ ... ], "Count": 2}
+
+    于是 Agent 传 `keyframes=$kf` 到服务端就成了对象而不是数组，
+    报「keyframes 必须是数组」—— 看起来像调用方数据格式错，
+    实际是传输层多包了一层壳。
+
+    这不是木偶的 bug，但木偶是受害方，而且报错信息会把人引到错方向。
+
+    ## 判据（要严，避免误伤）
+
+    只有**恰好**含 `value`（可另带 `Count`）且 `value` 是 list 时才拆。
+    多一个别的键就不动 —— 那种情况更可能是调用方真的想传一个
+    带 `value` 字段的对象。
+
+    ## 为什么放在 args 预处理而不是各命令里
+
+    放各命令里必漏（这个项目已经因为「各处各写一遍」漏过跟随逻辑）。
+    在唯一入口统一处理，新命令自动受益。
+    """
+    if depth > 6:
+        return v
+    if isinstance(v, dict):
+        # 先递归子项
+        out = {k: _unwrap_ps_arrays(x, depth + 1) for k, x in v.items()}
+        keys = set(out.keys())
+        # 严格判据：只允许 value / Count 两个键
+        if "value" in out and keys <= {"value", "Count"} \
+                and isinstance(out.get("value"), list):
+            return [_unwrap_ps_arrays(x, depth + 1)
+                    for x in out["value"]]
+        return out
+    if isinstance(v, list):
+        return [_unwrap_ps_arrays(x, depth + 1) for x in v]
+    return v
+
+
+def _looks_like_mojibake(args, depth=0):
+    """检测参数里有没有编码损坏的痕迹。
+
+    ## 为什么需要（P2-6）
+
+    用户实测：PowerShell 用 Invoke-WebRequest -Body 字符串
+    发中文时，未指定 UTF-8 就会把中文变成问号：
+
+        role="爱音"  ->  服务端收到 "??"
+        报错: 找不到角色 '??' 的轨道
+
+    这个报错**把人引到错方向** —— 看起来像角色名写错，
+    实际是传输层编码丢了。
+
+    ## 判据
+
+    字符串里含连续的问号（2 个以上）且原字符串本身没有中文
+    —— 因为真的想传 "??" 这种名字极罕见，而丢失后
+    一定是连续的问号。宁可多提一句提示，也不要让人查半天。
+
+    返回命中的字段名列表（空则无疑似）。
+    """
+    import re as _re
+    hits = []
+    if depth > 4:
+        return hits
+
+    def _scan(v, path):
+        if isinstance(v, str):
+            if v.count("?") >= 2 and not _re.search(u"[\u4e00-\u9fff]", v):
+                # 排除明显不是名字的长串（如正则、URL query）
+                if len(v) <= 120 and "://" not in v:
+                    hits.append(path)
+        elif isinstance(v, dict):
+            for k, x in list(v.items())[:60]:
+                _scan(x, (path + "." + str(k)) if path else str(k))
+        elif isinstance(v, list):
+            for i, x in enumerate(v[:40]):
+                _scan(x, "%s[%d]" % (path, i))
+
+    _scan(args, "")
+    return hits
+
+
 def _run_command_inner(wb, cmd, args):
-    """真正的执行体（不含审计）。"""
+    """真正的执行体（不含审计）。
+
+    ★ P0-1：这里用 `mark_cmd` 标记「正在执行命令」。
+    事务层的 `bump_revision` 据此区分两种 revision 推进：
+
+        事务内命令的推进（本函数包裹期间）  -> 记为本事务自己的写入
+        用户在 UI 上直接拖动（不经过这里）  -> 记为外部修改
+
+    没有这个标记时，两者都会在栈非空时到达 bump，无法区分 ——
+    结果是 commit 要么永远冲突（P0-1 的现象），要么永远不冲突
+    （用户改动被覆盖）。
+    """
     fn = _HANDLERS.get(str(cmd or ""))
     if fn is None: return False, "未知命令: %s" % cmd, None
+    # ★ P1-3：解掉 PowerShell 的数组包装
+    args = _unwrap_ps_arrays(args)
     try:
-        return fn(wb, args)
+        import edit_txn as _ET_MARK
+        _ET_MARK.mark_cmd(enter=True)
+    except Exception:
+        _ET_MARK = None
+    try:
+        ok, msg, data = fn(wb, args)
     except Exception as e:
         return False, "命令执行异常: %s: %s" % (type(e).__name__, e), None
+    finally:
+        if _ET_MARK is not None:
+            with contextlib.suppress(Exception):
+                _ET_MARK.mark_cmd(enter=False)
+    # ★ P2-6：失败时先看一眼参数里有没有编码损坏。
+    #
+    # 用户实测：PowerShell 不带 UTF-8 发中文，role="爱音" 变成 "??"，
+    # 服务端报「找不到角色 '??' 的轨道」——看起来像角色名写错，
+    # 实际是传输层丢了编码。这个报错把人引到错方向。
+    #
+    # 只在**失败**时检查（成功时多一句话只会干扰）。
+    if not ok:
+        with contextlib.suppress(Exception):
+            _moj = _looks_like_mojibake(args)
+            if _moj:
+                msg = ("%s\n\n⚠ 参数里 %s 看起来像**编码损坏**"
+                       "（连续问号、无中文）。"
+                       "很可能不是你的参数写错，而是发送时没指定 UTF-8："
+                       "PowerShell 请用 -Body ([Text.Encoding]::UTF8.GetBytes(json))"
+                       "，curl 请加 --data-binary 并确保文件是 UTF-8。"
+                       % (msg, "、".join(_moj[:3])))
+    return ok, msg, data
 
 
 def run_command(wb, cmd, args):

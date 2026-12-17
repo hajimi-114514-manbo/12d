@@ -8422,15 +8422,27 @@ class VideoWorkbench(QWidget):
         # 失败/无 WebEngine 时静默跳过，导出自动回退占位卡，不阻断。
         self.act_export.setText("准备立绘…")
         QApplication.processEvents()
-        n_states = 0
-        _l2d_want = 0
-        try:
-            import l2d_prefetch as LP
-            # 工程里有几个立绘状态（用于判断「该有 L2D 却没渲染出来」）
-            _l2d_want = len(LP.L2DPrefetch.collect_states(self.proj))
-            n_states = LP.build_for_project(self.proj)
-        except Exception:
-            n_states = 0
+        # ---- 立绘渲染条件（预渲染 + 泵）----
+        #
+        # ★ P0-2（preview.frame 人物全是灰剪影）之后，这段姿势被收敛到
+        # `video_export.l2d_begin()`：预览和导出**共用同一个真相**。
+        #
+        # 原来这里是内联的一大坨（预渲染 + configure + start + 失败收尾），
+        # preview.* 那边完全没有对应逻辑，于是预览永远是剪影。
+        # 现在两边都调 l2d_begin，顺序（预渲染 -> 泵 -> SourceManager 取源）
+        # 只在一个地方定义，不会再各自漂。
+        #
+        # 注意**顺序铁律**：`PuppetSource.__init__` 就决定了自己是"真立绘"
+        # 还是"剪影占位卡"，所以预渲染/泵必须早于任何 SourceManager.get()。
+        # 导出这边天然满足（Worker 还没起线程），预览那边由
+        # `l2d_session()` 新开 SourceManager 保证。
+        if animate is None:
+            animate = True
+        _l2d_cert = VE.l2d_begin(self.proj, fps=fps, workers=workers,
+                                 animate=bool(animate))
+        n_states = int(_l2d_cert.get("prefetch") or 0)
+        _l2d_want = int(_l2d_cert.get("want") or 0)
+        self._export_animate = bool(_l2d_cert.get("animate"))
         # v3.8.3：预渲染失败的**明确提示**。
         # 用户报「导出视频没有渲染 L2D」，排查发现预渲染返回 0 时导出会
         # 静默退回剪影占位卡（画面里是个黑影），且全程不报错。
@@ -8457,9 +8469,7 @@ class VideoWorkbench(QWidget):
         # 循环的线程里，而 VideoExportWorker.run() 在 QThread，那儿起不了。
         # 上面的定格预渲染在动画模式下**照旧执行**：它是泵的兜底，某帧泵
         # 超时/失败就退回定格图，画面不会缺（宁可少一次眨眼）。
-        if animate is None:
-            animate = True
-        self._export_animate = False
+        #
         # **不能拿 n_states 当门槛**：n_states 是「定格预渲染成功了几张」，
         # 它受 WebEngine 就绪时机、渲染器首帧冷启动影响，完全可能这次是 0。
         # 而口型（lip）**只在泵的动画路径里生效** —— PuppetSource.frame()
@@ -8468,52 +8478,18 @@ class VideoWorkbench(QWidget):
         # 直接退回定格立绘 -> 嘴一动不动（用户实测「口型又没有了」）。
         # 现在：只要用户要动画就尝试起泵；预渲染只是兜底，0 张也不拦。
         if animate:
-            try:
-                import l2d_pump as LPM
-                eff_fps = float(fps) if fps else float(self.proj.get("fps") or 30.0)
-                pm = LPM.pump()
-                # ring 容量按线程数放大：并行导出乱序窗口 ≈2×workers 帧，
-                # 盖不住就要走「回拖重载」那条慢且重的路
-                pm.configure(True, eff_fps, VE.normalize_workers(workers))
-                self._export_animate = bool(pm.start())
-                # 诊断：把泵状态写进导出回执，用户能看到「这次导出有没有动画」
-                _pump_state = "enabled=%s active=%s reason=%s" % (
-                    pm.enabled, pm._active, pm.reason() or "")
-                if not self._export_animate:
-                    # start 失败：必须把全局 enabled 收回去。否则
-                    # PuppetSource 仍以为动画在跑，逐帧 request 全部撞
-                    # 超时（每帧白等一个 REQUEST_TIMEOUT），导出变得极慢
-                    # 且最后还是回落到定格图。
-                    with contextlib.suppress(Exception):
-                        pm.configure(False)
-                    TOAST.toast_warn(self, "逐帧动画未启用",
-                                     "渲染泵起不来（%s），本次导出改用定格立绘"
-                                     "（口型不可用）" % pm.reason(),
-                                     duration=5000)
-                else:
-                    # 成功也留痕：导出完成后的 msg 里能看到「含逐帧动画」
-                    TOAST.toast_info(self, "逐帧动画已启用",
-                                     "口型/呼吸/眨眼将逐帧渲染", duration=2500)
-            except Exception as e:
-                self._export_animate = False
-                with contextlib.suppress(Exception):
-                    import l2d_pump as LPM
-                    LPM.pump().configure(False)
+            if not self._export_animate:
+                # start 失败：l2d_begin 已把全局 enabled 收回去（否则
+                # PuppetSource 仍以为动画在跑，逐帧 request 全部撞超时）。
                 TOAST.toast_warn(self, "逐帧动画未启用",
-                                 "渲染泵异常（%s），本次导出改用定格立绘"
-                                 "（口型不可用）" % str(e)[:80],
+                                 "渲染泵起不来（%s），本次导出改用定格立绘"
+                                 "（口型不可用）"
+                                 % (_l2d_cert.get("reason") or "原因未知"),
                                  duration=5000)
-        else:
-            # v3.8.3：**不依赖泵的全局残留状态**。
-            # 原来 animate 为假时这里什么都不做，`enabled` 保持上一次的值 ——
-            # 于是「这次导出有没有立绘」取决于之前谁把它设成了什么。
-            # 剧本创作会话实测踩到：同进程两次导出，08:19 有立绘、
-            # 10:29 全是剪影，肉眼看像"碰运气"。
-            # 现在显式关掉，每次导出结果都是确定的。
-            self._export_animate = False
-            with contextlib.suppress(Exception):
-                import l2d_pump as LPM
-                LPM.pump().configure(False)
+            else:
+                # 成功也留痕：导出完成后的 msg 里能看到「含逐帧动画」
+                TOAST.toast_info(self, "逐帧动画已启用",
+                                 "口型/呼吸/眨眼将逐帧渲染", duration=2500)
         # v3.5.8：导出进度计时（滑动平均估速 -> 剩余时间）
         self._export_t0 = time.monotonic()
         self._export_last_t = self._export_t0

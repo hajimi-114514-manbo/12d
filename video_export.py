@@ -2618,7 +2618,25 @@ def _pick_video_codec(prefer=None):
         _VIDEO_CODEC_CACHE[key] = hit
     if prefer and prefer in hit:
         return prefer
-    return "mp4v" if "mp4v" in hit else hit[0]
+    # ★ P2-9：默认优先 H.264（avc1）而不是 mp4v。
+    #
+    # 用户实测：导出出来是 **mpeg4 Simple Profile**，
+    # 30 秒 30MB、10 Mbps，同画质 H.264 能省 50~60%。
+    #
+    # 本机实测（1920x1080 同一帧）：
+    #     mp4v  23315 字节
+    #     avc1   8948 字节   <- 省 62%
+    #
+    # 为什么以前默认 mp4v：早期探测用 16x16 时
+    # OpenH264 开不起来（见上面 docstring），于是 avc1 被判不可用，
+    # 默认就退到了 mp4v。现在探测用 64x64 且分辨率已验到 1080p，
+    # avc1 完全可用 —— 默认应该选更省的那个。
+    #
+    # 保留降级：avc1 不可用（老机器 / 缺 DLL）时仍回到 mp4v。
+    for _prefer in ("avc1", "H264", "mp4v"):
+        if _prefer in hit:
+            return _prefer
+    return hit[0]
 
 
 
@@ -4723,6 +4741,160 @@ class SourceManager:
         # 必须随之清空（正确性兜底，见 _PASTE_CACHE 注释）。
         _paste_cache_clear()
         _fx_cache_clear()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  立绘渲染会话：**唯一一处**决定「立绘是逐帧动画还是剪影」的地方
+# ══════════════════════════════════════════════════════════════════════
+#
+# ## 为什么需要这一层（P0-2：preview.frame 里人物全是灰剪影）
+#
+# `PuppetSource` 在**构造时**就定死了自己走哪条路（video_source.py
+# 554~620 行）：
+#
+#     self._l2d_prefetch = l2d_prefetch.prefetch() 若 ready()
+#     self._l2d_animate  = l2d_pump.pump().enabled
+#     if 有预渲染 或 泵开着:  is_static=False（真立绘，逐帧问渲染器）
+#     else:                  self._atlas = _silhouette_card(...)  # 灰剪影
+#                            placeholder = "cubism2_atlas"
+#
+# 也就是说：**「备好预渲染/泵」必须发生在「取 source」之前**，顺序颠倒
+# 就再也无法挽回（SourceManager 按路径缓存，缓存里躺着的就是剪影对象）。
+#
+# 导出侧（video_workbench._start_export）本来就做了这一步：先
+# `LP.build_for_project`，再 `pm.configure/start`，最后才让
+# VideoExportWorker 里的 SourceManager 去 open 素材。于是导出正常。
+#
+# 而 `preview.*` 从来没有这一步 —— 它直接 `wb._sources.get(...)`，
+# 那是工作台启动时建的 SourceManager，里面的 PuppetSource 全是剪影。
+# 结果就是背景正常、人物纯灰：画面里"有东西"（alpha 覆盖约 15~30%），
+# **而且不报错**，所以看起来像"渲染成功但人物没画出来"。
+#
+# 现在把这段姿势收敛到 `l2d_begin / l2d_end / l2d_session` 三个函数：
+#   · 导出：_start_export -> l2d_begin（照旧，附带 UI 提示）
+#   · 预览：preview_vision.RenderSession -> l2d_session（新增）
+# 两边同一个真相，不会再各自漂。
+
+
+def l2d_begin(proj, fps=None, workers=1, animate=True, render_size=None):
+    """按「导出同款姿势」备好立绘渲染条件（主线程调用）。
+
+    三步，顺序不能变：
+        ① 定格预渲染（`l2d_prefetch.build_for_project`）—— 泵的兜底帧
+        ② 泵 configure + start（`l2d_pump`）—— 逐帧动画/口型
+        ③ 记录 render_size（泵按输出尺寸渲染，省 2~4 倍像素）
+
+    参数：
+        proj         工程 dict（只读，用于收集立绘状态）
+        fps          相位网格帧率，默认取 proj["fps"]
+        workers      并行线程数（决定 ring 容量），默认 1
+        animate      False = 显式定格（会把残留的 enabled 收回去）
+        render_size  (W, H) 或 None（None = 不改，导出由 worker 自己设）
+
+    返回证书 dict（供调用方提示/回包用）：
+        animate   本次是否真的逐帧渲染（泵起着 = True）
+        owned     泵是不是**本次调用起的**（True 才轮到本次收尾去停它）
+        prefetch  预渲染可用的状态数
+        want      工程里立绘状态总数（>0 却没有 prefetch = 渲染器没就绪）
+        pump      start() 的原样返回
+        reason    失败原因（成功为 ""）
+    """
+    cert = {"animate": False, "owned": False, "prefetch": 0, "want": 0,
+            "pump": False, "reason": "", "render_size": render_size}
+    # ---- ① 定格预渲染 ----
+    # 必须在主线程：QWebEngine/渲染器不能跨线程（见 l2d_prefetch 模块注释）。
+    # 这里**不因失败而中断** —— 拿不到定格图还有剪影兜底，绝不阻断调用方。
+    try:
+        import l2d_prefetch as LP
+        cert["want"] = len(LP.L2DPrefetch.collect_states(proj or {}))
+        cert["prefetch"] = int(LP.build_for_project(proj or {}) or 0)
+    except Exception:
+        pass
+    # ---- ② 泵 ----
+    if animate:
+        try:
+            import l2d_pump as LPM
+            pm = LPM.pump()
+            # ★ 归属判定：泵是全局单例。若它**已经在跑**（导出正在进行），
+            # 这次调用只借用、绝不能 configure/stop —— 否则一次
+            # preview.frame 就会把正在导出的片子打成定格废片。
+            if bool(getattr(pm, "_active", False)):
+                cert["pump"] = True
+                cert["animate"] = True
+                cert["owned"] = False
+                return cert
+            eff_fps = (float(fps) if fps
+                       else float((proj or {}).get("fps") or 30.0))
+            pm.configure(True, eff_fps, normalize_workers(workers))
+            if render_size:
+                with contextlib.suppress(Exception):
+                    pm.set_render_size(int(render_size[0]),
+                                       int(render_size[1]))
+            cert["pump"] = bool(pm.start())
+            cert["animate"] = cert["pump"]
+            cert["owned"] = cert["pump"]
+            if not cert["pump"]:
+                cert["reason"] = pm.reason() or "泵启动失败"
+                # start 失败要把全局 enabled 收回去：否则 PuppetSource 以为
+                # 动画在跑，逐帧 request 全部撞超时（每帧白等 REQUEST_TIMEOUT）
+                with contextlib.suppress(Exception):
+                    pm.configure(False)
+        except Exception as e:
+            cert["reason"] = "泵异常: %s" % str(e)[:120]
+            with contextlib.suppress(Exception):
+                import l2d_pump as LPM
+                LPM.pump().configure(False)
+    else:
+        # 显式定格：**不能依赖全局残留状态**（见 _start_export 里的长注释：
+        # 否则「这次有没有立绘」取决于上一次谁把它设成了什么）。
+        with contextlib.suppress(Exception):
+            import l2d_pump as LPM
+            LPM.pump().configure(False)
+    return cert
+
+
+def l2d_end(cert=None):
+    """收尾：只停**自己起的**泵，别人的泵一概不碰。
+
+    导出走 `_export_done` 自己收（它要拿 stats 报健康度），预览走这里。
+    """
+    cert = cert or {}
+    out = {"stopped": False, "stats": {}}
+    if not cert.get("owned"):
+        return out                    # 借用别人的泵：不动它
+    with contextlib.suppress(Exception):
+        import l2d_pump as LPM
+        pm = LPM.pump()
+        out["stats"] = dict(getattr(pm, "stats", {}) or {})
+        pm.stop()
+        pm.configure(False)
+        out["stopped"] = True
+    return out
+
+
+@contextlib.contextmanager
+def l2d_session(proj, fps=None, workers=1, animate=True, render_size=None):
+    """预览用的一次性会话：备好条件 + 一个干净的 SourceManager。
+
+    yield dict:
+        cert    l2d_begin 的证书（判断本次是 animated 还是 static）
+        sm      **新的** SourceManager —— 必须新开，不能用 wb._sources：
+                后者的 PuppetSource 是在"没有泵、没有预渲染"的时候构造的，
+                已经固化成剪影对象了（见上方长注释）
+        animate bool
+    """
+    cert = l2d_begin(proj, fps=fps, workers=workers, animate=animate,
+                     render_size=render_size)
+    sm = SourceManager()
+    try:
+        yield {"cert": cert, "sm": sm, "animate": bool(cert.get("animate"))}
+    finally:
+        # close_all 会连带清 _PASTE_CACHE / _FX_CACHE（见 SourceManager
+        # 的注释：id 复用会让贴层缓存串帧）
+        with contextlib.suppress(Exception):
+            sm.close_all()
+        with contextlib.suppress(Exception):
+            l2d_end(cert)
 
 
 # ---------------- 混音 ----------------
