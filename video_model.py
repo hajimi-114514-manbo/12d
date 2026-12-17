@@ -290,6 +290,63 @@ def _layout_sample(clip, t):
             if b is None:
                 b = a
             out[ch] = a * (1.0 - _pe) + b * _pe
+        # ★ 2026-12-17 修：**scale 关键帧动画从来没生效过**。
+        #
+        # 上面那个 `chans` 是这么收集的：
+        #     v = kf.get(ch)
+        #     if isinstance(v, (int, float)):  chans.add(ch)
+        #
+        # 而 layout 关键帧里的 `scale` 是 **dict**（{"x":1.2,"y":1.2}），
+        # 于是 `isinstance(dict, (int,float))` 为假 -> scale 永远进不了
+        # chans -> 永远不插值 -> `layout_at` 最后用静态 layout 的 scale。
+        #
+        # 实测（kfs 里写 scale 1.0 / 1.2 / 1.5）：
+        #     t=0.0 -> scale=1.0
+        #     t=0.5 -> scale=1.0     <- 应该是 1.2
+        #     t=1.0 -> scale=1.0     <- 应该是 1.5
+        #
+        # 这跟 `layout_at_abs` docstring 里记的那次是同一类问题
+        # （"大小/位置/旋转的关键帧动画在成片里完全不生效"）——
+        # 当时修了调用点没传 t，但 scale 因为类型判断被静默跳过，
+        # 至今没生效。**缩放动画是运镜之外最常用的动效**，这条必须修。
+        #
+        # 处理方式：scale 单独走一遍。
+        #
+        # ⚠ 两个必须注意的点：
+        #
+        # **① 不能复用 `_val_at`** —— 它只返回 `isinstance(v,(int,float))`
+        # 的值，dict 会被过滤成 None（这正是原 bug 的根源）。
+        # 所以这里自己向前回溯，专门取 scale。
+        #
+        # **② 返回的 scale 必须是 float，不是 dict**。
+        # 渲染侧（video_export.paste_layer）是这么用的：
+        #     x, y, sc, rot = lay["x"], lay["y"], lay["scale"], lay["rot"]
+        #     s = s0 * sc                      # <- sc 必须是数
+        # 我第一版返回 {"x":..,"y":..} 让 9 个测试崩在
+        # `TypeError: unsupported operand type(s) for *: 'float' and 'dict'`。
+        #
+        # 关键帧里 scale 可以写成 dict（{"x":1.2,"y":1.2}）或单值（1.2），
+        # 但**采样结果**必须摊平成单值。取 x（等比缩放时 x==y）。
+        def _scale_at(i):
+            for j in range(min(i, len(kfs) - 1), -1, -1):
+                v = kfs[j].get("scale")
+                if isinstance(v, dict):
+                    try:
+                        return float(v.get("x", 1.0))
+                    except (TypeError, ValueError):
+                        return 1.0
+                if isinstance(v, (int, float)):
+                    return float(v)
+            return None
+
+        _sa = _scale_at(idx)
+        _sb = _scale_at(nxt)
+        if _sa is not None or _sb is not None:
+            if _sa is None:
+                _sa = _sb
+            if _sb is None:
+                _sb = _sa
+            out["scale"] = _sa * (1.0 - _pe) + _sb * _pe
         return out or None
     except Exception:
         return None

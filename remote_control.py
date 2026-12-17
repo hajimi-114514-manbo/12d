@@ -5161,6 +5161,230 @@ def _cmd_assets_check(wb, args):
 # 暴露成命令——运镜写 effects、光效写 effects、投影建贴图轨、批处理改工程。
 
 
+def _cmd_layout_inspect(wb, args):
+    """查某个 clip 的布局关键帧密度（判断是否值得稀疏化）。
+
+    ## 为什么需要
+
+    用户报「500ms 密轨导致改一段要重算整段」。稀疏化之前得先知道
+    **到底有多密、能不能压** —— 这个命令就是用量化数据回答它。
+
+        clip_id   指定 clip；不给则统计整个工程
+
+    返回每一项：
+        clip_id / track / frames / times_span_ms / intervals[]
+        uniform        是否等间隔
+        max_same_value  最长连续同值（说明这段其实没动画）
+    """
+    import video_model as V
+    import layout_simplify as LS
+
+    cid = str(args.get("clip_id") or "").strip()
+    proj = getattr(wb, "proj", None)
+    if not isinstance(proj, dict):
+        return False, "没有打开的工程", None
+
+    rows = []
+    for tr in V._tracks_of(proj, getattr(wb, "_cur_aid", None)):
+        for c in (tr.get("clips") or []):
+            if cid and str(c.get("id")) != cid:
+                continue
+            lay = c.get("layout") or {}
+            kfs = lay.get("keyframes")
+            if not isinstance(kfs, list) or len(kfs) < 2:
+                continue
+            t = LS.times_of(kfs)
+            gaps = [round(t[i + 1] - t[i], 1) for i in range(len(t) - 1)]
+            uniq = sorted(set(g for g in gaps if g > 0))
+            # 最长连续同值（对 x 通道）
+            max_same = 0
+            cur_same = 1
+            prev = LS._val(kfs[0], "x", 0.0)
+            for k in kfs[1:]:
+                v = LS._val(k, "x", 0.0)
+                if abs(v - prev) < 1e-9:
+                    cur_same += 1
+                    max_same = max(max_same, cur_same)
+                else:
+                    cur_same = 1
+                prev = v
+            rows.append({
+                "clip_id": str(c.get("id")),
+                "track": str(tr.get("name") or ""),
+                "frames": len(kfs),
+                "span_ms": round(t[-1], 1),
+                "intervals": uniq[:8],
+                "uniform": len(uniq) <= 1,
+                "max_same_x": max_same,
+            })
+
+    if not rows:
+        return False, ("没有带布局关键帧的片段%s"
+                       % ("（clip_id=%s）" % cid if cid else "")), None
+
+    rows.sort(key=lambda r: -r["frames"])
+    tot_frames = sum(r["frames"] for r in rows)
+    _m = "共 %d 个片段、%d 帧布局关键帧" % (len(rows), tot_frames)
+    if cid:
+        r0 = rows[0]
+        _m = ("%s：%d 帧，间隔 %r，%s；最长连续同值 %d 帧"
+              % (r0["track"], r0["frames"], r0["intervals"],
+                 "等间隔" if r0["uniform"] else "不等间隔",
+                 r0["max_same_x"]))
+    return True, _m, {"clips": rows, "count": len(rows),
+                      "total_frames": tot_frames}
+
+
+def _cmd_layout_simplify(wb, args):
+    """稀疏化布局关键帧（删掉落在直线上的中间帧）。
+
+    ## 解决什么
+
+    用户报：
+
+    > 布局键帧是 500ms 密轨，改一段就得重算整段。只改其中六个点会让
+    > 曲线变成锯齿状（未改的帧还留着旧的爬升值），所以只能整段重算。
+
+    根因是这些密轨里**大部分帧是多余的** —— 它们落在前后两帧的连线上，
+    采样时算出来的值和"没有这一帧"完全一样。
+
+    本命令把它们删掉，**采样值逐点不变**（内部用 `verify_equivalent`
+    在整段上均匀取 64 个点双向比对，差异必须 <= tol）。
+
+    删完之后 Agent 只需改几个真正的拐点，不用整段重算。
+
+    ## 参数
+
+        clip_id    指定 clip；不给则处理整幕所有带关键帧的 clip
+        tol        共线容差（默认 1e-4，约 1080p 下 0.1 像素）
+        dry_run    默认 **true**（只报告不写）；显式 false 才真改
+        samples    等价验证采样点数（默认 64）
+        verify     默认 true；关掉会快一些但失去自证
+
+    ## 返回
+
+        clips[]    每个 clip 的 {clip_id, before, after, removed,
+                                merged, note, equivalent, max_diff}
+        summary    一句话
+        changed    是否真的改动了工程
+
+    ## 安全边界
+
+    · **不改首末帧**（入口/出口状态有语义）
+    · **不动有 ease 的段两端**（删了曲线就变了）
+    · 每个 clip 改完后立刻自证等价；**不等价的回滚**
+    """
+    import video_model as V
+    import layout_simplify as LS
+
+    proj = getattr(wb, "proj", None)
+    if not isinstance(proj, dict):
+        return False, "没有打开的工程", None
+
+    cid = str(args.get("clip_id") or "").strip()
+    try:
+        tol = float(args.get("tol") if args.get("tol") is not None
+                    else LS.DEFAULT_TOL)
+    except (TypeError, ValueError):
+        return False, "tol 必须是数字", None
+    if not (0.0 < tol < 0.1):
+        return False, "tol 应在 (0, 0.1) 之间（收到 %r）" % (tol,), None
+    dry = args.get("dry_run")
+    dry = True if dry is None else bool(dry)
+    try:
+        samples = int(args.get("samples") if args.get("samples") is not None
+                      else 64)
+    except (TypeError, ValueError):
+        samples = 64
+    samples = max(8, min(256, samples))
+    do_verify = args.get("verify")
+    do_verify = True if do_verify is None else bool(do_verify)
+
+    aid = getattr(wb, "_cur_aid", None)
+    out = []
+    before_total = after_total = 0
+    changed = False
+
+    for tr in V._tracks_of(proj, aid):
+        for c in (tr.get("clips") or []):
+            if cid and str(c.get("id")) != cid:
+                continue
+            lay = c.get("layout")
+            if not isinstance(lay, dict):
+                continue
+            kfs = lay.get("keyframes")
+            if not isinstance(kfs, list) or len(kfs) < 3:
+                continue
+            new, info = LS.simplify_keyframes(kfs, tol=tol)
+            item = {
+                "clip_id": str(c.get("id")),
+                "track": str(tr.get("name") or ""),
+                "before": len(kfs),
+                "after": len(new),
+                "removed": info.get("removed", 0),
+                "merged": info.get("merged", 0),
+                "note": info.get("note", ""),
+                "equivalent": None,
+                "max_diff": None,
+            }
+            before_total += len(kfs)
+            if info.get("removed", 0) <= 0:
+                item["equivalent"] = True
+                out.append(item)
+                after_total += len(kfs)
+                continue
+            if do_verify:
+                eq, rep = LS.verify_equivalent(kfs, new,
+                                               samples=samples)
+                item["equivalent"] = bool(eq)
+                item["max_diff"] = rep.get("max_diff")
+                if not eq:
+                    # ★ 不等价 -> **不写**。宁可不压，也不能改画面。
+                    item["after"] = len(kfs)
+                    item["removed"] = 0
+                    item["note"] = ("★ 等价验证失败，已放弃压缩：%s"
+                                    % (rep.get("error") or rep.get("max_diff")))
+                    after_total += len(kfs)
+                    out.append(item)
+                    continue
+            else:
+                item["equivalent"] = None
+            after_total += len(new)
+            if not dry:
+                lay["keyframes"] = new
+                changed = True
+            out.append(item)
+
+    if not out:
+        return False, ("没有可处理的片段%s（需要 >= 3 帧布局关键帧）"
+                       % ("（clip_id=%s）" % cid if cid else "")), None
+
+    if changed:
+        with contextlib.suppress(Exception):
+            wb.push_history()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+        with contextlib.suppress(Exception):
+            wb.timeline.refresh()
+
+    saved = before_total - after_total
+    bad = [x for x in out if x.get("equivalent") is False]
+    _m = ("%s：%d 个片段，%d -> %d 帧（省 %d）"
+          % ("预演" if dry else "已稀疏化", len(out),
+             before_total, after_total, saved))
+    if bad:
+        _m += "；%d 个等价失败已跳过" % len(bad)
+    return True, _m, {
+        "clips": out,
+        "count": len(out),
+        "frames_before": before_total,
+        "frames_after": after_total,
+        "saved": saved,
+        "dry_run": dry,
+        "changed": changed,
+        "equivalent_failed": len(bad),
+    }
+
 def _cmd_camera_move(wb, args):
     """一次性描述一次运镜运动：从 A 到 B，可同时平移+缩放，带缓动。
 
@@ -7637,6 +7861,8 @@ _HANDLERS = {
     # ---- v3.6.2：运镜 / 光效 / 投影 / 批量操作 ----
     "camera.apply": _cmd_camera_apply,
     "camera.move": _cmd_camera_move,
+    "layout.inspect": _cmd_layout_inspect,
+    "layout.simplify": _cmd_layout_simplify,
     "light.apply": _cmd_light_apply,
     "light.list": _cmd_light_list,
     "shadow.add": _cmd_shadow_add,
