@@ -1366,6 +1366,11 @@ _CAM_PARSE_CACHE = {}
 
 # 立绘层在引擎里的 target 前缀（fig-center / fig-left / fig-right）
 _CAM_FIG_TARGETS = ("fig-center", "fig-left", "fig-right")
+# ★ 2026-12-17：背景/整个舞台的 target。
+# 引擎里 bg-main 表示「背景层（含整个舞台构图）」。
+# 原来 `_camera_effects` 只收 fig-*，bg-main 在数据层就被丢掉，
+# 导致背景运镜这个能力根本不存在（不是"渲染没做"，是"数据没进来"）。
+_CAM_BG_TARGETS = ("bg-main",)
 # 逻辑舞台尺寸（position 的量纲基准）
 _CAM_STAGE_W, _CAM_STAGE_H = 1280.0, 720.0
 
@@ -1404,19 +1409,30 @@ def _parse_camera_cmd(cmd):
 
 
 def _camera_effects(proj, aid):
-    """该幕所有立绘层运镜指令 [(t, target, kfs)]，按 t 升序（只留 fig-* target）。
+    """该幕所有运镜指令 [(t, target, kfs)]，按 t 升序。
 
-    只收立绘层：背景层（bg-main）本轮不做，免得改动既有 bg 合成路径。
+    ## ★ 2026-12-17：现在**也收背景层**（bg-main）
 
-    v3.8.12（2026-12-05 用户指出）：**target 必须一起带出来**。
-    原来只 `if target not in _CAM_FIG_TARGETS: continue` 判一下就把 target
-    丢了，下游 `camera_at()` 拿不到「这条运镜是给哪个槽位的」，于是
-    合成时只能 `if is_fig and _cam:` —— **所有立绘轨共用同一个运镜**。
+    原来这里写着「只收立绘层：背景层（bg-main）本轮不做」，于是
+    `camera.apply {"target":"bg-main"}` 虽然写进了 `proj["effects"]`，
+    在这一步就被 `if target not in _CAM_FIG_TARGETS: continue` 丢掉 ——
+    导出的 `camera_at(slot="bg-main")` 永远返回 None，
+    连背景运镜这条能力**在数据层就不存在**。
 
-    实测后果（projects\\3话）：t=253.8 同时有
-        -target=fig-left   和   -target=fig-right
-    两条原本该分别作用在左/右两个立绘上，实际却是两个都吃到「两条叠加」
-    的合成状态 —— 既错位又放大，正是「立绘爆缩糊在中央」的形态之一。
+    用户报「实时预览的背景没有在运镜下放大」就是这个。影响面比
+    看起来大：`camera.move` 的 target 默认 `both`，组合模板
+    「推向人物」要让背景后退（1.10 -> 0.96），「摇臂上升」「斜向推近」
+    都含 stage 部分 —— 背景不动的话这些镜头全废。
+
+    ## v3.8.12 的历史（target 必须带出来）
+
+    原来只 `if target not in _CAM_FIG_TARGETS: continue` 判一下就把
+    target 丢了，下游 `camera_at()` 拿不到「这条运镜是给哪个槽位的」，
+    于是合成时只能 `if is_fig and _cam:` —— 所有立绘轨共用同一个运镜。
+
+    实测后果（projects\\3话）：t=253.8 同时有 `-target=fig-left` 和
+    `-target=fig-right`，两条本该分别作用在左/右立绘上，实际两个都吃到
+    「两条叠加」的合成状态 —— 既错位又放大。
     """
     out = []
     try:
@@ -1428,7 +1444,9 @@ def _camera_effects(proj, aid):
         parsed = _parse_camera_cmd(ef.get("cmd"))
         if not parsed: continue
         target, kfs = parsed
-        if target not in _CAM_FIG_TARGETS: continue
+        # ★ 接受立绘槽位 **和** 背景槽位（bg-main）
+        if target not in _CAM_FIG_TARGETS and target not in _CAM_BG_TARGETS:
+            continue
         try:
             et = float(ef.get("t"))
         except Exception:
@@ -1473,6 +1491,33 @@ def _fig_slot_of_track(tr, lay=None):
     return "fig-center"
 
 
+def _bg_cam_of(proj, t, aid):
+    """t 时刻作用于**背景**（bg-main）的运镜；没有则 None。
+
+    ## 为什么单独一个函数
+
+    `camera_at(proj, t, aid, slot="bg-main")` 本身就能取 —— 只是调用方
+    从没传过 `slot="bg-main"`（两条合成路径都只处理 `fig-*`）。
+
+    ## 为什么不能复用 `_cam_any`
+
+    `_cam_any = camera_at(proj, t, aid)` 不带 slot，语义是「取最后一条
+    **fig-星号** 运镜」（见 `camera_at` docstring）。所以「只有 bg-main
+    没有 fig-*」时它是 `None` —— 用它做短路会漏掉纯背景运镜。
+
+    ## 与立绘运镜的区别
+
+    立绘按槽位取（fig-center / fig-left / fig-right），一条运镜只作用
+    一个槽位；背景只有一个槽位（bg-main），直接取它。
+    `camera.move {"target":"both"}` 会同时写 bg-main 和 fig-*，
+    这里照常按 bg-main 取即可。
+    """
+    try:
+        return camera_at(proj, t, aid, slot="bg-main")
+    except Exception:
+        return None
+
+
 def camera_at(proj, t, aid=None, slot=None):
     """t 时刻**某个立绘槽位**生效的运镜状态；没有则 None。
 
@@ -1512,10 +1557,33 @@ def camera_at(proj, t, aid=None, slot=None):
 
 
 def _camera_cache_key(proj, aid):
-    """运镜列表指纹：同一工程逐帧复用，避免每帧重扫 effects。"""
+    """运镜列表指纹：同一工程逐帧复用，避免每帧重扫 effects。
+
+    ## ★ 2026-12-17 修：原来只用 `len(eff)` 做键，会命中过期缓存
+
+    原实现：
+
+        return (id(proj), id(aid), len(eff))
+
+    `len(eff)` 只反映**条目数**。于是：
+
+        camera.move(target="both") -> 追加 2 条 effects
+        但缓存里可能还存着「只有 1 条」时的解析结果
+        -> bg-main 那条永远解析不到
+
+    实测：`effects` 里明明有 `-target=bg-main`，
+    `_camera_list_for` 只返回 `fig-center` 一条，`camera_at(slot="bg-main")`
+    永远 None。
+
+    修法：把每条 effect 的 `(t, cmd)` 一起算进键。运镜条目通常个位数，
+    拼起来很便宜；而它比 len 精确得多 —— 条目数相同但内容不同也算 miss。
+    """
     try:
         eff = proj.get("effects") or []
-        return (id(proj), id(aid), len(eff))
+        sig = tuple((round(float(ef.get("t") or 0.0), 4),
+                     str(ef.get("cmd") or "")[:200])
+                    for ef in eff if isinstance(ef, dict))
+        return (id(proj), id(aid), sig)
     except Exception:
         return None
 
@@ -1542,7 +1610,72 @@ def _camera_list_for(proj, aid):
     return v
 
 
-def _camera_lift(cam, lay, W, H):
+def _focus_state_at(proj, t, aid=None):
+    """t 时刻的聚焦状态 {"focus", "aperture"}；没有聚焦指令返回 None。
+
+    ## 为什么聚焦是独立指令，不塞进运镜
+
+        运镜   setTempAnimation:[...] -target=bg-main
+        聚焦   setFocus:{"focus":..,"aperture":..} -target=stage
+
+    运镜有 5 个通道，其中 `blur` 在 `_camera_lift` 里明确写着「不在此处理」
+    （模糊不在 layout 语义里）。把聚焦混进运镜，「运镜的 blur 到底生效
+    没有」就永远说不清。分开之后两边语义各自明确。
+
+    ## 语义
+
+    取 t 之前**最后一条**聚焦指令（新指令覆盖旧状态）。
+    带 `duration` 时按 `ease` 从上一状态过渡 —— 这就是**跟焦**
+    （焦点从 A 移到 B）。
+
+    ## 零开销
+
+    工程里没有 setFocus 指令时直接返回 None，调用方完全不查询。
+    """
+    try:
+        import focus as F
+    except Exception:
+        return None
+    try:
+        eff = proj.get("effects") or []
+    except Exception:
+        return None
+    picked = None
+    prev = None
+    for ef in eff:
+        if not isinstance(ef, dict):
+            continue
+        pr = F.parse_cmd(ef.get("cmd"))
+        if not pr:
+            continue
+        try:
+            et = float(ef.get("t") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if et > t + 1e-6:
+            if picked is not None:
+                break
+            continue
+        if picked is not None:
+            prev = picked[1]
+        picked = (et, pr)
+    if picked is None:
+        return None
+    et, pr = picked
+    dur = int(pr.get("duration") or 0)
+    if dur > 0 and prev is not None:
+        ms = max(0.0, (t - et) * 1000.0)
+        st = F.sample_at([
+            {"t": 0, "focus": prev["focus"], "aperture": prev["aperture"]},
+            {"t": dur, "focus": pr["focus"], "aperture": pr["aperture"],
+             "ease": pr.get("ease")},
+        ], ms)
+        if st:
+            return st
+    return {"focus": pr["focus"], "aperture": pr["aperture"]}
+
+
+def _camera_lift(cam, lay, W, H, depth=None):
     """把运镜状态**叠加**进 layout dict（返回新 dict，不改原对象）。
 
     · scale  ：与 layout.scale 相乘（运镜是相对当前构图的推进/拉远）
@@ -1551,9 +1684,34 @@ def _camera_lift(cam, lay, W, H):
     · rotation：与 layout.rot 相加（运镜在现有倾斜上再转）
     · alpha  ：写进 layout["opacity"]（_paste_rgba 的 alpha 通道会乘它）
     · blur   ：不在此处理（模糊不在 layout 语义里；保持原样不动）
+
+    ## ★ 2026-12-17：`depth` 参数 = 3D 视差
+
+    用户要求「给不同轨道添加 3d 效果属性（以远近程度确定在镜头下
+    缩放的大小和移动的距离）」。
+
+    `depth=None`（轨道没设深度）时系数恒为 1.0，**逐像素等于原行为**
+    —— 老工程、老导出结果一个字节都不变。这是硬要求：本项目里
+    「改了但老工程输出变了」比「功能没做完」严重得多。
+
+    `depth` 给 0~1 时按 `focus.parallax_factor()` 缩放：
+
+        depth=0.0（最远） 位移 ×0.35  缩放增量 ×0.55
+        depth=1.0（最近） 位移 ×1.25  缩放增量 ×1.15
+
+    推轨时背景慢、前景快 —— 纵深感就来自这个差。
     """
     if not cam:
         return lay
+    # ★ 视差系数（depth=None -> 1.0，等价于不启用）
+    _pf_pos, _pf_scale = 1.0, 1.0
+    if depth is not None:
+        try:
+            import focus as _FOC
+            _pf_pos = _FOC.parallax_factor(depth, "position")
+            _pf_scale = _FOC.parallax_factor(depth, "scale")
+        except Exception:
+            _pf_pos, _pf_scale = 1.0, 1.0
     out = dict(lay)
     sc = cam.get("scale") or {}
     sx = _fx_num(sc.get("x"), 1.0)
@@ -1563,16 +1721,21 @@ def _camera_lift(cam, lay, W, H):
         # 出现「只能选一个」的失真（引擎能分开，导出这条路径是标量）。
         base = _fx_num(lay.get("scale"), 1.0)
         if abs(sx - sy) < 1e-6:
-            out["scale"] = base * sx
+            _s = sx
         else:
-            out["scale"] = base * math.sqrt(max(1e-6, abs(sx * sy)))
+            _s = math.sqrt(max(1e-6, abs(sx * sy)))
+        # ★ 视差：缩放**增量**按深度缩放（近处推得多、远处推得少）
+        if _pf_scale != 1.0:
+            _s = 1.0 + (_s - 1.0) * _pf_scale
+        out["scale"] = base * _s
     po = cam.get("position") or {}
     px = _fx_num(po.get("x"), 0.0)
     py = _fx_num(po.get("y"), 0.0)
     if px or py:
         # 逻辑像素 -> 画布像素（W/H 随导出分辨率变，必须等比换算）
-        dx = px * (W / _CAM_STAGE_W)
-        dy = py * (H / _CAM_STAGE_H)
+        # ★ 视差：位移按深度缩放
+        dx = px * (W / _CAM_STAGE_W) * _pf_pos
+        dy = py * (H / _CAM_STAGE_H) * _pf_pos
         out["x"] = _fx_num(lay.get("x"), 0.5) + (dx / float(W) if W else 0.0)
         out["y"] = _fx_num(lay.get("y"), 0.5) + (dy / float(H) if H else 0.0)
     rot = _fx_num(cam.get("rotation"), 0.0)
@@ -2259,6 +2422,27 @@ def _paste_prep(img, lay, W, H):
             sub_a = cv2.multiply(sub_a, _fa, dtype=cv2.CV_8U)
             # 有 alpha 乘数就不能走「直接拷贝」快路径
             opaque = bool(sub_a.min() == 255)
+    # ★ 2026-12-17：镜头聚焦（景深）—— 本层离焦时模糊。
+    #
+    # 与 `paste_layer` 里那段完全同语义（同一套核计算、掩码同步柔化），
+    # 只是这里数据已经是裁剪后的 RGB+A（4 通道已拆开）。
+    #
+    # `focus_blur` 由 `compose_frame` 按「轨道深度 vs 焦点」算好放进
+    # layout；没有聚焦指令 / 轨道没设深度时它不存在 -> 零开销，
+    # 老工程逐像素不变。
+    _fb = lay.get("focus_blur")
+    if _fb is not None:
+        try:
+            _fb = float(_fb)
+        except (TypeError, ValueError):
+            _fb = 0.0
+        if _fb > 0.05:
+            k = int(round(_fb * 2)) | 1
+            k = max(3, min(121, k))
+            sub_rgb = cv2.GaussianBlur(sub_rgb, (k, k), 0)
+            # 模糊让边缘渗进透明区，掩码同步柔化避免硬接缝
+            sub_a = cv2.GaussianBlur(sub_a, (k, k), 0)
+            opaque = False
     return sub_rgb, sub_a, dx0, dy0, dx1, dy1, opaque
 
 
@@ -3408,6 +3592,26 @@ def paste_layer(canvas, img, lay):
     rgb = _resize_cached(rgb, nw, nh, interp)
     alpha = _resize_cached(alpha, nw, nh, interp) \
         if alpha is not None else None
+    # ★ 2026-12-17：镜头聚焦（景深）—— 本层离焦时做高斯模糊。
+    #
+    # 复用 paste_layer 已有的模糊语义（与 `_paste_prep` 里那套一致：
+    # 半径 -> 奇数核，且掩码同步柔化避免硬边）。
+    #
+    # `focus_blur` 由 compose_frame 按「轨道深度 vs 焦点」算好后放进
+    # layout；没有聚焦指令 / 轨道没设深度时它不存在 -> 零开销。
+    _fb = lay.get("focus_blur")
+    if _fb is not None:
+        try:
+            _fb = float(_fb)
+        except (TypeError, ValueError):
+            _fb = 0.0
+        if _fb > 0.05:
+            k = int(round(_fb * 2)) | 1
+            k = max(3, min(121, k))
+            rgb = cv2.GaussianBlur(rgb, (k, k), 0)
+            if alpha is not None:
+                # 模糊会让边缘渗进透明区，掩码同步柔化，避免硬接缝
+                alpha = cv2.GaussianBlur(alpha, (k, k), 0)
     ox, oy, rw, rh = layer_rect(w, h, W, H, lay)
     if rot == 0.0:
         dx0, dy0 = max(0, ox), max(0, oy)
@@ -3757,6 +3961,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         # 在导出里仍然不可见（大多数工程走的就是这条）。
         # v3.8.12：同分层路径，**按槽位取运镜**（见下方分层分支的注释）。
         _cam_any0 = camera_at(proj, t, aid)
+        # ★ 2026-12-17：本帧聚焦状态（工程里没有 setFocus 时为 None，零开销）
+        _focus0 = _focus_state_at(proj, t, aid)
         for tr in V._tracks_of(proj, aid):      # 列表序 = 底→顶（后加的在上）
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
@@ -3848,6 +4054,13 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     if not V.alpha_enabled(clip) and _fol_a is not None:
                         _lay0["alpha"] = float(_fol_a)
             _is_fig0 = str(tr.get("name") or "").startswith("FIG")
+            # ★ 2026-12-17：本轨深度（None = 未设 -> 视差/聚焦都不参与，
+            # 老工程逐像素不变）
+            try:
+                import focus as _FOC0
+                _depth0 = _FOC0.depth_of(tr)
+            except Exception:
+                _depth0 = None
             if _is_fig0 and not placeholder_is_known_ok(clip):
                 # v3.8.3：无滤镜路径也要查占位卡（大多数工程走这条）
                 # v3.10.3：先查「这个 clip 已确认是真立绘」的缓存，
@@ -3861,7 +4074,27 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 _slot0 = _fig_slot_of_track(tr, _lay0)
                 _cam0 = camera_at(proj, t, aid, slot=_slot0)
                 if _cam0:
-                    _lay0 = _camera_lift(_cam0, _lay0, W, H)
+                    # ★ depth：3D 视差（未设深度时不影响）
+                    _lay0 = _camera_lift(_cam0, _lay0, W, H,
+                                         depth=_depth0)
+            # ★ 2026-12-17：**背景也要套运镜**（bg-main）。
+            #
+            # 原来这段只有 `if _cam_any0 and _is_fig0`，非立绘轨（背景）
+            # 直接跳过。于是 `camera.apply {"target":"bg-main"}` 虽然写进
+            # 了 proj["effects"]，导出和预览都不画 —— 用户报的
+            # 「实时预览的背景没有在运镜下放大」就是这个。
+            #
+            # 影响面比看起来大：`camera.move` 的 target 默认是 `both`，
+            # 组合模板「推向人物」明确要让背景后退（1.10 -> 0.96），
+            # 「摇臂上升」「斜向推近」都含 stage 部分。背景不动=这些镜头半废。
+            #
+            # 注意 `_cam_any0` 是"有没有任何立绘运镜"的短路，不能用它 ——
+            # 只有 bg-main 而没有任何 fig-* 时它为 None。所以单独取。
+            elif not _is_fig0:
+                _cam_bg0 = _bg_cam_of(proj, t, aid)
+                if _cam_bg0:
+                    _lay0 = _camera_lift(_cam_bg0, _lay0, W, H,
+                                         depth=_depth0)
             # ★ v3.11.11：无滤镜路径也要处理不透明度
             #
             # 预览（fx=False）走这条，原来完全忽略 alpha ->
@@ -3872,6 +4105,23 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                 if _fa0 < 0.999:
                     _lay0 = dict(_lay0)
                     _lay0["alpha"] = _fa0
+            # ★ 2026-12-17：镜头聚焦 —— 按轨道深度算离焦模糊
+            #
+            # 用户要「给镜头弄一个聚焦的功能」。这里复用了 paste_layer
+            # 早就支持的 blur 参数（它还带掩码柔化，边缘不会出硬缝）。
+            #
+            # `_focus0` 为 None（工程里没有 setFocus）时零开销；
+            # 轨道没设 depth 时 blur_for 返回 0 —— 老工程逐像素不变。
+            if _focus0 is not None and _depth0 is not None:
+                try:
+                    import focus as _FOC
+                    _fb = _FOC.blur_for(_depth0, _focus0.get("focus", 0.0),
+                                        _focus0.get("aperture", 0.0))
+                    if _fb > 0.05:
+                        _lay0 = dict(_lay0)
+                        _lay0["focus_blur"] = _fb
+                except Exception:
+                    pass
             paste_layer(canvas, img, _lay0)
     else:
         # ---- v3.5.6 分层合成（滤镜按 target 作用层）----
@@ -3892,6 +4142,10 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
         # `_cam_any` 只是「本帧有没有任何立绘运镜」的快速短路（没有就完全
         # 不查槽位，零额外开销）。
         _cam_any = camera_at(proj, t, aid)
+        # ★ 2026-12-17：背景运镜（bg-main）。分层路径同样原来完全没做。
+        _cam_bg2 = _bg_cam_of(proj, t, aid)
+        # ★ 聚焦状态（与无滤镜路径同一口径，两条路径必须一致）
+        _focus2 = _focus_state_at(proj, t, aid)
         for tr in V._tracks_of(proj, aid):
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
@@ -3902,13 +4156,35 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             # 跟随语义见 `V.layout_with_follow` 的 docstring。
             lay, _fol_a2, _fol_info2 = V.layout_with_follow(tr, clip, t)
             is_fig = str(tr.get("name") or "").startswith("FIG")
+            # ★ 本轨深度（None = 未设 -> 视差/聚焦不参与）
+            try:
+                import focus as _FOC2
+                _depth2 = _FOC2.depth_of(tr)
+            except Exception:
+                _depth2 = None
             if is_fig and _cam_any:
                 # 本轨的槽位（按轨道名提示 / layout.x 推断）
                 _slot = _fig_slot_of_track(tr, lay)
                 _cam = camera_at(proj, t, aid, slot=_slot)
                 if _cam:
                     # 运镜叠加进 layout（不改原对象），后续仍走既有 _paste_rgba
-                    lay = _camera_lift(_cam, lay, W, H)
+                    lay = _camera_lift(_cam, lay, W, H, depth=_depth2)
+            elif (not is_fig) and _cam_bg2:
+                # ★ 2026-12-17：背景套 bg-main 运镜（与无滤镜路径同口径）。
+                # 两条路径必须一致，否则「预览有/导出没有」这类问题会重演。
+                lay = _camera_lift(_cam_bg2, lay, W, H, depth=_depth2)
+            # ★ 镜头聚焦：本层离焦时记下模糊半径，交给 _paste_prep
+            if _focus2 is not None and _depth2 is not None:
+                try:
+                    import focus as _FOC3
+                    _fb2 = _FOC3.blur_for(_depth2,
+                                          _focus2.get("focus", 0.0),
+                                          _focus2.get("aperture", 0.0))
+                    if _fb2 > 0.05:
+                        lay = dict(lay)
+                        lay["focus_blur"] = _fb2
+                except Exception:
+                    pass
             try:
                 # v3.8.2：**整段持取帧锁**（见 _FRAME_STATE_LOCK 的说明）。
                 # 分层路径与无滤镜路径是同一套取帧语义，竞态也一模一样。

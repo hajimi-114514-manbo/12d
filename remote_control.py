@@ -5161,6 +5161,275 @@ def _cmd_assets_check(wb, args):
 # 暴露成命令——运镜写 effects、光效写 effects、投影建贴图轨、批处理改工程。
 
 
+def _cmd_track_depth(wb, args):
+    """设置轨道的 3D 深度（远近），决定它在镜头运动下的位移/缩放强度和离焦模糊量。
+
+    ## 为什么需要
+
+    用户要求「给不同轨道添加 3d 效果属性（以远近程度确定在镜头下缩放的
+    大小和移动的距离）」。
+
+    深度 0.0 = 最远（背景底图），1.0 = 最近（最前立绘）。它同时影响两件事：
+
+        · 视差：镜头推拉/平移时，depth=0 位移只有 35%、depth=1 是 125%
+          -> 推轨时背景慢、前景快，才有"往里走"的纵深感
+        · 聚焦：离焦点越远模糊越多（配 focus.set 用）
+
+    ## 参数
+
+        tracks    {"BG": 0.0, "FIG-爱音": 0.9} 按轨道名批量设
+        track     单个轨道名（配 depth 用）
+        depth     0~1
+        auto      true = 按轨道顺序自动分层（BG=0.0，立绘 0.85 递减）
+        clear     true = 清掉所有轨道的 depth（回到无 3D 的老行为）
+
+    ## 兼容性
+
+    没设 depth 的轨道**完全不参与**视差与聚焦 —— 老工程、老导出结果
+    逐像素不变。这条是硬要求。
+    """
+    import video_model as V
+    proj = getattr(wb, "proj", None)
+    if not isinstance(proj, dict):
+        return False, "没有打开的工程", None
+    aid = getattr(wb, "_cur_aid", None)
+    tracks = [t for t in V._tracks_of(proj, aid) if isinstance(t, dict)]
+
+    if args.get("clear"):
+        n = 0
+        for t in tracks:
+            if "depth" in t:
+                t.pop("depth", None)
+                n += 1
+        with contextlib.suppress(Exception):
+            wb.push_history()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+        return True, "已清掉 %d 条轨道的深度（回到无 3D 行为）" % n, {
+            "cleared": n}
+
+    if args.get("auto"):
+        figs = [t for t in tracks if t.get("kind") == "video"
+                and not str(t.get("name") or "").upper().startswith("BG")]
+        out = {}
+        for t in tracks:
+            if t.get("kind") != "video":
+                continue
+            nm = str(t.get("name") or "")
+            if nm.upper().startswith("BG"):
+                d = 0.0
+            else:
+                try:
+                    idx = figs.index(t)
+                except ValueError:
+                    idx = 0
+                d = round(0.85 - (0.30 / max(1, len(figs) - 1)) * idx, 3) \
+                    if len(figs) > 1 else 0.85
+            t["depth"] = d
+            out[nm] = d
+        with contextlib.suppress(Exception):
+            wb.push_history()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+        return True, ("已自动分层 %d 条轨道" % len(out)), {"depths": out}
+
+    want = args.get("tracks")
+    single = args.get("track")
+    if isinstance(want, dict) and want:
+        applied = {}
+        miss = []
+        for t in tracks:
+            nm = str(t.get("name") or "")
+            tid = str(t.get("id") or "")
+            for key in (nm, tid):
+                if key in want:
+                    try:
+                        d = max(0.0, min(1.0, float(want[key])))
+                    except (TypeError, ValueError):
+                        continue
+                    t["depth"] = round(d, 4)
+                    applied[nm or tid] = t["depth"]
+                    break
+        for k in want:
+            if k not in applied:
+                miss.append(k)
+        if not applied:
+            return False, ("没有匹配到轨道：%r\n现有轨道：%r"
+                           % (list(want), [str(t.get("name")) for t in tracks])), None
+        with contextlib.suppress(Exception):
+            wb.push_history()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+        _m = "已设 %d 条轨道深度" % len(applied)
+        if miss:
+            _m += "；%d 个名字没匹配上：%r" % (len(miss), miss[:5])
+        return True, _m, {"depths": applied, "missed": miss}
+
+    if single and args.get("depth") is not None:
+        try:
+            d = max(0.0, min(1.0, float(args.get("depth"))))
+        except (TypeError, ValueError):
+            return False, "depth 必须是 0~1 的数字", None
+        hit = None
+        for t in tracks:
+            if str(t.get("name") or "") == str(single) or \
+                    str(t.get("id") or "") == str(single):
+                hit = t
+                break
+        if hit is None:
+            return False, ("找不到轨道 %r\n现有：%r"
+                           % (single,
+                              [str(t.get("name")) for t in tracks])), None
+        hit["depth"] = round(d, 4)
+        with contextlib.suppress(Exception):
+            wb.push_history()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+        return True, "已设 %s 的深度 = %r" % (single, hit["depth"]), {
+            "track": single, "depth": hit["depth"]}
+
+    # 只查询
+    rows = {}
+    for t in tracks:
+        if t.get("kind") == "video":
+            rows[str(t.get("name") or "")] = t.get("depth")
+    return True, ("轨道深度：%r" % (rows,)), {"depths": rows}
+
+
+def _cmd_focus_set(wb, args):
+    """镜头聚焦（景深）：选一层清晰，其余按离焦距离模糊。
+
+    ## 用户需求
+
+    > 目前不是有高斯模糊嘛，可以给镜头弄一个聚焦的功能
+
+    ## 原理
+
+        blur = aperture * |轨道depth - focus| * 12px
+
+    `focus` 是焦点所在深度（0~1），`aperture` 是光圈（0=全清晰）。
+    轨道得有 `depth` 才会参与 —— 用 `track.depth` 先设好。
+
+    ## 参数
+
+        focus      0~1，焦点深度
+        aperture   光圈（默认 1.0；0 = 全清晰，2 = 更浅的景深）
+        track      让这条轨清晰（给了就用它的 depth 当焦点）
+        t          生效时刻（秒），默认播放头
+        duration   过渡时长（毫秒）。给了就是**跟焦**：从上一个焦点平滑移过来
+        ease       过渡缓动
+        clear      true = 清掉所有聚焦指令
+
+    ## 示例
+
+        # 让爱音清晰、背景虚化
+        track.depth {"auto": true}
+        focus.set {"track": "FIG-爱音", "aperture": 1.2}
+
+        # 跟焦：1.5 秒内把焦点从背景移到前景
+        focus.set {"focus": 0.9, "aperture": 1.2, "duration": 1500,
+                   "ease": "easeInOut"}
+    """
+    import focus as F
+    proj = getattr(wb, "proj", None)
+    if not isinstance(proj, dict):
+        return False, "没有打开的工程", None
+    eff = proj.get("effects")
+    if not isinstance(eff, list):
+        eff = proj["effects"] = []
+
+    if args.get("clear"):
+        keep = [e for e in eff
+                if not F.parse_cmd((e or {}).get("cmd"))]
+        proj["effects"] = keep
+        with contextlib.suppress(Exception):
+            wb.push_history()
+        with contextlib.suppress(Exception):
+            wb._after_edit()
+        return True, "已清掉 %d 条聚焦指令" % (len(eff) - len(keep)), {
+            "removed": len(eff) - len(keep)}
+
+    t = args.get("t")
+    if t is None:
+        t = float(getattr(wb, "_t", 0.0) or 0.0)
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        return False, "t 必须是数字（秒）", None
+
+    track = str(args.get("track") or "").strip()
+    focus = args.get("focus")
+    aperture = args.get("aperture")
+    try:
+        ap = float(aperture) if aperture is not None else 1.0
+    except (TypeError, ValueError):
+        return False, "aperture 必须是数字", None
+    if ap < 0 or ap > 8:
+        return False, "aperture 应在 0~8（收到 %r）" % (ap,), None
+
+    # focus 没给但有 track -> 用轨道深度
+    if focus is None and track:
+        import video_model as V
+        for tr in V._tracks_of(proj, getattr(wb, "_cur_aid", None)):
+            if str(tr.get("name") or "") == track or \
+                    str(tr.get("id") or "") == track:
+                focus = F.depth_of(tr)
+                if focus is None:
+                    return False, ("轨道 %r 还没有设深度，先调 "
+                                   "track.depth" % track), None
+                break
+    if focus is None:
+        return False, "需要 focus（0~1）或 track（指定清晰的轨道）", None
+    try:
+        fo = max(0.0, min(1.0, float(focus)))
+    except (TypeError, ValueError):
+        return False, "focus 必须是 0~1 的数字", None
+
+    try:
+        dur = int(args.get("duration") if args.get("duration") is not None
+                  else 0)
+    except (TypeError, ValueError):
+        dur = 0
+    dur = max(0, min(60000, dur))
+    ease = args.get("ease")
+    if ease:
+        with contextlib.suppress(Exception):
+            import easing as EZ
+            if not EZ.is_valid(ease):
+                return False, ("ease %r 不认识，可用：%s"
+                               % (ease, ", ".join(sorted(EZ.EASES.keys())))), None
+            ease = EZ.norm(ease)
+
+    cmd = F.build_cmd(fo, ap, duration=dur, ease=ease)
+    eff.append({"t": round(t, 4), "cmd": cmd})
+    eff.sort(key=lambda e: float((e or {}).get("t") or 0.0))
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+    with contextlib.suppress(Exception):
+        wb.timeline.refresh()
+
+    # 自证：回报这一刻每条轨道的模糊量
+    import video_model as V
+    tracks = [tr for tr in V._tracks_of(proj, getattr(wb, "_cur_aid", None))
+              if tr.get("kind") == "video"]
+    blurs, info = F.focus_targets(tracks, fo, ap)
+    _m = ("已设聚焦：焦点 %.2f，光圈 %.2f%s"
+          % (fo, ap,
+             ("，%dms 过渡" % dur) if dur else ""))
+    if info.get("focused"):
+        _m += "；清晰层 %r" % (info["focused"][:3],)
+    if info.get("blurred"):
+        _m += "；虚化 %r" % (info["blurred"],)
+    return True, _m, {
+        "t": t, "focus": fo, "aperture": ap,
+        "duration": dur, "ease": ease or None,
+        "cmd": cmd,
+        "focused": info.get("focused"),
+        "blurred": info.get("blurred"),
+    }
+
 def _cmd_layout_inspect(wb, args):
     """查某个 clip 的布局关键帧密度（判断是否值得稀疏化）。
 
@@ -7863,6 +8132,8 @@ _HANDLERS = {
     "camera.move": _cmd_camera_move,
     "layout.inspect": _cmd_layout_inspect,
     "layout.simplify": _cmd_layout_simplify,
+    "track.depth": _cmd_track_depth,
+    "focus.set": _cmd_focus_set,
     "light.apply": _cmd_light_apply,
     "light.list": _cmd_light_list,
     "shadow.add": _cmd_shadow_add,
