@@ -35,13 +35,12 @@ def check(name, ok, detail=""):
 
 
 def clear_stack(ET):
-    """清空事务栈（测试之间隔离）。"""
-    while ET._STACK:
-        try:
-            ET.rollback(None)
-        except Exception:
-            ET._STACK.pop()
+    """清空事务栈（测试之间隔离）。
 
+    ★ P1-2 后：事务栈按工程分，`_STACK` 已不存在，改用
+    reset_for_tests() 清掉全部工程的栈（唯一可靠的清理入口）。
+    """
+    ET.reset_for_tests()
 
 def main():
     from PySide6.QtWidgets import QApplication, QWidget
@@ -106,8 +105,9 @@ def main():
           "%r" % ((dB or {}).get("current_owner"),))
     check("回报你的 owner", (dB or {}).get("your_owner") == "agent-B",
           "%r" % ((dB or {}).get("your_owner"),))
-    check("★ 栈深度没被 B 污染", len(ET._STACK) == 1,
-          "%d" % len(ET._STACK))
+    check("★ 栈深度没被 B 污染",
+          ET.status(wb)[2]["depth"] == 1,
+          "%d" % ET.status(wb)[2]["depth"])
 
     print()
     print("=" * 76)
@@ -115,13 +115,13 @@ def main():
     print("=" * 76)
     # 让 B 在 A 的事务期间改点东西（模拟真实场景）
     wb.proj["dialogue"] = [{"t": 0.0, "who": "x", "text": "A的"}]
-    ET.commit(wb)
+    ET.commit(wb, owner="agent-A")  # P1-1 后：A 的事务必须用 A 的 owner 提交
     okB2, msgB2, dB2 = ET.begin(wb, "B", owner="agent-B")
     print("  A commit 后 B begin -> ok=%r" % (okB2,))
     check("A 提交后 B 能开事务", okB2)
     wb.proj["dialogue"].append({"t": 1.0, "who": "y", "text": "B的"})
     n_before = len(wb.proj["dialogue"])
-    ET.rollback(wb)          # B 回滚
+    ET.rollback(wb, owner="agent-B")  # P1-1 后：B 的事务必须用 B 的 owner 回滚
     n_after = len(wb.proj.get("dialogue") or [])
     print("  B 回滚: dialogue %d -> %d" % (n_before, n_after))
     check("★ B 回滚只影响 B 自己", n_after == 1, "%d" % n_after)

@@ -55,8 +55,43 @@ _IDEMPOTENT = {}
 _IDEMPOTENT_MAX = 200
 _LOCK = threading.RLock()
 
-# 事务栈（每层一个快照）
-_STACK = []
+# 事务栈
+#
+# ★ 2026-12-18 修（r9 源码评审 P1-2）：**按工程分栈**。
+#
+# 旧实现是模块级全局 `_STACK = []`，所有工程共用一份。
+# 于是工程 A 的 begin 会压进 A 的栈，工程 B 的 begin 压进**同一个**栈。
+# 后果（评审实测指出）：
+#     · A 的 commit 看栈顶已是 B -> 无法提交
+#     · B 的 rollback(to_depth=0) 把 A 的层一起回滚
+#     · status() 返回的是全局深度，不是本工程的深度
+#
+# 现在以规范化工程身份为键：
+#     _TXN_STACKS = { project_id: [layer, ...], ... }
+#
+# begin/commit/rollback/status 只操作**当前工程**那一份。
+# `reset_for_tests()` 清掉全部（测试隔离）。
+_TXN_STACKS = {}
+
+
+def _stack_for(wb):
+    """取（并惰性创建）当前工程的事务栈。调用方需持 `_LOCK`。"""
+    pid = project_id(wb)
+    st = _TXN_STACKS.get(pid)
+    if st is None:
+        st = []
+        _TXN_STACKS[pid] = st
+    return st
+
+
+def _stack_of_project(pid):
+    """按工程身份取栈（供 status 等只知身份的调用方）。"""
+    return _TXN_STACKS.get(pid or "")
+
+
+def _all_stacks():
+    """全部工程的栈（测试清理用）。"""
+    return _TXN_STACKS
 
 
 #: 「当前正在执行事务内的命令」。由 `mark_cmd(wb)` 上下义标记。
@@ -123,11 +158,15 @@ def bump_revision(wb):
             wb._proj_rev = rev
         except Exception:
             return 0
-        # 只有「事务内命令」造成的推进才算自己的
-        if _STACK and in_txn_cmd():
-            top = _STACK[-1]
-            if top.get("project") == project_id(wb) or not top.get("project"):
-                top["own_rev"] = rev
+        # 只有「事务内命令」造成的推进才算自己的。
+        # ★ 2026-12-18 改（P1-2 按工程分栈后）：只看**本工程**的栈顶。
+        #
+        # 旧实现看全局栈顶，于是 A 工程的写入可能把 B 工程的 own_rev
+        # 改掉（两个工程共用一份栈）。现在取本工程栈，跨工程的推进
+        # 不会互相污染。
+        st = _stack_for(wb)
+        if st and in_txn_cmd():
+            st[-1]["own_rev"] = rev
         return rev
 
 
@@ -252,62 +291,46 @@ def begin(wb, label="", expected_revision=None, owner=None):
         # 让调用方排队 —— 允许多 owner 并发会让"后回滚的覆盖先提交的"，
         # 这正是 revision 想防的事。
         me = _owner_key(owner)
-        # ★ r8 审计：事务栈原来**不分工程** —— 工程 B 的 begin 会被当成
-        # 工程 A 的嵌套事务（`_STACK` 只有一份）。改动工程时快照和回滚
-        # 会互相串。
+        # ★ 2026-12-18 改（P1-2）：事务栈**按工程隔离**。
         #
-        # 现在每层记 `project`，判定只跟**同一工程**的栈顶比较。
-        if _STACK:
-            top = _STACK[-1]
-            top_proj = top.get("project") or ""
-            my_proj = project_id(wb)
-            # ★ 只在**两边都有 project_id 且相同**时才算同一工程。
-            #
-            # 为什么空 project_id 不互斥：`project_id()` 在没 proj_dir、
-            # 工程里也没 id 时返回 ""。如果把两个空值当"同一工程"，
-            # 那么每个**未保存的新工程**都会互相阻塞 —— 测试里
-            # （不设 proj_dir）两个 owner 会被误判成同一工程，B 直接
-            # 被拒（实测 test_txn_owner 崩了 6 项）。
-            #
-            # 空 id 意味着"无法判断是不是同一个工程"，此时**保守地不互斥**：
-            # 误放行两个不同工程的并发是轻的（各自快照独立），
-            # 误拒绝同一工程的并发是重的（用户什么都做不了）。
-            # commit 时的 rev0 重检仍然兜底（同一工程改过就会冲突）。
-            _same_proj = bool(top_proj) and bool(my_proj) \
-                and top_proj == my_proj
-            if _same_proj:
-                top_owner = top.get("owner")
-                if top_owner and top_owner != me:
-                    return False, "transaction_busy", {
-                        "reason": "transaction_busy",
-                        "project_id": my_proj,
-                        "current_owner": top_owner,
-                        "your_owner": me,
-                        "depth": len(_STACK),
-                        "hint": ("另一个会话正在编辑本工程（owner=%s），"
-                                 "请等它 commit/rollback 后再试" % top_owner),
-                    }
+        # 旧实现是全局单栈，工程 B 的 begin 会压进 A 的栈里。
+        # 现在只跟**本工程**的栈顶比，跨工程不互斥（各自独立）。
+        st = _stack_for(wb)
+        if st:
+            top = st[-1]
+            top_owner = top.get("owner")
+            if top_owner and top_owner != me:
+                return False, "transaction_busy", {
+                    "reason": "transaction_busy",
+                    "project_id": project_id(wb),
+                    "current_owner": top_owner,
+                    "your_owner": me,
+                    "depth": len(st),
+                    "hint": ("另一个会话正在编辑本工程（owner=%s），"
+                             "请等它 commit/rollback 后再试" % top_owner),
+                }
 
         op = uuid.uuid4().hex[:12]
         snap = copy.deepcopy(proj)
-        _STACK.append({
+        layer = {
             "op": op,
             "label": str(label or ""),
             "snap": snap,
             "rev0": cur,
             "t0": _now(),
-            "depth": len(_STACK) + 1,
+            "depth": len(st) + 1,
             "owner": me,
-            # r8 审计：事务按工程隔离
+            # P1-2：栈按工程分，这一层仍记工程身份（审计/调试用）
             "project": project_id(wb),
             # P0-1：本事务最后一次写入后的 revision。
             # 初始 = 开始时的值；每次事务内命令推进 revision 时同步更新。
             # commit 比对它（而不是 rev0），才不会把「自己写的」当外部修改。
             "own_rev": cur,
-        })
+        }
+        st.append(layer)
         return True, "事务已开始（%s）" % (label or op), {
             "operation_id": op,
-            "depth": len(_STACK),
+            "depth": len(st),
             "project_revision": cur,
             "label": str(label or ""),
             "fingerprint": _proj_fingerprint(wb),
@@ -316,21 +339,29 @@ def begin(wb, label="", expected_revision=None, owner=None):
 
 
 def reset_for_tests():
-    """清空事务栈（**仅供测试**，不要在生产路径调）。
+    """清空**全部**事务栈（**仅供测试**，不要在生产路径调）。
 
-    r8 审计反证测试需要把事务栈清干净再逐条验证，
-    直接戳 _STACK 会让测试依赖私有实现。给一个明确的入口。
+    r8 审计反证测试需要把事务栈清干净再逐条验证。
+    P1-2 按工程分栈后，要清的是一个字典里所有工程的栈。
     """
     with _LOCK:
-        n = len(_STACK)
-        del _STACK[:]
+        n = sum(len(v) for v in _TXN_STACKS.values())
+        _TXN_STACKS.clear()
     return n
 
 
-def in_txn():
-    """当前是否在事务里 -> (bool, depth)。"""
+def in_txn(wb=None):
+    """当前是否在事务里 -> (bool, depth)。
+
+    ★ P1-2 后按工程查栈。`wb` 为 None 时退回全局合并视图
+    （`in_txn()` 无参调用在旧代码里查全局栈，测试里还在用）。
+    """
     with _LOCK:
-        return bool(_STACK), len(_STACK)
+        if wb is None:
+            tot = sum(len(v) for v in _TXN_STACKS.values())
+            return bool(tot), tot
+        st = _stack_for(wb) if wb is not None else []
+        return bool(st), len(st)
 
 
 def commit(wb, operation_id=None, idempotency_key=None, note="",
@@ -357,17 +388,29 @@ def commit(wb, operation_id=None, idempotency_key=None, note="",
 
     # ★ 提交前重检：事务生命周期内工程是否被别人改过
     with _LOCK:
-        if not _STACK:
+        st = _stack_for(wb)
+        if not st:
             return False, "当前没有进行中的事务（先 edit.begin）", None
-        top = _STACK[-1]
+        top = st[-1]
     me = _owner_key(owner)
     top_owner = top.get("owner")
-    if owner is not None and top_owner and top_owner != me:
+    # ★ 2026-12-18 修（r9 源码评审 P1-1）：**不允许省略 owner 绕过检查**。
+    #
+    # 旧实现 `if owner is not None and top_owner and top_owner != me`
+    # 意味着不传 owner 时**完全跳过**所有权校验 ——
+    # A 开事务后，B 只要不传 owner 就能提交/回滚。
+    #
+    # 现在：只要事务有 owner，就用 `_owner_key(owner)` 算出调用方身份
+    # （没传就是默认的「进程+线程」），与事务 owner 比较，不同就拒绝。
+    # 这样"省略 owner"不再是绕过路径。
+    if top_owner and top_owner != me:
         return False, "transaction_owner_mismatch", {
             "reason": "transaction_owner_mismatch",
             "current_owner": top_owner,
             "your_owner": me,
-            "hint": "这个事务不是你开的，不能提交；请用自己的会话开事务",
+            "hint": ("这个事务不是你开的（事务 owner=%s，你的身份=%s）。"
+                     "请用自己会话的 owner 开事务，不要省略 owner"
+                     % (top_owner, me)),
         }
     cur_now = revision(wb)
     # ★ P0-1 修复：比对 own_rev（本事务最后一次写入后的值），不是 rev0。
@@ -397,12 +440,13 @@ def commit(wb, operation_id=None, idempotency_key=None, note="",
         }
 
     with _LOCK:
-        if not _STACK or _STACK[-1].get("op") != top["op"]:
+        st = _stack_for(wb)
+        if not st or st[-1].get("op") != top["op"]:
             return False, "事务状态已变化（可能被并发 commit/rollback）", None
         if operation_id and str(operation_id) != top["op"]:
             return False, ("operation_id 不匹配（当前事务是 %s）"
                            % top["op"]), {"operation_id": top["op"]}
-        _STACK.pop()
+        st.pop()
     # 进历史栈（人工 Ctrl+Z 能退回事务前）
     pushed = False
     try:
@@ -420,7 +464,7 @@ def commit(wb, operation_id=None, idempotency_key=None, note="",
         "pushed_history": pushed,
         "note": str(note or ""),
         "fingerprint": _proj_fingerprint(wb),
-        "remaining_depth": len(_STACK),
+        "remaining_depth": len(_stack_for(wb)),
     }
     idem_put(idempotency_key, True, "事务已提交", data, project_id(wb))
     return True, "事务已提交（%s，rev=%d）" % (top["label"] or top["op"], rev), data
@@ -437,17 +481,22 @@ def rollback(wb, operation_id=None, to_depth=0, owner=None):
     """
     me_rb = _owner_key(owner)
     with _LOCK:
-        if not _STACK:
+        st = _stack_for(wb)
+        if not st:
             return False, "当前没有进行中的事务", None
-        top = _STACK[-1]
-        # r8 审计：owner 校验（A 不能回滚 B 的事务）
+        top = st[-1]
+        # ★ 2026-12-18 修（r9 源码评审 P1-1）：**不允许省略 owner 绕过**。
+        #
+        # 与 commit 同口径：事务有 owner 就一定比对，不传就用默认身份
+        # （进程+线程）。"不传 owner"不再是绕开校验的通道。
         _top_owner = top.get("owner")
-        if owner is not None and _top_owner and _top_owner != me_rb:
+        if _top_owner and _top_owner != me_rb:
             return False, "transaction_owner_mismatch", {
                 "reason": "transaction_owner_mismatch",
                 "current_owner": _top_owner,
                 "your_owner": me_rb,
-                "hint": "这个事务不是你开的，不能回滚",
+                "hint": ("这个事务不是你开的（事务 owner=%s，你的身份=%s）。"
+                         "请用自己会话的 owner 回滚" % (_top_owner, me_rb)),
             }
         if operation_id and str(operation_id) != top["op"]:
             return False, ("operation_id 不匹配（当前事务是 %s）"
@@ -456,11 +505,11 @@ def rollback(wb, operation_id=None, to_depth=0, owner=None):
         try:
             want = int(to_depth)
         except (TypeError, ValueError):
-            want = len(_STACK) - 1
-        want = max(0, min(want, len(_STACK) - 1))
+            want = len(st) - 1
+        want = max(0, min(want, len(st) - 1))
         rolled = []
-        while len(_STACK) > want:
-            layer = _STACK.pop()
+        while len(st) > want:
+            layer = st.pop()
             rolled.append(layer)
         target = rolled[-1] if rolled else top
     # 恢复快照（最外层那层的快照 = 回滚后的状态）
@@ -479,27 +528,32 @@ def rollback(wb, operation_id=None, to_depth=0, owner=None):
         except Exception:
             pass
     rev = bump_revision(wb)
+    _rem = len(_stack_for(wb))
     data = {
         "operation_id": target["op"],
         "project_revision": rev,
         "rolled_back": [r["op"] for r in rolled],
         "restored_from": target["op"],
         "label": target["label"],
-        "remaining_depth": len(_STACK),
+        "remaining_depth": _rem,
         "fingerprint": _proj_fingerprint(wb),
     }
     return True, ("已回滚（%s，rev=%d，剩 %d 层）"
-                  % (target["label"] or target["op"], rev, len(_STACK))), data
+                  % (target["label"] or target["op"], rev, _rem)), data
 
 
 def status(wb):
-    """事务状态 -> (ok, msg, data)。"""
+    """事务状态 -> (ok, msg, data)。
+
+    ★ P1-2 后只报**当前工程**的栈（不是全局深度）。
+    """
     with _LOCK:
-        depth = len(_STACK)
+        st = _stack_for(wb)
+        depth = len(st)
         layers = [{"operation_id": s["op"], "label": s["label"],
                    "rev0": s["rev0"],
                    "elapsed_sec": round(_now() - s["t0"], 2)}
-                  for s in _STACK]
+                  for s in st]
     rev = revision(wb)
     dirty = bool(getattr(wb, "_dirty", False))
     return True, ("事务中（%d 层）" % depth if depth else "没有进行中的事务"), {
@@ -648,20 +702,42 @@ def _owner_key(owner=None):
 
 
 def project_id(wb):
-    """工程身份（用于幂等键隔离，P0-3 用）。
+    r"""工程身份（用于幂等键隔离、事务栈隔离、审计标识）。
 
-    优先工程目录名，其次工程里的 id 字段，都没有返回 ""。
+    ★ 2026-12-18 修（r9 源码评审 P1-4）：**返回规范化绝对路径**，
+    不再只用目录 basename。
+
+    原来 `D:/A/第八话` 和 `D:/B/第八话` 都返回 `第八话` ——
+    不同工程撞同一个身份，事务隔离和幂等键都会串。
+
+    ## 顺序
+
+    1. 工程内持久化的 `id`（最稳定，重启不变）
+    2. 工程目录的规范化绝对路径
+    3. 工程名
+    4. "" （都不可得）
+
+    ## 为什么用绝对路径而不是 basename
+
+    目录名是用户可改的、可重名的，不是稳定身份。绝对路径在同一台机器上
+    唯一。若将来需要跨机器，再引入工程文件里的持久化 UUID（本轮未做）。
     """
+    proj = getattr(wb, "proj", None)
+    if isinstance(proj, dict):
+        pid = proj.get("id")
+        if pid:
+            return str(pid)
     for attr in ("proj_dir", "proj_path"):
         p = getattr(wb, attr, None)
         if p:
             try:
-                return os.path.basename(str(p).rstrip("\\/")) or ""
+                ap = os.path.abspath(str(p))
+                return os.path.normcase(os.path.normpath(ap)) or ""
             except Exception:
                 pass
     proj = getattr(wb, "proj", None)
     if isinstance(proj, dict):
-        pid = proj.get("id") or proj.get("name")
+        pid = proj.get("name")
         if pid:
             return str(pid)
     return ""

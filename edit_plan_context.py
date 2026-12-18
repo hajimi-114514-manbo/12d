@@ -73,7 +73,15 @@ class PlanWorkbench:
     )
 
     def __init__(self, source, proj):
-        object.__setattr__(self, "_source", source)
+        # ★ 2026-12-18 修（r9 源码评审 P1-3）：**不持有真实工作台引用**。
+        #
+        # 旧实现 `object.__setattr__(self, "_source", source)` 存了真实 wb。
+        # Python 的属性查找：实例 `__dict__` 里有 `_source` 时**不会**走
+        # `__getattr__`，于是预演命令一句 `wb._source` 就能拿到真实对象，
+        # 绕过整个隔离边界。实测可复现。
+        #
+        # 现在只把真实 wb 上的**标量**值拷进 `_scalars`。代理任何属性
+        # 访问都查这个快照，读不到就抛异常 —— 真实对象从构造时就不存在。
         object.__setattr__(self, "_plan_isolated", True)
         object.__setattr__(self, "proj", copy.deepcopy(proj))
         object.__setattr__(self, "_hist", [copy.deepcopy(proj)])
@@ -82,9 +90,20 @@ class PlanWorkbench:
                            int(getattr(source, "_proj_rev", 1) or 1))
         object.__setattr__(self, "_loading", False)
         object.__setattr__(self, "timeline", _PlanTimeline())
+
+        # 把真实 wb 上**所有**标量属性拷进快照（不止预设列表，
+        # 否则合法属性会被误拒）。可变对象 / 绑定方法一律不拷 ——
+        # 隔离的目标就是让它们不可达。
+        scalars = {}
         for k in self._SAFE_SOURCE_VALUES:
             if hasattr(source, k):
-                object.__setattr__(self, k, copy.deepcopy(getattr(source, k)))
+                v = getattr(source, k)
+                if isinstance(v, (str, int, float, bool)) or v is None:
+                    scalars[k] = copy.deepcopy(v)
+        object.__setattr__(self, "_scalars", scalars)
+        # 让标量成为实例属性，直接可读（不走 __getattr__，但值是拷贝）
+        for k, v in scalars.items():
+            object.__setattr__(self, k, v)
 
     def __getattr__(self, name):
         # 这些回调如果打到真实对象就破坏只读保证；预演里 no-op。
@@ -106,17 +125,13 @@ class PlanWorkbench:
                 % name)
         if name.startswith("_"):
             raise PlanIsolationError("预演禁止读取未声明工作台属性 %s" % name)
-        # 只允许从原 wb 读取不可变的基础值；禁止拿回可变对象/绑定方法。
-        src = object.__getattribute__(self, "_source")
-        try:
-            v = getattr(src, name)
-        except AttributeError:
-            raise PlanIsolationError("预演工作台没有属性 %s" % name)
-        if callable(v):
-            raise PlanIsolationError("预演禁止调用真实工作台方法 %s" % name)
-        if isinstance(v, (str, int, float, bool, type(None))):
-            return v
-        raise PlanIsolationError("预演禁止读取可变工作台对象 %s" % name)
+        # ★ 只查标量快照，**不访问真实 wb**。
+        scalars = object.__getattribute__(self, "_scalars")
+        if name in scalars:
+            return scalars[name]
+        raise PlanIsolationError(
+            "预演工作台没有属性 %s（真实对象不可达，只提供标量快照）"
+            % name)
 
     def __setattr__(self, name, value):
         # 一律写 sandbox 自己，不往 source 透传。

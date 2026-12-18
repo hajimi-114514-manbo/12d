@@ -128,8 +128,7 @@ def main():
           "%r" % ((data or {}).get("hint"),))
 
     # C2 事务被别的 owner 占用
-    while ET._STACK:
-        ET._STACK.pop()
+    ET.reset_for_tests()  # P1-2 后：清掉全部工程的事务栈
     okA, _ma, _da = ET.begin(wb, "A", owner="owner-A")
     okB, msgB, dB = ET.begin(wb, "B", owner="owner-B")
     print("  事务占用 -> B ok=%r msg=%s" % (okB, str(msgB)[:30]))
@@ -137,8 +136,7 @@ def main():
     check("C2 带 current_owner", (dB or {}).get("current_owner") == "owner-A",
           "%r" % ((dB or {}).get("current_owner"),))
     check("C2 带 hint", bool((dB or {}).get("hint")))
-    while ET._STACK:
-        ET._STACK.pop()
+    ET.reset_for_tests()  # P1-2 后：清掉全部工程的事务栈
 
     print()
     print("=" * 76)
@@ -192,8 +190,7 @@ def main():
     print("=" * 76)
     print("G 事务里失败 -> rollback 能完整恢复")
     print("=" * 76)
-    while ET._STACK:
-        ET._STACK.pop()
+    ET.reset_for_tests()  # P1-2 后：清掉全部工程的事务栈
     marker = "回滚前的内容"
     wb.proj["dialogue"] = [{"t": 0.0, "who": "a", "text": marker}]
     wb._seed_history()
@@ -203,14 +200,13 @@ def main():
         wb.proj["dialogue"].append({"t": 1.0, "who": "b", "text": "新增"})
         # 中间再做一个会失败的
         run("filter.set", {"clip_id": "__nope__", "set": {"a": 1}})
-        ET.rollback(wb)
+        ET.rollback(wb, owner="tester")  # P1-1 后：必须传正确 owner
     after_txn = snap()
     print("  回滚前后一致: %r" % (before_txn == after_txn,))
     check("★ rollback 完整恢复工程", before_txn == after_txn)
     check("★ 回滚后内容正确",
           (wb.proj.get("dialogue") or [{}])[0].get("text") == marker)
-    while ET._STACK:
-        ET._STACK.pop()
+    ET.reset_for_tests()  # P1-2 后：清掉全部工程的事务栈
 
     print()
     if FAILS:
