@@ -6023,13 +6023,12 @@ class VideoWorkbench(QWidget):
         #   · 有滤镜/特效时走 `_render_preview_with_fx`：按 ≤960 宽渲染
         #     （最坏 ~13ms，仍有余量），再交给 StageView 缩放显示
         #   · 无滤镜时保持原路径（fx=False + 原尺寸），零行为变化
-        _need_fx = self._preview_needs_fx(t)
-        if _need_fx:
-            arr = self._render_preview_with_fx(t)
-        else:
-            arr = VE.compose_frame(self.proj, t, self._sources.get,
-                                   aid=getattr(self, "_cur_aid", None),
-                                   subtitle=False, fx=False)
+        #
+        # ★ 2026-12-19：**去掉了无滤镜的 fx=False 快路径**（用户要求）。
+        # 预览一律走 `_render_preview_with_fx`（≤800 宽 + 完整滤镜链），
+        # 与导出 / 验证图共用同一条合成语义 —— 不再有「预览不渲染滤镜」
+        # 的旁路，也不会再出现预览与导出不一致。
+        arr = self._render_preview_with_fx(t)
         # 交互门控：播放/逐帧合成中 StageView 跳过鼠标，但照常刷新画面与框
         self.stage.playing = bool(self._playing)
         self.stage.tick_busy = bool(self._tick_busy)
@@ -6516,35 +6515,10 @@ class VideoWorkbench(QWidget):
                 _p["width"] = w
                 _p["height"] = h
             arr = VE.compose_frame(_p, t, self._sources.get,
-                                   aid=aid, subtitle=False, fx=True)
+                                   aid=aid, subtitle=False)
             return None if arr is None else _np.asarray(arr)
         except Exception:
             return None
-        """render_frame 尾部调用：实时态下按 diff 同步（不实时态零开销）。"""
-        if not self._preview_real or self._webview is None:
-            return
-        if not getattr(self, "_preview_ready", False):
-            return                       # 页面未就绪：等 pageReady 后统一推
-        # v3.5.2：当前幕要传对。
-        # 原来这里写 getattr(self, "_aid", None) —— workbench 上根本没有
-        # `_aid` 属性（幕游标叫 `_cur_aid`），永远拿到 None = 恒按第一幕
-        # 取数据。单幕无感，多幕必错（切到 a2 预览还在推 a1 的背景/台词）。
-        aid = getattr(self, "_cur_aid", None)
-        try:
-            self._webview._aid = aid      # 背景/字幕/滤镜三层也按幕取
-        except Exception:
-            pass
-        try:
-            view = V.act_view(self.proj, aid)
-            # v3.6.3：播放中不节流（每帧都推，画面才跟手）；
-            # 拖动时间轴走 80ms 节流。
-            self._webview.apply_state(view, t, playing=bool(self._playing))
-        except TypeError:
-            with contextlib.suppress(Exception):
-                self._webview.apply_state(self.proj, t,
-                                          playing=bool(self._playing))
-        except Exception:
-            pass
 
     def seek(self, t):
         self._t = float(max(0.0, min(

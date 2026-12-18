@@ -3517,6 +3517,37 @@ def _sanitize_clip(c, seen_clip_ids):
                                  _PAN_KF_MIN, _PAN_KF_MAX, min_n=1)
         if _pks:
             out["pan_keyframes"] = _pks
+    # ★ 2026-12-19：**淡入淡出 / 不透明度字段透传**（BUG 修复）。
+    #
+    # 原来 `_sanitize_clip` 构造的 `out` 里**没有** fade_in_ms / fade_out_ms /
+    # alpha / alpha_keyframes 四个字段 —— 于是磁盘上写好的淡出（比如
+    # `fade_out_ms=1200`）一经过 `sanitize_project`（load_dir / open_project /
+    # 重启 Studio）就被抹掉，预览和导出都不淡出。
+    #
+    # 实测（8话 c69_x2_n1_n2）：磁盘 fade_out_ms=1200 → 加载后 None。
+    # 四个字段都按「脏值丢键不丢 clip」处理，与 motion/expression 同口径。
+    for _fk in ("fade_in_ms", "fade_out_ms"):
+        _fv = c.get(_fk)
+        if _fv is not None:
+            try:
+                _fv = float(_fv)
+            except (TypeError, ValueError):
+                continue
+            if _fv > 0.0:
+                out[_fk] = round(_fv, 1)
+    _al = c.get("alpha")
+    if _al is not None:
+        try:
+            _alv = float(_al)
+        except (TypeError, ValueError):
+            _alv = None
+        if _alv is not None:
+            out["alpha"] = round(
+                0.0 if _alv < 0.0 else (1.0 if _alv > 1.0 else _alv), 4)
+    _akfs = _alpha_kf_clean(c.get("alpha_keyframes"))
+    if _akfs:
+        out["alpha_keyframes"] = [{"t": round(_t, 1), "v": round(_v, 4)}
+                                  for _t, _v in _akfs]
     return out
 
 

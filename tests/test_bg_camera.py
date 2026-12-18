@@ -74,7 +74,7 @@ def main():
     aid = getattr(wb, "_cur_aid", None)
 
     def comp(t=20.0):
-        return VE.compose_frame(proj, t, wb._sources.get, aid=aid, fx=False)
+        return VE.compose_frame(proj, t, wb._sources.get, aid=aid)
 
     def hide_figs():
         for tr in V._tracks_of(proj, aid):

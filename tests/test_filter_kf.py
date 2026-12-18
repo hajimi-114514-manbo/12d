@@ -97,7 +97,7 @@ def main():
     def frame_mean(t):
         canvas = np.zeros((360, 640, 3), np.uint8)
         out = VE.compose_frame(wb.proj, t, wb._sources.get, canvas=canvas,
-                               aid=None, subtitle=False, fx=True)
+                               aid=None, subtitle=False)
         if out is None:
             return None
         return float(np.asarray(out, np.float32).mean())

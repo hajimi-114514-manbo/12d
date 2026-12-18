@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """真实工程端到端回归：确认 alpha / 磁吸等改动没有破坏正常合成路径。
 
-用 projects/5话 真实工程抽若干帧，对比 fx=True / fx=False 两条路径：
+用 projects/5话 真实工程抽若干帧（2026-12-19 起 compose_frame 已无 fx 参数，
+统一走同一条合成路径）：
   ① 都能出帧、尺寸正确、非全黑
   ② 对没有 alpha 的 clip，改动前后必须**零影响**
      （用「显式把 alpha 相关键全部移除」当基线）
@@ -70,30 +71,25 @@ def main():
 
     # ---------- ① 基本出帧 ----------
     print()
-    print("① 抽取真实帧（fx=True / fx=False）")
+    print("① 抽取真实帧")
     times = [0.0, dur * 0.17, dur * 0.5, dur * 0.83]
     frames = []
     for t in times:
         f1 = VE.compose_frame(pj, t, src_get, canvas=None, aid=None,
-                              subtitle=False, fx=True)
-        f2 = VE.compose_frame(pj, t, src_get, canvas=None, aid=None,
-                              subtitle=False, fx=False)
+                              subtitle=False)
         m1 = float(np.asarray(f1).mean()) if f1 is not None else -1
-        m2 = float(np.asarray(f2).mean()) if f2 is not None else -1
-        frames.append((t, f1, f2, m1, m2))
-        print("  t=%-8.2f fx=T %.2f (%s)  fx=F %.2f (%s)"
-              % (t, m1, "出帧" if f1 is not None else "None",
-                 m2, "出帧" if f2 is not None else "None"))
-    chk("所有 fx=True 帧都能出", all(f[1] is not None for f in frames))
-    chk("所有 fx=False 帧都能出", all(f[2] is not None for f in frames))
+        frames.append((t, f1, m1))
+        print("  t=%-8.2f %.2f (%s)"
+              % (t, m1, "出帧" if f1 is not None else "None"))
+    chk("所有帧都能出", all(f[1] is not None for f in frames))
     # compose_frame 按**工程分辨率**出帧（source 的 set_size 只影响素材解码），
     # 所以这里期望 1080x1920 而不是 270x480。
     want = (int(pj.get("height") or 1080), int(pj.get("width") or 1920))
     chk("帧尺寸 == 工程分辨率 %s" % (want,),
         all(f[1].shape[:2] == want for f in frames if f[1] is not None),
         "%s" % [f[1].shape[:2] for f in frames if f[1] is not None][:2])
-    chk("没有全黑帧", all(f[3] > 1.0 for f in frames),
-        "%s" % [round(f[3], 2) for f in frames])
+    chk("没有全黑帧", all(f[2] > 1.0 for f in frames),
+        "%s" % [round(f[2], 2) for f in frames])
 
     # ---------- ② 无 alpha 的 clip：alpha≥0.999 与「完全没有 alpha 键」等价 ----------
     #
@@ -117,16 +113,16 @@ def main():
         tr, c = tgt
         t0 = float(c["start"]) + 0.3
         base1 = VE.compose_frame(pj, t0, src_get, canvas=None, aid=None,
-                                subtitle=False, fx=True)
+                                subtitle=False)
         c["alpha_keyframes"] = [{"t": 0, "v": 1.0}, {"t": 999900, "v": 1.0}]
         try:
             got_a = VM.alpha_at(c, 0.3)
             now1 = VE.compose_frame(pj, t0, src_get, canvas=None, aid=None,
-                                    subtitle=False, fx=True)
+                                    subtitle=False)
             d = int(np.abs(np.asarray(base1, np.int16)
                            - np.asarray(now1, np.int16)).max())
             print("     clip=%s  alpha_at(0.3)=%.6f" % (c.get("id"), got_a))
-            chk("alpha=1.0 时 fx=True 逐位一致（maxdiff=0）", d == 0,
+            chk("alpha=1.0 时逐位一致（maxdiff=0）", d == 0,
                 "maxdiff=%d" % d)
         finally:
             c.pop("alpha_keyframes", None)
@@ -138,11 +134,11 @@ def main():
         tr, c = tgt
         t0 = float(c["start"]) + 0.3
         base = VE.compose_frame(pj, t0, src_get, canvas=None, aid=None,
-                                subtitle=False, fx=False)
+                                subtitle=False)
         c["alpha_keyframes"] = [{"t": 0, "v": 0.0}, {"t": 999900, "v": 0.0}]
         try:
             zero = VE.compose_frame(pj, t0, src_get, canvas=None, aid=None,
-                                    subtitle=False, fx=False)
+                                    subtitle=False)
             dm = float(np.abs(np.asarray(base, np.int16)
                               - np.asarray(zero, np.int16)).mean())
             print("     clip=%s  alpha_at(0.3)=%.6f  与不透明基线平均差 %.4f"

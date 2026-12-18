@@ -190,7 +190,7 @@ def main():
     aid = getattr(wb, "_cur_aid", None)
 
     def comp(t=20.0):
-        return VE.compose_frame(proj, t, wb._sources.get, aid=aid, fx=False)
+        return VE.compose_frame(proj, t, wb._sources.get, aid=aid)
 
     # 先确认：没有任何 depth/focus 时，加聚焦指令不应改变画面
     for tr in V._tracks_of(proj, aid):

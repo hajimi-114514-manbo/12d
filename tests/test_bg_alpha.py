@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""验证背景轨 alpha：导出（fx=True）与预览（fx=False）现在**都**生效。
+"""验证背景轨 alpha 在统一合成路径下生效（compose_frame 已无 fx 参数）。
 
-修复前：fx=False 生效、fx=True 完全丢失（alpha 只注入 elif is_fig 分支）。
+2026-12-19：`fx=False` 快路径已去除，预览 / 导出 / 验证图共用同一条
+`compose_frame` 语义 —— 原来「导出(fx=True) 与预览(fx=False) 都生效」的
+双路径对照不再需要，这里改为验证单一路径。
+
 断言：
-  ① 两侧都随 alpha 单调变亮
-  ② 两侧均值的走向一致（不要求逐位相同，路径本就不同）
-  ③ alpha=0 时 fx=True 的帧接近纯黑（背景被完全擦掉，且无立绘）
+  ① 随 alpha 单调变亮
+  ② alpha 有实际动态范围（>20 灰阶）
+  ③ alpha=0 时帧接近纯黑（背景被完全擦掉，且无立绘）
   ④ 缓存键含 alpha —— 同一静态背景 + 不同 alpha 必须产出不同画面
 
 见记忆卡 bug #11。用法：
@@ -74,43 +77,32 @@ def main():
 
     print("clip alpha_keyframes = %s" % (c["alpha_keyframes"],))
     print()
-    print("  %-8s %8s %14s %14s %10s"
-          % ("局部t", "alpha", "导出(fx=T)", "预览(fx=F)", "差"))
-    print("  " + "-" * 60)
+    print("  %-8s %8s %14s"
+          % ("局部t", "alpha", "合成帧均值"))
+    print("  " + "-" * 40)
     rows = []
     for tl in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
         a = VM.alpha_at(c, tl)
         f1 = VE.compose_frame(proj, tl, src_get, canvas=None, aid=None,
-                              subtitle=False, fx=True)
-        f2 = VE.compose_frame(proj, tl, src_get, canvas=None, aid=None,
-                              subtitle=False, fx=False)
+                              subtitle=False)
         m1 = float(np.asarray(f1).mean()) if f1 is not None else -1
-        m2 = float(np.asarray(f2).mean()) if f2 is not None else -1
-        rows.append((tl, a, m1, m2))
-        print("  %-8.2f %8.4f %14.3f %14.3f %10.3f"
-              % (tl, a, m1, m2, abs(m1 - m2)))
+        rows.append((tl, a, m1))
+        print("  %-8.2f %8.4f %14.3f" % (tl, a, m1))
     print()
 
     # ① 单调性
     mono1 = all(rows[i][2] <= rows[i + 1][2] + 1e-6
                 for i in range(len(rows) - 1))
-    mono2 = all(rows[i][3] <= rows[i + 1][3] + 1e-6
-                for i in range(len(rows) - 1))
-    chk("导出(fx=True) 随 alpha 单调变亮", mono1,
+    chk("随 alpha 单调变亮", mono1,
         "%s" % [round(r[2], 2) for r in rows])
-    chk("预览(fx=False) 随 alpha 单调变亮", mono2,
-        "%s" % [round(r[3], 2) for r in rows])
 
-    # ② 导出侧确实「不是全黑到底」——修复前的症状是导出完全不响应
+    # ② 确实「不是全黑到底」——修复前的症状是完全不响应
     span1 = rows[-1][2] - rows[0][2]
-    span2 = rows[-1][3] - rows[0][3]
-    chk("导出侧 alpha 有实际动态范围（>20 灰阶）", span1 > 20.0,
+    chk("alpha 有实际动态范围（>20 灰阶）", span1 > 20.0,
         "span=%.2f" % span1)
-    chk("预览侧 alpha 有实际动态范围（>20 灰阶）", span2 > 20.0,
-        "span=%.2f" % span2)
 
-    # ③ alpha≈0 时导出帧应接近纯黑
-    chk("alpha=0 时导出接近纯黑", rows[0][2] < 8.0,
+    # ③ alpha≈0 时帧应接近纯黑
+    chk("alpha=0 时接近纯黑", rows[0][2] < 8.0,
         "mean=%.3f" % rows[0][2])
 
     # ④ 缓存键隔离：同一静态背景不同 alpha 必须不同画面

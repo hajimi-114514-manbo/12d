@@ -298,7 +298,7 @@ def render_probe(wb, t, settle=2):
         try:
             arr = VE.compose_frame(p, t, wb._sources.get,
                                    aid=getattr(wb, "_cur_aid", None),
-                                   subtitle=False, fx=True)
+                                   subtitle=False)
         except Exception:
             return None
     if arr is None:

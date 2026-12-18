@@ -2583,9 +2583,24 @@ def _paste_rgba(frgba, img, lay, static=False):
                 _fa_key = round(max(0.0, _fa_v), 3)
         except (TypeError, ValueError):
             _fa_key = None
+    # ★ 2026-12-19：focus_blur 也必须进缓存键。
+    #
+    # 与上面 alpha 进键同一个坑：`_PASTE_CACHE` 用 (位置/缩放/旋转/alpha)
+    # 做键，没包含 focus_blur -> 第一次「无聚焦」的 prep 被缓存，
+    # 之后带 focus_blur 的调用命中同一键拿到**未模糊**的旧 prep，
+    # 聚焦看起来完全无效（实测 plain vs focus 两帧差异 0.0）。
+    _fb_key = None
+    _fb_v = lay.get("focus_blur")
+    if _fb_v is not None:
+        try:
+            _fb_v = float(_fb_v)
+            if _fb_v > 0.05:
+                _fb_key = round(_fb_v, 3)
+        except (TypeError, ValueError):
+            _fb_key = None
     key = (id(img), round(float(lay["x"]), 6), round(float(lay["y"]), 6),
            round(float(lay["scale"]), 6), round(float(lay["rot"]), 6),
-           W, H, _fa_key)
+           W, H, _fa_key, _fb_key)
     # v3.5.8 并行正确性：键用 id(img)，但 id 在对象释放后可被复用——
     # 多 SourceManager 并行解码时，A 线程的素材死了、B 线程新对象可能
     # 落在同一地址 -> 命中别人的 prep 会串帧（实测 maxdiff 154）。
@@ -3033,10 +3048,25 @@ def _bg_cache_key(jobs, W, H, t=None):
                 _fk = _js.dumps(_fp, sort_keys=True, ensure_ascii=False)
             except Exception:
                 _fk = str(sorted(_fp.items()))
+        # ★ 2026-12-19：focus_blur 也要进键（与 alpha/filter 同一类坑）。
+        #
+        # `_BG_CACHE` 按这个键缓存「背景层贴好但未滤镜」的快照；不带
+        # focus_blur 时，第一次算出的「无聚焦」快照会被后续带聚焦的帧
+        # 直接复用 → 背景聚焦（景深）看起来完全无效。
+        _fb_key = None
+        _fb_v = lay.get("focus_blur")
+        if _fb_v is not None:
+            try:
+                _fb_v = float(_fb_v)
+                if _fb_v > 0.05:
+                    _fb_key = round(_fb_v, 3)
+            except (TypeError, ValueError):
+                _fb_key = None
         ks.append((os.path.normpath(pth), round(mt, 3),
                    round(float(lay["x"]), 4), round(float(lay["y"]), 4),
                    round(float(lay["scale"]), 5), round(float(lay["rot"]), 3),
-                   bool(lay.get("cover")), img.shape[:2], _fa_key, _fk))
+                   bool(lay.get("cover")), img.shape[:2], _fa_key, _fk,
+                   _fb_key))
     return (W, H, tuple(ks))
 
 
@@ -3887,8 +3917,7 @@ def lip_coverage(proj, clip, aid=None, track=None):
 _LIP_SEQ_CACHE = {}
 
 
-def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
-                  fx=True):
+def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
     """t 时刻一帧 RGB uint8（v3.4.0 起：**自底向上逐可见视频轨 RGBA 叠加**，
     不再只取最上层 clip；上层无 alpha 素材自然覆盖=旧语义，
     带 alpha 素材按 out=fg*a+dst*(1-a) 混合）。
@@ -3908,11 +3937,17 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
     一致（bg-main=背景、fig-*=立绘，互不波及）。无活跃滤镜 = 旧逐轨叠加
     路径，逐像素零 diff。
 
-    v3.5.7：fx=False —— 工作台普通预览快路径，**不解析不渲染滤镜**
-    （滤镜链逐帧 numpy ~330ms/帧卡爆预览），恒走旧逐轨叠加路径；滤镜
-    效果看实时预览（引擎 GPU 渲染）或导出成片。默认 fx=True（导出/
-    引擎对照不受影响）。另：image 源的背景贴层加了静态缓存
-    （_paste_bg_layer），同工程逐帧导出只算一次 resize+blend。"""
+    ★ 2026-12-18：**去掉了 `fx=False` 快路径**（用户要求）。
+
+    原参数 `fx=False` 是「工作台普通预览快路径」：不解析不渲染滤镜，恒走
+    旧逐轨叠加路径（当时理由：滤镜链 ~330ms/帧卡爆预览）。但那是早期未优化
+    实现的数据；现在预览改走 `_render_preview_with_fx`（缩到 ≤800 宽，
+    5.5ms/帧），不再需要「不渲染滤镜」这条旁路。
+
+    去掉之后**全系统只有这一条合成语义**：有滤镜走分层、无滤镜走旧路径。
+    预览 / 导出 / 验证图三者所见即所得，不再出现「预览和导出不一样」。
+    另：image 源的背景贴层加了静态缓存（`_paste_bg_layer`），同工程逐帧
+    导出只算一次 resize+blend。"""
     H, W = int(proj["height"]), int(proj["width"])
     # v3.10.5：总计时探针。实测发现 wait_both+sub = 87ms 而 compose 总 169ms，
     # 中间 82ms 没有任何埋点覆盖 —— 必须先定位它，否则优化方向全凭猜。
@@ -3931,7 +3966,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
     except Exception:
         bg_tr = None
         bg_mo = None
-    fx_map = _active_fx(proj, t, aid) if fx else None
+    fx_map = _active_fx(proj, t, aid)
     # ★ v3.11.1：**`clip["filter"]` 也要触发分层路径**。
     #
     # 原来这里只判 `if not fx_map:` —— 而 fx_map 只来自 proj["effects"]
@@ -3944,7 +3979,7 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
     # 现在：只要本帧有任一可见 clip 带 filter，就走分层路径（它有完整的
     # 滤镜链）。没有 filter 且没有 effects 时仍走旧路径，逐像素不变。
     _clip_fx_any = False
-    if fx and not fx_map:
+    if not fx_map:
         try:
             for _tr0 in V._tracks_of(proj, aid):
                 if _tr0.get("kind") != "video" or _tr0.get("hidden"):
@@ -4547,11 +4582,39 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
             fkey = None
             if csig is not None and fig_jobs and \
                     all(st for _i, _l, st, *_r in fig_jobs):
+                # ★ 2026-12-19：**fkey 还要带 alpha 和 focus_blur**。
+                #
+                # 与 _PASTE_CACHE / _BG_CACHE 同一个坑（第三个实例）：
+                # 原来 fkey 只有 id/img 位置旋转缩放 + 滤镜签名，不含
+                # alpha —— 于是淡出过程中第一帧的（半透明）结果被整层缓存，
+                # 后续 alpha 变化全部命中同一键，画面「停在初始透明度」。
+                #
+                # 实测（8话 c69_x2_n1_n2 fade_out_ms=1200）：t=366.4 的
+                # alpha=0.4017 与 t=364 的 alpha=1.0 命中同一 fkey，
+                # 两帧逐像素差 0.00 —— 淡出完全失效。
+                #
+                # 注意用 `is None` 判断，**不能 `alpha or 1.0`**
+                # （alpha=0.0 是合法值，`0.0 or 1.0` 会变回 1.0）。
+                def _fig_alpha_key(lay):
+                    _a = lay.get("alpha")
+                    try:
+                        return 1.0 if _a is None else round(float(_a), 4)
+                    except (TypeError, ValueError):
+                        return 1.0
+
+                def _fig_fb_key(lay):
+                    _f = lay.get("focus_blur")
+                    try:
+                        return 0.0 if _f is None else round(float(_f), 3)
+                    except (TypeError, ValueError):
+                        return 0.0
+
                 fkey = tuple(
                     (id(img), round(float(lay["x"]), 6),
                      round(float(lay["y"]), 6),
                      round(float(lay["scale"]), 6),
-                     round(float(lay["rot"]), 6))
+                     round(float(lay["rot"]), 6),
+                     _fig_alpha_key(lay), _fig_fb_key(lay))
                     for img, lay, _st, *_r in fig_jobs) \
                     + (csig, _job_slots, W, H)
             if fkey is not None:
@@ -4687,6 +4750,22 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True,
                     }
                     if lay.get("cover"):
                         _lay_small["cover"] = True
+                    # ★ 2026-12-19：**带滤镜的立绘分支也要透传 alpha / focus_blur**。
+                    #
+                    # 上面构造 `_lay_small` 时只复制了 x/y/scale/rot/cover，
+                    # 把 `lay` 里的 `alpha`（淡入淡出 / 关键帧）和
+                    # `focus_blur`（镜头聚焦）丢了 —— `_paste_prep` 本身
+                    # 支持这两个键，只是这条分支没传。
+                    #
+                    # 实例（8话 c69_x2_n1_n2）：`fade_out_ms=1200`，
+                    # t=366.4 时 `alpha_at` 算出 0.4017，但 `_lay_small` 里
+                    # 没有 alpha -> `_paste_rgba` 贴出来还是全不透明，
+                    # 淡出对 72/86 个带滤镜的 FIG 片段全部无效。
+                    # 同一个漏传也解释了带滤镜片段的景深失效（focus_blur）。
+                    if lay.get("alpha") is not None:
+                        _lay_small["alpha"] = lay["alpha"]
+                    if lay.get("focus_blur") is not None:
+                        _lay_small["focus_blur"] = lay["focus_blur"]
                     _paste_rgba(_tmp, img, _lay_small, static=st)
                     _ta = _tmp[..., 3]
                     _rows = np.any(_ta > 0, axis=1)
