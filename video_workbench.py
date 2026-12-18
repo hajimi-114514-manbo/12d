@@ -2759,6 +2759,7 @@ class VideoWorkbench(QWidget):
         """
         self.proj = V.clone_project(self._hist[self._hist_i])
         self._sel_clip = None
+        self._pv_l2d_close()
         self._sources.close_all()
         self._loading = True
         self._apply_project(None)
@@ -3004,6 +3005,7 @@ class VideoWorkbench(QWidget):
             TOAST.toast_err(self, "打开失败", "不是合法的视频工程文件", duration=4000)
             return False
         V.normalize_ids(p)
+        self._pv_l2d_close()
         self._sources.close_all()
         self.proj = p
         self.proj_dir = d
@@ -5663,6 +5665,7 @@ class VideoWorkbench(QWidget):
 
     def _load_template_blank(self):
         """空白 WebGAL 工程：project.new 语义 + 清空台词。"""
+        self._pv_l2d_close()
         self._sources.close_all()
         self.proj = V.new_project()
         self.proj["dialogue"] = []
@@ -5676,6 +5679,7 @@ class VideoWorkbench(QWidget):
     def _load_template_demo(self):
         """单背景+双立绘演示：BG 轨 + 两 FIG 轨 + 两条示例台词。"""
         bg, fig_l, fig_r = self._ensure_demo_assets()
+        self._pv_l2d_close()
         self._sources.close_all()
         proj = V.new_project()
         proj["tracks"] = []
@@ -5726,6 +5730,7 @@ class VideoWorkbench(QWidget):
         fig_files = sorted(f for f in os.listdir(fig_dir)
                            if os.path.isdir(fig_dir) and f.lower().endswith(img_ext)) \
             if os.path.isdir(fig_dir) else []
+        self._pv_l2d_close()
         self._sources.close_all()
         proj = V.new_project()
         proj["tracks"] = []
@@ -6463,6 +6468,63 @@ class VideoWorkbench(QWidget):
             return False
         return False
 
+    def _pv_l2d_close(self):
+        """关掉工作台预览的 L2D 会话（泵 / 新 SourceManager）。
+
+        会话由 ExitStack 持有，close() 会走 `l2d_session` 的 finally：
+        `sm.close_all()` + `l2d_end(cert)`（只停自己起的泵）。
+        """
+        sess = getattr(self, "_pv_l2d_sess", None)
+        self._pv_l2d_sess = None
+        if not sess:
+            return
+        with contextlib.suppress(Exception):
+            sess["_stack"].close()
+
+    def _pv_l2d_ensure(self, w, h):
+        """按需建/复用**工作台预览**的 L2D 会话 -> src_get（SourceManager.get）。
+
+        ## 为什么必须另开会话（P0-2 同类 bug，工作台预览路径）
+
+        `wb._sources` 是工作台启动时建的 SourceManager —— 当时没有立绘
+        预渲染、也没有渲染泵，`PuppetSource` 构造时就把自己定死成剪影
+        占位卡（`_atlas` + `is_static=True`）。`SourceManager` 按路径永久
+        缓存，之后开泵也改不掉（查表永远拿到那张灰图）。
+
+        所以**工作台普通预览的人物一直是灰剪影**（用户截图：实时预览
+        画面里面向镜头的是灰色人形剪影）。
+
+        ## 修法
+
+        与 `preview.frame` / 导出对齐：`l2d_session`（= l2d_begin 备好
+        预渲染+泵，再用**新开的** SourceManager）。会话按「工程对象身份 +
+        渲染尺寸」缓存：
+          · 换工程 -> proj 对象变了 -> 关掉重建
+          · 预览尺寸变了 -> 关掉重建
+          · 建会话失败 -> 返回 `self._sources.get`（绝不阻断预览）
+        """
+        import video_export as _VE2
+        sess = getattr(self, "_pv_l2d_sess", None)
+        if sess is not None:
+            if sess.get("_proj") is self.proj and \
+                    sess.get("_size") == (w, h):
+                return sess["sm"].get
+            self._pv_l2d_close()
+        stack = contextlib.ExitStack()
+        try:
+            sess = stack.enter_context(_VE2.l2d_session(
+                self.proj, fps=(self.proj or {}).get("fps"),
+                workers=1, animate=True, render_size=(int(w), int(h))))
+            sess["_proj"] = self.proj
+            sess["_size"] = (int(w), int(h))
+            sess["_stack"] = stack
+            self._pv_l2d_sess = sess
+            return sess["sm"].get
+        except Exception:
+            with contextlib.suppress(Exception):
+                stack.close()
+            return self._sources.get
+
     def _render_preview_with_fx(self, t):
         """带滤镜的预览渲染：**按缩小后的工程尺寸合成 + 滤镜**，返回 RGB。
 
@@ -6514,7 +6576,10 @@ class VideoWorkbench(QWidget):
                 _p = _copy.copy(self.proj)
                 _p["width"] = w
                 _p["height"] = h
-            arr = VE.compose_frame(_p, t, self._sources.get,
+            # ★ 2026-12-19：预览的立绘源走 L2D 会话（不再是 wb._sources
+            # 里那个启动时定死的剪影占位对象）。见 _pv_l2d_ensure 注释。
+            _src_get = self._pv_l2d_ensure(w, h)
+            arr = VE.compose_frame(_p, t, _src_get,
                                    aid=aid, subtitle=False)
             return None if arr is None else _np.asarray(arr)
         except Exception:
@@ -8412,6 +8477,13 @@ class VideoWorkbench(QWidget):
         # `l2d_session()` 新开 SourceManager 保证。
         if animate is None:
             animate = True
+        # ★ 2026-12-19：**导出前先关掉预览的 L2D 会话**。
+        #
+        # 预览会话开着时泵是全局单例且在跑 —— `l2d_begin` 会把它当
+        # "别人的泵"只借用（不 configure fps/render_size）。那样导出会
+        # 沿用预览的小尺寸渲染（如 800x450），画质受损。
+        # 先关闭自己的预览会话，接着 l2d_begin 就能按导出参数重新配置。
+        self._pv_l2d_close()
         _l2d_cert = VE.l2d_begin(self.proj, fps=fps, workers=workers,
                                  animate=bool(animate))
         n_states = int(_l2d_cert.get("prefetch") or 0)
