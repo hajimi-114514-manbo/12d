@@ -89,6 +89,10 @@ _SUB_LOCK = threading.RLock()
 _TYPEWRITER_MS = 60        # 打字机每字符毫秒
 _TYPEWRITER_FADE = 0.5     # 单字渐显秒数
 _TEXT_BASE_PX = 55         # 正文字号（1440 布局基准 px，从引擎截图实测）
+# 字幕文字 / 名字的左边界（2560 基准 px）。2026-12-19 用户反馈「字幕有点
+# 不居中，往左挪一点」：原值 490（19.1%，1920 宽时左边距 368px）偏右，
+# 下调到 360（14.1%，1920 宽时 270px），名字与正文共用此常量保持对齐。
+_SUB_LEFT_2560 = 360
 
 # v3.9.0 P0 性能埋点开关（模块级缓存，导出热路径只读这个 bool）。
 #
@@ -426,7 +430,7 @@ def _dialog_layout(W, H, text):
     if mod is None or body is None: return []
     scale = _engine_scale(H)
     body_px = _body_px(H)
-    x0 = int(round(490 * W / 2560))
+    x0 = int(round(_SUB_LEFT_2560 * W / 2560))
     x1 = W - int(round(50 * scale))
     sp = 0.2 * body_px
     y_first = H - int(round(430 * scale)) + int(round((_TEXT_BASE_PX + 100) * scale))
@@ -525,7 +529,7 @@ def _name_band(W, H, who):
     if font is None: return (0, None)
     hp = int(round(430 * scale))
     panel_top = H - hp
-    x0 = int(round(490 * W / 2560))
+    x0 = int(round(_SUB_LEFT_2560 * W / 2560))
     top = panel_top + int(round(26 * scale))
     h = int(round(90 * scale))
     y0 = panel_top + int(round(26 * scale)) - 8
