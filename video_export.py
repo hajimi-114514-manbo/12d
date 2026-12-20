@@ -2353,6 +2353,117 @@ _PASTE_CACHE = {}
 _PASTE_CACHE_MAX = _PASTE_CACHE_BASE = 8
 
 
+def layer_bounds(w, h, W, H, lay):
+    """精确（浮点）外接矩形 (x0, y0, x1, y1) —— 亚像素定位用。
+
+    与 `layer_rect` 同一套几何，但**不取整**。
+
+    ★ 2026-12-20：修「镜头放大时人物和背景会抖动」。
+    原来渲染用 `layer_rect` 的整数 ox/oy 贴图：`nw = round(w*s)` 每帧
+    变 1~3px，`ox = round(cx - nw/2)` 就跟着在 960 / 959.5 / 960.5
+    之间来回摆 —— 实测 8话 t=44.0~46.5（easeOut 放大 1.0→1.06）
+    75 帧里中心位移方向翻转 **46 次**、相位相关 dx 符号正负交替
+    （-0.70 / +0.31 / -0.18 / +0.32 …）。背景和立绘都走这条路径，
+    所以「人物和背景一起抖」。
+
+    取整只留给命中测试（StageView 的 `layer_rect`）；渲染改用这里的
+    浮点几何 + `_affine_place_resized` 的亚像素仿射。
+    """
+    try:
+        x, y = float(lay["x"]), float(lay["y"])
+        sc, rot = float(lay["scale"]), float(lay["rot"])
+    except Exception:
+        return (0.0, 0.0, 0.0, 0.0)
+    if w <= 0 or h <= 0 or W <= 0 or H <= 0:
+        return (0.0, 0.0, 0.0, 0.0)
+    s0 = max(W / w, H / h) if lay.get("cover") else min(W / w, H / h)
+    s = s0 * sc
+    hw, hh = w * s / 2.0, h * s / 2.0
+    cx, cy = x * W, y * H
+    if abs(rot) < 1e-9:
+        return (cx - hw, cy - hh, cx + hw, cy + hh)
+    rad = math.radians(rot)
+    ca, sa = math.cos(rad), math.sin(rad)
+    xs, ys = [], []
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            xs.append(cx + sx * hw * ca - sy * hh * sa)
+            ys.append(cy + sx * hw * sa + sy * hh * ca)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _affine_place_resized(base, w, h, lay, W, H, opaque=False):
+    """把已 resize 到 `base` 的图层按 layout 以**亚像素精度**放到画布上。
+
+    base 是 `cv2.resize(img, (nw, nh))` 的结果，nw/nh = round(w*s) /
+    round(h*s)（整数，缩放的取整误差由这里的残差 kx/ky 校正回精确 s）。
+
+    返回 (arr_u8, x0, y0) 或 None（完全在画布外）。
+    arr 与 base 同通道数（RGBA），已裁剪到画布范围；x0/y0 是 arr 左上角
+    在画布上的整数坐标。
+
+    几何：
+      · 缩放 = s0*scale（精确，不取整）
+      · 中心 = (x*W, y*H)
+      · 旋转 rot（与 cv2.getRotationMatrix2D 同向）
+      · 平移 t = 中心 - A·(nw/2, nh/2)
+
+    **纯整数平移**（无缩放残差、无旋转、t 为整数）时走快速切片路径，
+    与旧实现逐像素相同（老工程/静态布局零变化）。
+    """
+    import cv2
+    nh, nw = base.shape[:2]
+    x, y = float(lay["x"]), float(lay["y"])
+    sc, rot = float(lay["scale"]), float(lay["rot"])
+    s0 = max(W / w, H / h) if lay.get("cover") else min(W / w, H / h)
+    s = s0 * sc
+    cx, cy = x * W, y * H
+    kx = (w * s) / float(nw)
+    ky = (h * s) / float(nh)
+    if abs(rot) > 1e-9:
+        rad = math.radians(rot)
+        c_, s_ = math.cos(rad), math.sin(rad)
+    else:
+        c_, s_ = 1.0, 0.0
+    A = np.array([[c_ * kx, s_ * ky], [-s_ * kx, c_ * ky]], np.float64)
+    t = np.array([cx, cy], np.float64) - A @ np.array([nw / 2.0, nh / 2.0],
+                                                     np.float64)
+    # 快速路径：纯整数平移 → 与旧实现逐像素相同
+    if (abs(kx - 1.0) < 1e-9 and abs(ky - 1.0) < 1e-9
+            and abs(rot) < 1e-9
+            and abs(t[0] - round(t[0])) < 1e-9
+            and abs(t[1] - round(t[1])) < 1e-9):
+        ox, oy = int(round(t[0])), int(round(t[1]))
+        dx0, dy0 = max(0, ox), max(0, oy)
+        dx1, dy1 = min(W, ox + nw), min(H, oy + nh)
+        if dx1 <= dx0 or dy1 <= dy0:
+            return None
+        sx0, sy0 = dx0 - ox, dy0 - oy
+        return (base[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)],
+                dx0, dy0)
+    corners = np.array([[0.0, 0.0], [nw, 0.0], [0.0, nh], [nw, nh]],
+                       np.float64)
+    pts = corners @ A.T + t
+    x0 = int(math.floor(pts[:, 0].min()))
+    x1 = int(math.ceil(pts[:, 0].max()))
+    y0 = int(math.floor(pts[:, 1].min()))
+    y1 = int(math.ceil(pts[:, 1].max()))
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(W, x1), min(H, y1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    bw, bh = x1 - x0, y1 - y0
+    M = np.array([[A[0, 0], A[0, 1], t[0] - x0],
+                  [A[1, 0], A[1, 1], t[1] - y0]], np.float32)
+    if opaque:
+        _bm, _bv = cv2.BORDER_REPLICATE, None
+    else:
+        _bm, _bv = cv2.BORDER_CONSTANT, (0, 0, 0, 0)
+    arr = cv2.warpAffine(base, M, (bw, bh), flags=cv2.INTER_LINEAR,
+                         borderMode=_bm, borderValue=_bv)
+    return arr, x0, y0
+
+
 def _paste_prep(img, lay, W, H):
     """_paste_rgba 的无副作用前置段：resize/旋转/裁剪（**保持 u8**）。
     返回 (sub_rgb_u8, sub_a_u8, dx0, dy0, dx1, dy1, opaque) 或 None（画面外）。
@@ -2386,26 +2497,20 @@ def _paste_prep(img, lay, W, H):
     # `rgb`/`a` 现在是 `_merged` 的**视图**。下游 `_paste_over` 只读它们
     # （copyto 的 src / where 参数），不改写，所以安全。
     _merged = cv2.resize(img, (nw, nh), interpolation=interp)
-    rgb = _merged[..., :3]
-    a = _merged[..., 3]
-    ox, oy, rw, rh = layer_rect(w, h, W, H, lay)
-    if abs(rot) > 1e-6:
-        M = cv2.getRotationMatrix2D((nw / 2.0, nh / 2.0), rot, 1.0)
-        M[0, 2] += rw / 2.0 - nw / 2.0
-        M[1, 2] += rh / 2.0 - nh / 2.0
-        # 旋转也合并：4 通道一次 warpAffine，再用通道分别取。
-        # warpAffine 支持 CV_8UC4，且逐通道独立 → 与两次结果相同。
-        _mrot = cv2.warpAffine(_merged, M, (rw, rh),
-                               flags=cv2.INTER_LINEAR,
-                               borderValue=(0, 0, 0, 0))
-        rgb = _mrot[..., :3]
-        a = _mrot[..., 3]
-    dx0, dy0 = max(0, ox), max(0, oy)
-    dx1, dy1 = min(W, ox + rw), min(H, oy + rh)
-    if dx1 <= dx0 or dy1 <= dy0: return None
-    sx0, sy0 = dx0 - ox, dy0 - oy
-    sub_rgb = rgb[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
-    sub_a = a[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
+    # ★ 2026-12-20：亚像素定位（修「镜头放大时人物和背景会抖动」）。
+    #
+    # 原来这里是「layer_rect 整数 ox/oy 贴图」：nw 每帧变 1~3px，
+    # ox = round(cx - nw/2) 就跟着在 960 / 959.5 / 960.5 之间来回摆。
+    # 改走 `_affine_place_resized`（浮点缩放 + 亚像素平移 + 旋转）。
+    _opaque_src = bool(img[..., 3].min() == 255)
+    _placed = _affine_place_resized(_merged, w, h, lay, W, H,
+                                    opaque=_opaque_src)
+    if _placed is None: return None
+    _arr, dx0, dy0 = _placed
+    sub_rgb = _arr[..., :3]
+    sub_a = _arr[..., 3]
+    dx1 = dx0 + _arr.shape[1]
+    dy1 = dy0 + _arr.shape[0]
     opaque = bool(sub_a.min() == 255)
     # ★ v3.11.8：淡入淡出 —— 按 lay["alpha"] 缩放整块 alpha
     #
@@ -3646,44 +3751,26 @@ def paste_layer(canvas, img, lay):
             if alpha is not None:
                 # 模糊会让边缘渗进透明区，掩码同步柔化，避免硬接缝
                 alpha = cv2.GaussianBlur(alpha, (k, k), 0)
-    ox, oy, rw, rh = layer_rect(w, h, W, H, lay)
-    if rot == 0.0:
-        dx0, dy0 = max(0, ox), max(0, oy)
-        dx1, dy1 = min(W, ox + rw), min(H, oy + rh)
-        if dx1 <= dx0 or dy1 <= dy0: return canvas
-        sx0, sy0 = dx0 - ox, dy0 - oy
-        sub_rgb = rgb[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
-        dst = canvas[dy0:dy1, dx0:dx1]
-        if alpha is None: dst[...] = sub_rgb                  # 全不透明：直贴
-        else:
-            a2 = alpha[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
-            _over_rgba(dst, sub_rgb, a2)
-        return canvas
-    # rot!=0：绕素材中心旋转到扩充画幅（透明边界），再平移贴
-    rad = math.radians(rot)
-    ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
-    M = cv2.getRotationMatrix2D((nw / 2.0, nh / 2.0), rot, 1.0)
-    M[0, 2] += rw / 2.0 - nw / 2.0
-    M[1, 2] += rh / 2.0 - nh / 2.0
-    rgb = cv2.warpAffine(rgb, M, (rw, rh), flags=cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-    if alpha is not None:
-        # 旋转会把透明边界的 rgb 混进不透明边缘：alpha 同 warp 后必须再
-        # 乘回（warp 后的 rgb 边缘已被 0 污染），混合才正确
-        a2 = cv2.warpAffine(alpha, M, (rw, rh), flags=cv2.INTER_LINEAR,
-                            borderMode=cv2.BORDER_CONSTANT,
-                            borderValue=0)
+    # ★ 2026-12-20：亚像素定位（修「镜头放大时人物和背景会抖动」）。
+    #
+    # 原来 rot==0 走「整数 ox/oy 贴图」、rot!=0 走 getRotationMatrix2D，
+    # 两者都先 round 尺寸/位置 → 镜头放大时图层中心在 960/959.5/960.5
+    # 之间来回摆（实测 75 帧方向翻转 46 次）。
+    # 统一改走 `_affine_place_resized`（浮点缩放 + 亚像素平移 + 旋转）。
+    if alpha is None:
+        _rgba = np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)])
     else:
-        a2 = cv2.warpAffine(np.full((nh, nw), 255, np.uint8), M, (rw, rh),
-                            flags=cv2.INTER_LINEAR,
-                            borderMode=cv2.BORDER_CONSTANT,
-                            borderValue=0)
-    dx0, dy0 = max(0, ox), max(0, oy)
-    dx1, dy1 = min(W, ox + rw), min(H, oy + rh)
-    if dx1 <= dx0 or dy1 <= dy0: return canvas
-    sx0, sy0 = dx0 - ox, dy0 - oy
-    sl = (slice(sy0, sy0 + (dy1 - dy0)), slice(sx0, sx0 + (dx1 - dx0)))
-    _over_rgba(canvas[dy0:dy1, dx0:dx1], rgb[sl], a2[sl])
+        _rgba = np.dstack([rgb, alpha])
+    _placed = _affine_place_resized(_rgba, w, h, lay, W, H,
+                                    opaque=(alpha is None))
+    if _placed is None: return canvas
+    _arr, dx0, dy0 = _placed
+    _bh, _bw = _arr.shape[:2]
+    dst = canvas[dy0:dy0 + _bh, dx0:dx0 + _bw]
+    if bool(_arr[..., 3].min() == 255):
+        dst[...] = _arr[..., :3]                      # 全不透明：直贴
+    else:
+        _over_rgba(dst, _arr[..., :3], _arr[..., 3])
     return canvas
 
 
@@ -4712,9 +4799,13 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
                     # 外框由 layer_rect 直接算出（不需要像素扫描），
                     # 再把 lay 换算到小数组坐标系即可等价贴图。
                     _ih, _iw = int(img.shape[0]), int(img.shape[1])
-                    _ox, _oy, _rw, _rh = layer_rect(_iw, _ih, W, H, lay)
-                    _dx0, _dy0 = max(0, _ox), max(0, _oy)
-                    _dx1, _dy1 = min(W, _ox + _rw), min(H, _oy + _rh)
+                    # ★ 2026-12-20：外框用浮点几何的 floor/ceil（亚像素定位后
+                    # 实际绘制范围可能比整数 layer_rect 多出不到 1px）。
+                    _bx0, _by0, _bx1, _by1 = layer_bounds(_iw, _ih, W, H, lay)
+                    _dx0 = max(0, int(math.floor(_bx0)))
+                    _dy0 = max(0, int(math.floor(_by0)))
+                    _dx1 = min(W, int(math.ceil(_bx1)))
+                    _dy1 = min(H, int(math.ceil(_by1)))
                     if _dx1 <= _dx0 or _dy1 <= _dy0:
                         continue                       # 完全在画布外
                     _bw, _bh = _dx1 - _dx0, _dy1 - _dy0
