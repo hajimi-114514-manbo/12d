@@ -184,6 +184,20 @@ def proj_hash(proj, aid=None):
             # 多幕工程只算当前幕（与导出范围一致）
             if aid is not None and tr.get("aid") not in (None, aid):
                 continue
+            # ★ 2026-12-21：**轨道深度必须进指纹**（3D 视差 / 景深依赖它）。
+            #
+            # 原来哈希只遍历 clip，不读 track.depth —— 于是「只改轨道深度」
+            # （focus 的 BG=0.0 / FIG=0.9）不会改变 proj_hash，分段导出会
+            # 误判「工程没变」而复用旧段，景深改了却导出旧画面。
+            # 实测：8话 快照只补 depth 时 hash 恒为 1e64c5c0de4a。
+            #
+            # 无 depth 的轨道不写任何东西 —— 老工程哈希逐位不变。
+            _dep = tr.get("depth")
+            if _dep is not None and not isinstance(_dep, bool):
+                try:
+                    items.append("DEPTH:%.4f" % float(_dep))
+                except (TypeError, ValueError):
+                    pass
             for c in (tr.get("clips") or []):
                 cs = c.get("source") or {}
                 items.append("|".join([
