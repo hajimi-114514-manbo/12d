@@ -2120,7 +2120,14 @@ def _sanitize_effects(raw):
     所以按时刻存原指令，导出时按时刻 emit 回真实指令。
 
     校验：t 为有限浮点 >=0；cmd 必须是 str 且首 token 属于
-    `setTransform` / `setTempAnimation`（白名单，防脏值被执行）。脏项丢弃。
+    `setTransform` / `setTempAnimation` / `setFocus`
+    （白名单，防脏值被执行）。脏项丢弃。
+
+    ★ 2026-12-20：**白名单补 `setFocus`**（镜头聚焦 / 景深）。
+    原来只有 setTransform / setTempAnimation —— `focus.set` 写进
+    proj["effects"] 的 setFocus 指令一经过 sanitize（load_dir /
+    app.open_project / 重启）就被整条丢掉，景深配置随之消失。
+    实测：12-20 19:36 备份 9 条 setFocus -> sanitize 后 0 条。
     """
     out = []
     if not isinstance(raw, list): return out
@@ -2133,7 +2140,7 @@ def _sanitize_effects(raw):
         if not s or ":" not in s: continue
         head, _, body = s.partition(":")
         head = head.strip()
-        if head not in ("setTransform", "setTempAnimation"): continue
+        if head not in ("setTransform", "setTempAnimation", "setFocus"): continue
         body = body.strip()
         # 参数体必须像样：setTransform 要求是 JSON 对象；
         # setTempAnimation 要求是 JSON 数组。空的/乱写的一律丢
@@ -2297,12 +2304,28 @@ def _sanitize_tracks(tracks, proj_for_id, seen_clip_ids=None):
                 cc["id"] = cid
             seen_clip_ids.add(cid)
             clips.append(cc)
-        out.append({
+        _rec = {
             "id": tid, "kind": tr["kind"],
             "name": str(tr.get("name") or tid),
             "hidden": bool(tr.get("hidden", False)),
             "locked": bool(tr.get("locked", False)),
-            "clips": clips})
+            "clips": clips}
+        # ★ 2026-12-20：**轨道深度必须透传**（3D 视差 / 景深依赖它）。
+        #
+        # 原来这里只抄 id/kind/name/hidden/locked/clips —— `depth` 被丢了。
+        # 于是任何一次「加载 → 保存」（load_dir / app.open_project / 重启）
+        # 都会把 track.depth 抹掉：实测 8话 12-19 18:11 备份还有
+        # depth（BG 0.0 / FIG 0.9），12-20 19:36 备份里就没了，
+        # 景深随之失效（`focus.blur_for` 要求 depth 非 None）。
+        _dep = tr.get("depth")
+        if _dep is not None and not isinstance(_dep, bool):
+            try:
+                _depv = float(_dep)
+            except (TypeError, ValueError):
+                _depv = None
+            if _depv is not None:
+                _rec["depth"] = max(0.0, min(1.0, _depv))
+        out.append(_rec)
     return out
 
 
@@ -4108,4 +4131,3 @@ def remove_alpha_keyframe(clip, t, tol_ms=40.0):
     else:
         clip.pop("alpha_keyframes", None)
     return True, "已删除关键帧（剩 %d 帧）" % len(kfs)
-
