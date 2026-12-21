@@ -497,6 +497,11 @@ class PuppetSource(FrameSource):
     # v3.7.3：口型表 tag（= 该表所属 clip 标识）。同 ref 连续多 clip 时，
     # 渲染层靠它区分「换了台词」并强制重发 setLip；compose_frame 每帧灌。
     _lip_tag = ""
+    # Cubism 模型自己的动作/表情键集合。大多数模型使用角色前缀
+    #（anon/nf01、tomori/nf01），素世的 model.json 是裸键（nf01、smile03）。
+    # 由 _cubism2_atlas 读取，set_preset 统一做兼容归一化。
+    _l2d_motion_keys = frozenset()
+    _l2d_expression_keys = frozenset()
 
     def __init__(self, project_dir):
         # 相对路径解析（v3.8.11，见 _resolve_asset_path 的长注释）：
@@ -575,10 +580,57 @@ class PuppetSource(FrameSource):
         seek/撤销/重做后重设，不会残留错值。
         v3.5.11：真 L2D 渲染分支下，这两个字段直接透传给渲染后端。
         """
-        self._motion_id = str(motion_id or "")
-        self._expression_id = str(expression_id or "")
+        self._motion_id = self._normalize_cubism_key(
+            motion_id, self._l2d_motion_keys)
+        self._expression_id = self._normalize_cubism_key(
+            expression_id, self._l2d_expression_keys)
         self._l2d_motion = self._motion_id
         self._l2d_expression = self._expression_id
+
+    @staticmethod
+    def _normalize_cubism_key(value, keys):
+        """把工程的角色前缀键映射到模型实际键；无法确认则原样透传。
+
+        例如素世模型只声明 ``smile03``，工程和全局动作表使用
+        ``soyo/smile03``。其他角色模型声明了完整的 ``anon/smile03``，
+        因而不会被这个兼容逻辑改变。
+        """
+        v = str(value or "")
+        if not v or not keys or v in keys:
+            return v
+        if "/" in v:
+            short = v.rsplit("/", 1)[-1]
+            if short in keys:
+                return short
+        return v
+
+    @staticmethod
+    def _cubism_keys(model, field):
+        """Collect motion/expression names from flat and FileReferences JSON.
+
+        Cubism model manifests occur in both the app's flat lowercase form
+        and standard FileReferences form. Array entries use either Name/name
+        (or id/Id in some converted manifests); dictionaries use their keys.
+        """
+        values = []
+        if isinstance(model, dict):
+            values.append(model.get(field))
+            refs = model.get("FileReferences")
+            if isinstance(refs, dict):
+                refs_field = "Motions" if field == "motions" else "Expressions"
+                values.append(refs.get(refs_field))
+        keys = set()
+        for value in values:
+            if isinstance(value, dict):
+                keys.update(str(k) for k in value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        name = (item.get("Name") or item.get("name") or
+                                item.get("id") or item.get("Id"))
+                        if name:
+                            keys.add(str(name))
+        return frozenset(keys)
 
     def set_layout(self, layout):
         """v3.5.11：保留接口（布局由导出侧 _paste_rgba 应用）。
@@ -734,6 +786,11 @@ class PuppetSource(FrameSource):
             raise ValueError("model.json 解析失败: %s" % mj_path)
         if not isinstance(d, dict):
             raise ValueError("model.json 结构非法: %s" % mj_path)
+        # 模型级动作/表情键：不要假设所有角色都和全局 motion_table
+        # 使用同一种命名。素世模型的 motions 是裸键，其他模型通常带
+        # 角色前缀；set_preset 会据此做最小范围的兼容映射。
+        self._l2d_motion_keys = self._cubism_keys(d, "motions")
+        self._l2d_expression_keys = self._cubism_keys(d, "expressions")
         fr = d.get("FileReferences")
         holder = fr if isinstance(fr, dict) else d
         tex = None
