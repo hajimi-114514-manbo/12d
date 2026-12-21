@@ -221,7 +221,7 @@
   {
    "from": "3.11.1",
    "to": "3.12.0",
-   "file": "MuppetStudio-Update-v3.12.0-from-3.11.1.zip",
+   "file": "MuppetStudio-Update-v3.12.0-from-v3.11.1.zip",
    "sha256": "193890b4ecacdd21ec1155e7a1dd7926473cabe3df602d3be525ff8cd06cb921",
    "size": 1280389,
    "files": 107
