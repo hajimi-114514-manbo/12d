@@ -700,7 +700,17 @@ class Cubism2Adapter {
     //   由 state 命令的 motion 变化 / clip_frame_base 变化触发。
 
     let steps = 0;
-    const highK = (this._highK === undefined) ? -1 : this._highK;
+    let highK = (this._highK === undefined) ? -1 : this._highK;
+
+    // 换动作后的第一次推进（2026-12-22）：只有 k 回退（新 clip 的 k 归零）
+    // 才从头补步；k 继续增长时只补差额，避免把 fade 一次走完。
+    if (this._rewindPending) {
+      this._rewindPending = false;
+      if (target <= highK) {
+        this._highK = -1;
+        highK = -1;
+      }
+    }
 
     if (target < this._lastK) {
       // 记录回退（仅统计）
@@ -979,9 +989,24 @@ async function main() {
           const motionChanged = (cmd.motion &&
                                  String(cmd.motion) !== adapter._lastMotion);
           if (motionChanged || cmd.motion_switch) {
-            // ★ 状态换代：水位线 + generation 一起更新
-            adapter._highK = -1;
-            adapter._lastK = 0;
+            // ★★ 2026-12-22 修「切动作秒切无渐变」：
+            //
+            // 原来这里把水位线清成 `_highK = -1, _lastK = 0`。下一次
+            // advance/render 于是走 `steps = Math.max(1, target)` =
+            // `k + 1` 步 —— k=30 时一帧内连推 31 步（≈1.03s），
+            // SDK 的 fadeIn/fadeOut（500ms）在同一帧里跑完，
+            // 画面直接从旧动作瞬移到新动作末态：观感就是「动作秒切」。
+            //
+            // 实测（soyo nf01->smile03, 33ms/帧）：
+            //   k=3  切换（补 4 步, 133ms）-> 切后有 4 帧过渡尾巴
+            //   k=15 切换（补 16 步）      -> 切点跳变 6.75，下一帧就回稳
+            //   k=30 切换（补 31 步）      -> 切点跳变 4.68，下一帧就回稳
+            //
+            // 现在只打「换代」标记：真正需要从头补步的只有 k 归零
+            //（新 clip 起点），由 renderFrame / advance 在检测到
+            // target <= highK 时处理。k 继续增长时只补差额（正常为 1 步），
+            // 淡入淡出按真实时间走完。
+            adapter._rewindPending = true;
             adapter._lastMotion = String(cmd.motion || '');
             adapter._generation = (adapter._generation || 0) + 1;
           }
@@ -1031,7 +1056,16 @@ async function main() {
         // 我们不追帧（避免长耗时），直接标记 _lastK 对齐。
         // ★★★ 与 renderFrame 同一套水位线策略（见 renderFrame 的注释）
         let steps = 0;
-        const highK = (adapter._highK === undefined) ? -1 : adapter._highK;
+        let highK = (adapter._highK === undefined) ? -1 : adapter._highK;
+
+        // 同上：换动作后首次推进，只有 k 回退才从头补步
+        if (adapter._rewindPending) {
+          adapter._rewindPending = false;
+          if (target <= highK) {
+            adapter._highK = -1;
+            highK = -1;
+          }
+        }
 
         if (target < adapter._lastK) {
           adapter._stats_back = (adapter._stats_back || 0) + 1;

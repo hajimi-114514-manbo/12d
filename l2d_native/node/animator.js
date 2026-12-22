@@ -771,6 +771,22 @@ class VirtualClock {
 //
 //   fade_in / fade_out（毫秒）：切换表情时线性过渡。
 //   实现：记录 from/to 两组参数值 + 起止时间，update 时按进度插值。
+// Cubism 2 常见参数的中性值（旧表情的 set 参数淡出目标）
+const NEUTRAL_PARAM = {
+  PARAM_EYE_L_OPEN: 1.0, PARAM_EYE_R_OPEN: 1.0,
+  PARAM_EYE_L_SMILE: 0.0, PARAM_EYE_R_SMILE: 0.0,
+  PARAM_MOUTH_OPEN_Y: 0.0,
+};
+function _neutral(id, base) {
+  if (Object.prototype.hasOwnProperty.call(NEUTRAL_PARAM, id)) {
+    return NEUTRAL_PARAM[id];
+  }
+  if (/_OPEN$/.test(id)) {
+    return (typeof base === 'number' && base >= 0.5 && base <= 4) ? base : 1.0;
+  }
+  return 0.0;
+}
+
 class Expression {
   constructor(model, L2D) {
     this.model = model;
@@ -783,17 +799,22 @@ class Expression {
     this.fadeMs = 0;
     this.fadeT = 0;          // 已流逝（秒）
     this.fading = false;
-    // 快照（fade 起点值）
+    // 快照（fade 起点值，切换瞬间画面上的实际参数值）
     this._snap = null;
-    this._base = null;       // 动作阶段写出的基线值（mult 用）
-    // ★ 历史见过的所有 mult 参数 id（v3.11.3）
+    this._base = null;       // 动作阶段写出的基线值（mult/add 用）
+    // ★ 历史见过的所有表情参数 id（v3.11.3 + 2026-12-22 扩展）
     //
     // 为什么需要：captureBase() 原来遍历 this.params（当前表情的参数），
     // 表情清空后 this.params = [] -> _base 不再刷新 -> 陈旧值污染。
     // 实测后果：切回空表情后 EYE_OPEN 永久卡在 0.0002，
     // 之后所有表情都失效（眼睛永远闭着）。
     this._baseKeys = null;
-    this._applied = new Set();   // 本表情实际写过的 mult 参数 id
+    // 当前实际生效的全部参数定义（新表情参数 + 旧表情淡出项）
+    this._targets = null;
+    // 上一帧表情写过的参数 -> 写入前的干净动作基线。
+    // 下一帧 qm.updateParam() 之前由 Animator.step 调 restoreBase() 还原，
+    // 保证动作未驱动的参数也不被表情输出污染。
+    this._appliedBase = {};
     this.stats = { loads: 0, applies: 0, mult: 0, set: 0, add: 0 };
   }
 
@@ -840,110 +861,98 @@ class Expression {
    * 若 base 取当前值，会变成 1.0×0.75=0.75，0.75×0.47=0.353，0.353×0.8=0.28
    * 逐次衰减，最终眼睛全闭（serious01 实测到 0.000）。
    */
+  /** 在 qm.updateParam() 之前调用：还原上一帧表情写过的参数为干净基线 */
+  restoreBase() {
+    const ap = this._appliedBase;
+    if (!ap) return;
+    for (const id of Object.keys(ap)) {
+      try { this.model.setParamFloat(id, ap[id]); } catch (e) {}
+    }
+    this._appliedBase = {};
+  }
+
   captureBase() {
     if (!this._base) this._base = {};
     if (!this._baseKeys) this._baseKeys = new Set();
     // ★ 只捕获「动作刚写的值」。
     //
     // 时序保证（Animator.step）：
+    //   expr.restoreBase() -> 把上帧表情输出还原成干净动作基线
     //   qm.updateParam()   -> 动作写参数（眼睛 = 1.0）
     //   expr.captureBase() -> 此刻读到的就是动作值
-    //   expr.update()      -> 乘/设为表情值
+    //   expr.update()      -> 从切换快照平滑插值到表情目标
     //
-    // 所以 captureBase 必须在 expr.update 之前，且**每帧都做**。
-    //
-    // ★★ v3.11.3 修 bug：遍历 `_baseKeys` 而不是 `this.params`
-    //
-    // 原来遍历 this.params（当前表情的参数列表）。切回空表情时
-    // set('', null) 把 this.params = []，于是整个循环跳过，
-    // _base 停留在「上一帧表情输出」的污染值上。
-    //
-    // 实测后果（连续切表情）：
-    //   起始 nf01     EYE 1.0000
-    //   切 smile02    EYE 0.0000
-    //   切回空        EYE 0.0002   ← 应该 1.0
-    //   切 angry01    EYE 0.0088
-    //   切回空2       EYE 0.0000   ← 永久卡死，后续所有表情失效
-    //
-    // 现在维护 `_baseKeys`（历史见过的所有 mult 参数），即使当前表情
-    // 为空也持续刷新基线。
-    const keys = (this.params && this.params.length)
-      ? this.params.map(p => p.id)
-      : Array.from(this._baseKeys);
+    // 遍历 `_targets ∪ _baseKeys`（而不是 `this.params`）：切回空表情时
+    // 当前参数列表为空，也要把旧表情写过的参数继续淡回中性并刷新基线。
+    const keys = [];
+    if (this._targets) {
+      for (const id of Object.keys(this._targets)) keys.push(id);
+    }
+    for (const id of this._baseKeys) {
+      if (keys.indexOf(id) < 0) keys.push(id);
+    }
     for (const id of keys) {
       try {
         let v = this.model.getParamFloat(id);
-        if (typeof v !== 'number' || isNaN(v)) v = 1.0;
-        // mult 参数的合法范围通常是 0~2，超出说明被污染了
-        if (v < -0.01 || v > 4) v = 1.0;
+        if (typeof v !== 'number' || isNaN(v) || v < -0.01 || v > 4) {
+          v = _neutral(id, 1.0);
+        }
         this._base[id] = v;
         this._baseKeys.add(id);
       } catch (e) {
-        this._base[id] = 1.0;
+        this._base[id] = _neutral(id, 1.0);
         this._baseKeys.add(id);
       }
     }
   }
 
-  /** 设置表情（带 fade 起点快照） */
+  /** 设置表情（先拍旧表情快照，再平滑过渡到新表情目标） */
   set(name, parsed) {
-    // ★ 切换表情前，把「旧表情乘过的 mult 参数」还原成基线
-    //
-    // 实测 bug（2026-12-12）：
-    //   anon/smile02  EYE mult 0    -> 眼睛变 0
-    //   anon/smile01  无眼睛参数     -> 眼睛应回到 1.0，实际是 0.038
-    //   因为 smile01 不写眼睛，上一表情的 0 就残留下来了。
-    //
-    // 修法：切表情时用 _base（动作基线）把旧的 mult 参数写回去。
-    // ★ 还原「上一个表情」写过的所有 mult 参数（不是新表情的）
-    //
-    // 实测 bug：anon/smile02（EYE mult 0）-> anon/smile01（无眼睛参数）
-    //   smile01 的 params 里没有 EYE，所以按「新表情参数」还原不到它，
-    //   眼睛残留 0.038（几乎闭上）。
-    //
-    // 正确：维护 _applied（本表情实际写过的 mult 参数），切换时
-    // 按它还原成 _base 里的动作基线。
-    if (this._applied && this._applied.size) {
-      if (!this._base) this._base = {};
-      for (const id of this._applied) {
-        try {
-          // ★ v3.11.3：_base 缺失时用「模型当前值」兜底。
-          //
-          // 模型当前值是「动作刚写的」，比陈旧 _base 可靠。
-          // 但若当前值已被表情污染成 0，就退回 1.0（mult 的中性值）。
-          let base = this._base[id];
-          if (base === undefined) {
-            base = this.model.getParamFloat(id);
-            if (typeof base !== 'number' || isNaN(base)
-                || base < -0.01 || base > 4) {
-              base = 1.0;
-            }
-          }
-          this.model.setParamFloat(id, base);
-        } catch (e) {}
-      }
-      this._applied.clear();
+    // ★★ 2026-12-22 修「表情切换硬切」：
+    //   ① 必须在**任何参数还原之前**拍快照，拿到「旧表情当前画面值」；
+    //      原实现先还原旧 mult 参数再拍快照，导致 fade 从基线开始，
+    //      视觉上先瞬间跳回中性再淡入，仍是硬切。
+    //   ② 旧表情写过、新表情未提及的参数（如 smile02 的 EYE_SMILE /
+    //      BROW_Y）不能留着，必须作为「淡出到中性」的遗留项一起插值，
+    //      否则两套表情叠加污染（笑眼 + 思考）。
+    //   ③ 切到空表情（default）也走 fade，而不是立即清空。
+    const hasNew = !!(parsed && parsed.params && parsed.params.length);
+    const keys = new Set(this._baseKeys || []);
+    if (this._targets) {
+      for (const id of Object.keys(this._targets)) keys.add(id);
     }
-    this.curName = String(name || '');
-    if (!parsed || !parsed.params || !parsed.params.length) {
-      // 空表情：清掉（相当于 default）
-      this.params = [];
-      this.fading = false;
-      return false;
+    if (hasNew) {
+      for (const p of parsed.params) keys.add(p.id);
     }
-    // 拍快照：当前这些参数的现值
     const snap = {};
-    for (const p of parsed.params) {
-      try { snap[p.id] = this.model.getParamFloat(p.id); }
-      catch (e) { snap[p.id] = 0; }
+    for (const id of keys) {
+      try { snap[id] = this.model.getParamFloat(id); }
+      catch (e) { snap[id] = 0; }
     }
     this._snap = snap;
-    this.params = parsed.params;
-    this.fadeMs = parsed.fadeIn || 0;
+
+    const newIds = new Set(hasNew ? parsed.params.map(p => p.id) : []);
+    const targets = {};
+    if (hasNew) {
+      for (const p of parsed.params) targets[p.id] = p;
+    }
+    if (this._targets) {
+      for (const id of Object.keys(this._targets)) {
+        if (!newIds.has(id)) {
+          // 旧表情遗留参数：淡回中性（_OPEN 类回动作基线，其余回 0）
+          targets[id] = { id: id, val: 0, calc: 'neutral' };
+        }
+      }
+    }
+
+    this.curName = String(name || '');
+    this.params = hasNew ? parsed.params : [];
+    this._targets = targets;
+    this.fadeMs = hasNew ? (parsed.fadeIn || 0) : 500;
     this.fadeT = 0;
-    this.fading = this.fadeMs > 0;
-    this.stats.loads += 1;
-    return true;
+    this.fading = this.fadeMs > 0 && Object.keys(targets).length > 0;
+    if (hasNew) this.stats.loads += 1;
+    return hasNew;
   }
 
   /**
@@ -951,76 +960,48 @@ class Expression {
    * @param {number} dtSec 本帧时长（秒）
    */
   update(dtSec) {
-    if (!this.enabled || !this.params.length) return;
-    // fade 进度（0~1）
+    if (!this.enabled || !this._targets) return;
+    // fade 进度（0~1），用 smoothstep：两端速度为 0，与 WebEngine
+    // stage_preview.html 的 _poseApply 一致
     let a = 1.0;
     if (this.fading) {
       this.fadeT += dtSec;
       const ms = Math.max(1, this.fadeMs);
-      a = Math.min(1.0, (this.fadeT * 1000) / ms);
-      if (a >= 1.0) this.fading = false;
+      const x = Math.min(1.0, (this.fadeT * 1000) / ms);
+      a = x * x * (3 - 2 * x);
+      if (x >= 1.0) {
+        this.fading = false;
+        this._snap = null;
+      }
     }
-    for (const p of this.params) {
+    for (const p of Object.values(this._targets)) {
+      const id = p.id;
+      // ★ 必须用「动作产出的基线」，不是「当前值」（否则 mult 逐帧衰减）
+      const base = (this._base && this._base[id] !== undefined)
+        ? this._base[id] : _neutral(id, 1.0);
+      let target;
+      if (p.calc === 'mult') {
+        target = base * p.val;
+        this.stats.mult += 1;
+      } else if (p.calc === 'add') {
+        target = base + p.val;
+        this.stats.add += 1;
+      } else if (p.calc === 'neutral') {
+        target = _neutral(id, base);
+        this.stats.set += 1;
+      } else {
+        target = p.val;
+        this.stats.set += 1;
+      }
+      const from = (this._snap && this._snap[id] !== undefined)
+        ? this._snap[id] : target;
+      const v = a >= 1.0 ? target : (from + (target - from) * a);
       try {
-        // ★ 必须用「动作产出的基线」，不是「当前值」
-        //
-        // 原实现用 this.model.getParamFloat(p.id) 当 base：
-        //   第 1 帧：0.75（动作值）x 0.75 = 0.5625
-        //   第 2 帧：0.5625（上一帧被表情改过）x 0.75 = 0.42
-        //   -> 逐帧衰减，眼睛越来越闭（实测 0.738 -> 0.562 -> 再降）
-        //
-        // 正确：base 应该是**动作这一帧写的值**。因为 step 的顺序是
-        //   motion.updateParam()  <- 动作写 PARAM_EYE_*_OPEN = 0.75
-        //   expr.update()        <- 我们乘 0.75 -> 0.5625
-        //   blink.update()       <- 再乘眨眼系数
-        // 所以 expr.update 只要读「当前值」就是动作值 —— 前提是
-        // **每帧动作都会重写这些参数**。
-        //
-        // ★★★ 关键：mult 的 base 必须是「动作写入的基线」，
-        //      绝不能是「上一帧表情写回的值」（会累积衰减）。
-        //
-        // 实测教训（2026-12-12）：
-        //   连续切表情 angry01(0.75) -> angry02(0.47) -> smile01(0.8)
-        //   若 base 取 current：
-        //     1.0 x 0.75 = 0.750       (angry01)
-        //     0.750 x 0.47 = 0.353     (angry02)  <- 应该是 0.47
-        //     0.353 x 0.8 = 0.282      (smile01)  <- 应该是 0.80
-        //   逐次衰减，最终眼睛全闭（实测 serious01 到 0.000）。
-        //
-        // 正确做法：在**动作阶段之后、表情阶段之前**，把动作写出的值
-        // 存成基线（_exprBase）。表情每次都在基线上算，不读自己的输出。
-        //
-        // 实现：Animator.step 里在 expr.update 之前调 expr.captureBase()
-        let base;
-        if (p.calc === 'mult') {
-          base = (this._base && this._base[p.id] !== undefined)
-            ? this._base[p.id]
-            : 1.0;
-        } else {
-          base = (this._snap && this._snap[p.id] !== undefined)
-            ? this._snap[p.id] : 0.0;
-        }
-        let target;
-        if (p.calc === 'mult') {
-          target = base * p.val;
-          this.stats.mult += 1;
-        } else if (p.calc === 'add') {
-          target = base + p.val;
-          this.stats.add += 1;
-        } else {
-          target = p.val;
-          this.stats.set += 1;
-        }
-        // fade：从「切换瞬间的快照」插值到 target
-        const snapV = (this._snap && this._snap[p.id] !== undefined)
-          ? this._snap[p.id] : base;
-        const v = (a >= 1.0) ? target : (snapV + (target - snapV) * a);
-        this.model.setParamFloat(p.id, v);
-        if (p.calc === 'mult') {
-          this._applied.add(p.id);
-          if (!this._baseKeys) this._baseKeys = new Set();
-          this._baseKeys.add(p.id);
-        }
+        // 记录写入前的干净基线，供下帧 restoreBase() 还原
+        this._appliedBase[id] = base;
+        this.model.setParamFloat(id, v);
+        if (!this._baseKeys) this._baseKeys = new Set();
+        this._baseKeys.add(id);
         this.stats.applies += 1;
       } catch (e) { /* 参数不存在 */ }
     }
@@ -1028,6 +1009,7 @@ class Expression {
 
   clear() {
     this.params = [];
+    this._targets = null;
     this.curName = '';
     this._snap = null;
     this.fading = false;
@@ -1039,6 +1021,7 @@ class Expression {
       n_params: this.params.length,
       fading: this.fading,
       fade_ms: this.fadeMs,
+      fade_t: this.fadeT,
       stats: Object.assign({}, this.stats),
     };
   }
@@ -1149,6 +1132,13 @@ class Animator {
     const dt = (dtMs || 33.333) / 1000;
     this.tSec += dt;
     this.dtSec = dt;
+
+    // ⓪-1 ★ 先还原上一帧表情写过的参数为干净动作基线（2026-12-22）
+    //   必须在 qm.updateParam() 之前：这样动作未驱动的参数也不会残留
+    //   上帧表情输出，随后 captureBase() 读到的才是纯动作基线。
+    if (this.expr && this.expr.restoreBase) {
+      this.expr.restoreBase();
+    }
 
     // ⓪ ★ 先把 SDK 的用户时钟拨到本帧的虚拟时刻
     //

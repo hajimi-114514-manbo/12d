@@ -37,6 +37,14 @@
 const fs = require('fs');
 const path = require('path');
 
+// 去掉角色前缀（`soyo/smile03` -> `smile03`）。仅用于**双方都只剩裸名**
+// 的比较：完整键优先命中（见 _motionArr），只有完整键找不到时才退到裸名。
+function _stripPrefix(name) {
+  const s = String(name || '');
+  const idx = s.lastIndexOf('/');
+  return idx < 0 ? s : s.slice(idx + 1);
+}
+
 // ══════════════════════════════════════════════════════════
 //  StateController：管理动作 / 表情 / 口型
 // ══════════════════════════════════════════════════════════
@@ -121,7 +129,7 @@ class StateController {
 
   // ── 动作组名 -> .mtn 绝对路径 ────────────────
   _motionPath(group) {
-    const arr = (this.mj.motions || {})[group];
+    const arr = this._motionArr(group);
     if (!arr || !arr.length) return null;
     const f = arr[0].file;
     if (!f) return null;
@@ -129,12 +137,45 @@ class StateController {
     return fs.existsSync(p) ? p : null;
   }
 
+  // ★ v3.11.27：**角色前缀回退**（工程用 soyo/smile03，模型是裸键 smile03）
+  //
+  // 素世等模型的 model.json 用**裸键**（`smile03`），而工程 clip 与全局
+  // 动作表用**角色前缀**（`soyo/smile03`）。原来按 group 直接查表 ->
+  // 查不到 -> 动作不播 -> 立绘冻在默认姿势（用户看到的「木桩」）。
+  //
+  // 规则与 Python 侧 cubism_keys.normalize_key 一致：
+  //   ① 完整键命中 -> 原样用（anon/tomori 等带前缀模型不受影响）
+  //   ② 未命中且斜杠后的裸名在模型里 -> 用裸名
+  //   ③ 都不在 -> 返回 null（保持既有「未知动作」语义）
+  _motionArr(group) {
+    const motions = this.mj.motions || {};
+    const hit = motions[group];
+    if (hit) return hit;
+    const idx = String(group || '').lastIndexOf('/');
+    if (idx < 0) return null;
+    const short = String(group).slice(idx + 1);
+    const byShort = motions[short];
+    return byShort || null;
+  }
+
   // ── 表情名 -> .mtn/.exp 绝对路径 ─────────────
   _exprPath(name) {
     const arr = (this.mj.expressions || []);
+    // ① 精确匹配优先
     for (const it of arr) {
       const n = it.name || it.Name || '';
       if (n === name) {
+        const f = it.file || it.File || '';
+        if (!f) return null;
+        const p = path.normalize(path.join(this.baseDir, f));
+        return fs.existsSync(p) ? p : null;
+      }
+    }
+    // ② 精确没命中才退到「裸名相同」（工程 soyo/smile03 vs 模型 smile03）
+    const want = _stripPrefix(name);
+    for (const it of arr) {
+      const n = it.name || it.Name || '';
+      if (n && _stripPrefix(n) === want) {
         const f = it.file || it.File || '';
         if (!f) return null;
         const p = path.normalize(path.join(this.baseDir, f));
@@ -228,23 +269,25 @@ class StateController {
         }
       }
 
-      // ② 表情
+      // ② 表情（2026-12-22 修「表情切换硬切」）
       //
-      // Cubism 2 的 expression 也是 .mtn（参数覆盖曲线）。
-      // 用独立队列会与动作冲突，所以走「同队列但后启动」的方式：
-      // 动作先启动，表情后启动 -> 表情在参数上覆盖动作。
+      // 原来这里调 _applyExpressionFile(ep) 用 setParamFloat 直接硬写表情参数；
+      // 紧接着 renderer.js 的 state 命令又调 animator.expr.setExpression()，
+      // 后者拍 fade 起点快照时读到的已经是**硬写后的新表情值**，
+      // 于是 fade 从 target 到 target，500ms 渐变被完全抵消 -> 硬切。
+      // 更糟的是它把 calc:"mult" 当赋值、也不还原旧表情的 set 参数。
       //
-      // 但这样表情播完会停。实测发现表达式文件通常只有 1~2 帧参数，
-      // 所以用 setParamFloat 直接设更可靠（见 _applyExpression）。
-      if (ex && ex !== this.curExpression) {
-        const ep = this._exprPath(ex);
-        if (ep) {
-          const okE = this._applyExpressionFile(ep);
-          this.curExpression = ex;
-          this.stats.expr_loads++;
-          out.changed.expression = { name: ex, ok: okE };
-        } else {
+      // 现在表情参数**完全交给 animator.js 的 Expression 状态机**
+      // （支持 calc mult/set/add + fade_in 平滑 + 旧参数淡出），
+      // 这里只维护 curExpression 供 snapshot/诊断使用，不再碰模型参数。
+      if (ex !== this.curExpression) {
+        const ep = ex ? this._exprPath(ex) : null;
+        this.curExpression = ex;
+        if (ex && !ep) {
           out.changed.expression = { name: ex, err: '文件不存在' };
+        } else {
+          this.stats.expr_loads++;
+          out.changed.expression = { name: ex, ok: !!ep, via: 'animator.expr' };
         }
       }
 
@@ -275,11 +318,11 @@ class StateController {
     return out;
   }
 
-  // ── 应用表情文件（直接写参数） ────────────────
+  // ── 应用表情文件（已停用，仅保留兼容） ──────────
   //
-  // Cubism 2 的 .exp.json 通常是：
-  //   {"type":"Live2D Expression","params":[{"id":"PARAM_X","val":1.0,"calc":"set"},...]}
-  // 用 setParamFloat 直接设，不占动作队列。
+  // 2026-12-22：表情改由 animator.js 的 Expression 状态机统一处理
+  // （calc mult/set/add + fade_in 平滑 + 旧参数淡出），本方法不再被
+  // setState 调用。直接 setParamFloat 会破坏 fade 快照并造成硬切。
   _applyExpressionFile(p) {
     try {
       const raw = fs.readFileSync(p, 'utf8');
