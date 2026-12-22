@@ -22,6 +22,7 @@ import sys
 import threading
 
 import numpy as np
+import cubism_keys
 
 _V_DIR = os.path.dirname(os.path.abspath(__file__))
 if _V_DIR not in sys.path: sys.path.insert(0, _V_DIR)
@@ -45,9 +46,23 @@ class L2DPrefetch(object):
         motion/expression 统一成字符串：工程里字段可能是 None（缺省）或
         ""（空串），两者语义都是「无」，必须归一成同一个键，否则
         预渲染写 ""、查询用 None 就会 miss（实测踩过）。
+
+        ★ v3.11.27：**动作/表情名也按模型实际键归一化**。
+
+        素世模型的 model.json 用裸键（`smile03`），工程 clip 用角色前缀
+        （`soyo/smile03`）。渲染侧（Node/页面）现在会自己剥前缀，所以
+        **渲染出来的画面**只取决于归一化后的名字。
+
+        缓存键若还用原始名，就会出现：
+            写入键 (path, "soyo/smile03", "")
+            查询键 (path, "smile03", "")        <- PuppetSource 传归一化后的
+        两边对不上 -> 永久 miss -> 立绘退回剪影占位卡（用户报「立绘没了」）。
+        所以键和渲染参数都用归一化后的名字，两边自然对齐。
         """
         p = os.path.normpath(str(model_path or "")).lower()
-        return (p, str(motion or ""), str(expression or ""))
+        return (p,
+                cubism_keys.normalize_motion(motion, model_path),
+                cubism_keys.normalize_expression(expression, model_path))
 
     @staticmethod
     def clip_key(clip):
@@ -58,11 +73,22 @@ class L2DPrefetch(object):
                                      clip.get("expression"))
 
     # ---------------- 预渲染 ----------------
-    def build(self, proj, force=False):
+    def build(self, proj, force=False, render_size=None):
         """主线程调用：收集全工程立绘状态并逐一渲染。
 
         返回本次缓存里可用的状态数；渲染器不可用时返回 0（导出侧自动
         回退占位卡/原有路径，不阻断导出）。
+
+        ★ v3.11.27：**render_size** —— 按实际输出尺寸渲染。
+
+        原来调 `shared_renderer()` 不带尺寸 -> 渲染器按默认 1920x1080 建。
+        而预览只需要 800x450（4 倍少算），于是：
+          ① 预渲染每张都按 1080p 出图（慢 4 倍、内存 4 倍）
+          ② 泵随后按 800x450 请求 -> `shared_renderer` 发现尺寸变了 ->
+             **整个渲染器重建**（关掉旧的、建新的）-> 预览第一帧额外卡一下
+
+        传入 render_size 后，预渲染与泵用同一个尺寸，渲染器不再重建。
+        缺省（None）保持原行为（1920x1080），导出侧语义不变。
 
         v3.8.3 修「导出视频不渲染 L2D」（**真实缺陷，用户实测报告**）：
         原实现开头是
@@ -94,9 +120,11 @@ class L2DPrefetch(object):
 
         # ---- 只渲染缓存里还没有的状态（增量补齐）----
         with self._lock:
+            # ★ v3.11.27：过滤也用**归一化后的键**（与写入/查询同口径）。
+            # 否则已缓存的状态会被判成「缺失」-> 每帧重复渲染 -> 预览更卡。
             pending = [k for k in keys
-                       if (os.path.normpath(str(k[0])).lower(),
-                           k[1], k[2]) not in self._cache]
+                       if L2DPrefetch.state_key(k[0], k[1], k[2])
+                       not in self._cache]
         if not pending and not force:
             # 全都已缓存：直接返回，不重复渲染（这条才是原实现的
             # 幂等快路径，但不再因为「本次没有新状态」就永久锁死）
@@ -108,7 +136,7 @@ class L2DPrefetch(object):
         except Exception:
             # 渲染器模块都导不进来：不置 _built，下次重试
             return 0
-        rd = L2R.shared_renderer()
+        rd = L2R.shared_renderer(render_size)
         if rd is None or not rd.ready():
             # **关键**：渲染器未就绪时不置 _built，下次调用还能再试
             return len(self._cache)
@@ -122,11 +150,18 @@ class L2DPrefetch(object):
             try:
                 ref = rd.register(model_path)
                 if not ref: continue
-                img = rd.render({"ref": ref, "motion": motion,
-                                 "expression": expression})
+                # ★ v3.11.27：**渲染参数也用归一化后的名字**。
+                # 键（state_key）与渲染参数必须一致 —— 否则存进去的图
+                # 对应的是「剥前缀前的名字」，而查询用的是剥前缀后的。
+                # 画面本身由渲染侧兜底剥前缀，键则由这里统一，
+                # 两边对齐后不会 miss。
+                _mo = cubism_keys.normalize_motion(motion, model_path)
+                _ex = cubism_keys.normalize_expression(expression, model_path)
+                img = rd.render({"ref": ref, "motion": _mo,
+                                 "expression": _ex})
                 if img is not None and getattr(img, "size", 0):
-                    out[(os.path.normpath(str(model_path)).lower(),
-                         motion, expression)] = img
+                    out[L2DPrefetch.state_key(model_path, motion,
+                                             expression)] = img
             except Exception:
                 continue
         with self._lock:
@@ -209,6 +244,6 @@ def prefetch():
         return _PREFETCH
 
 
-def build_for_project(proj, force=False):
+def build_for_project(proj, force=False, render_size=None):
     """便捷入口：主线程调用，预渲染整工程立绘状态。"""
-    return prefetch().build(proj, force=force)
+    return prefetch().build(proj, force=force, render_size=render_size)

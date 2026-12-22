@@ -2971,6 +2971,62 @@ _CACHE_LOCK = threading.RLock()
 #
 # 锁只在「设状态 + 取一帧」这一小段持有，不含 resize/paste 等重活，
 # 对并行度影响有限（实测待验）。
+
+class _PerSourceLocks(object):
+    """按 source 对象分派的取帧锁（v3.11.27）。
+
+    ## 为什么要改
+
+    原来只有一把全局 `_FRAME_STATE_LOCK`，所以**所有**素材的
+    「set_preset + frame」都串行。预览一帧里有 3 个立绘，各自是不同
+    模型（不同 Node 进程），实测：
+
+        串行取帧   30.96 ms
+        并行取帧   18.10 ms   （1.71x，像素逐帧一致 mean_diff=0）
+
+    全局锁把这个收益完全吃掉了。
+
+    ## 为什么可以按对象拆
+
+    竞态的根源是「**同一个** source 对象被两个线程同时改状态」：
+    SourceManager 按路径缓存，同一路径永远返回同一个对象，而
+    PuppetSource 的 motion/expression/lip 是它的可变字段。
+
+    所以真正的互斥粒度是**对象**，不是全局：
+      · 同一个模型的两个 clip -> 必须串行（否则爆脸）
+      · 不同模型 -> 各自独立，可并行
+
+    ## 语义保持
+
+    `with lock_for(src):` 与原来的 `with _FRAME_STATE_LOCK:` 等价 ——
+    同一把锁保护同一个对象，跨对象互不阻塞。锁对象按 id 缓存，
+    并持有强引用防 id 复用（否则 A 的锁被 B 拿到，反而互相踩）。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._map = {}          # id(src) -> (src, RLock)
+
+    def lock_for(self, src):
+        k = id(src)
+        with self._lock:
+            ent = self._map.get(k)
+            if ent is not None and ent[0] is src:
+                return ent[1]
+            lk = threading.RLock()
+            self._map[k] = (src, lk)
+            # 兜底上限：极端情况下别让字典无限涨
+            if len(self._map) > 256:
+                for old_k in list(self._map)[:64]:
+                    self._map.pop(old_k, None)
+            return lk
+
+    def clear(self):
+        with self._lock:
+            self._map.clear()
+
+
+_SOURCE_LOCKS = _PerSourceLocks()
 _FRAME_STATE_LOCK = threading.RLock()
 
 _BG_CACHE = {}
@@ -3215,8 +3271,10 @@ def _frame_of_clip(clip, t, src_get, tr=None, proj=None, aid=None):
     这里不能只调 frame_of —— 它还要设口型，而口型也是可变状态。
     """
     try:
-        with _FRAME_STATE_LOCK:
-            src = src_get(clip["source"])
+        src = src_get(clip["source"])
+        # ★ v3.11.27：锁按**源对象**分派（不同模型可并行取帧）。
+        # 同一模型的两个 clip 仍然互斥 -> 爆脸防护不变。
+        with _SOURCE_LOCKS.lock_for(src):
             setp = getattr(src, "set_preset", None)
             if callable(setp):
                 setp(clip.get("motion", ""), clip.get("expression", ""))
@@ -4116,8 +4174,11 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
                 # v3.8.2：**整段持取帧锁**（见 _FRAME_STATE_LOCK 的说明）。
                 # 原来 set_preset 与 frame 之间没有保护，多 worker 下
                 # 会读到别的线程设的 motion/expression -> 「爆脸」。
-                with _FRAME_STATE_LOCK:
-                    src = src_get(clip["source"])
+                src = src_get(clip["source"])
+                # ★ v3.11.27：锁按**源对象**分派 —— 不同模型的立绘可以
+                # 并行取帧（预览一帧 3 个立绘，实测 30.96 -> 18.10 ms），
+                # 同一模型的两个 clip 仍然互斥 -> 爆脸防护不变。
+                with _SOURCE_LOCKS.lock_for(src):
                     # v3.5.11：L2D 源必须先按 clip 灌 motion/expression，否则
                     # 查询预渲染缓存用的键是空的 -> miss -> 退回占位卡（剪影）。
                     # FX 分支同样处理，两条路径都要有。
@@ -4314,8 +4375,9 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
             try:
                 # v3.8.2：**整段持取帧锁**（见 _FRAME_STATE_LOCK 的说明）。
                 # 分层路径与无滤镜路径是同一套取帧语义，竞态也一模一样。
-                with _FRAME_STATE_LOCK:
-                    src = src_get(clip["source"])
+                src = src_get(clip["source"])
+                # ★ v3.11.27：锁按源对象分派（不同模型可并行取帧）
+                with _SOURCE_LOCKS.lock_for(src):
                     # v3.5.11：真 L2D 源按自身 clip 的 motion/expression 渲染
                     # （渲染器出图是「透明底立绘本体」，layout 仍由 _paste_rgba
                     # 应用，与图片源同一条路径）
@@ -5257,7 +5319,14 @@ def l2d_begin(proj, fps=None, workers=1, animate=True, render_size=None):
     try:
         import l2d_prefetch as LP
         cert["want"] = len(LP.L2DPrefetch.collect_states(proj or {}))
-        cert["prefetch"] = int(LP.build_for_project(proj or {}) or 0)
+        # ★ v3.11.27：**预渲染按实际输出尺寸渲染**。
+        #
+        # 原来不带尺寸 -> 渲染器按默认 1920x1080 建，预渲染每张都出 1080p
+        # （慢 4 倍），而泵按 800x450 请求时又会让渲染器**整个重建**
+        # （预览第一帧额外卡一下，且要重建 Node 进程）。
+        # 预览传了 render_size 时，预渲染与泵同尺寸，渲染器只建一次。
+        cert["prefetch"] = int(LP.build_for_project(
+            proj or {}, render_size=render_size) or 0)
     except Exception:
         pass
     # ---- ② 泵 ----

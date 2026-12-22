@@ -1462,9 +1462,24 @@ const puppetAPI = {
     if (!s.model) return;
     _poseArm(modelId, s, fadeMs);   // 方案 B：切换前拍下当前姿态
     const groups = Object.keys(s.model.internalModel.settings.motions || {});
-    const want = String(name || "").toLowerCase();
-    const g = groups.find(k => k.toLowerCase() === want) ||
-              groups.find(k => k.toLowerCase().includes(want));
+    // ★ v3.11.27：**角色前缀回退**（工程用 soyo/smile03，模型是裸键 smile03）
+    //
+    // 原来兜底是 `groups.find(k => k.includes(want))` —— 方向反了：组名
+    // （smile03）比请求名（soyo/smile03）**短**，永远不包含它 -> 匹配失败
+    // -> 动作不播 -> 立绘冻在默认姿势（用户报的「实时预览里素世是木桩」）。
+    //
+    // 现在改成「剥掉斜杠后的裸名」比较（与 Node 侧 _motionArr 同规则）：
+    //   ① 完整名精确命中 -> 用它（anon/tomori 等带前缀模型不受影响）
+    //   ② 未命中 -> 拿请求名的裸名再找一次
+    //   ③ 仍没有 -> 报 unknownMotion（既有语义不变）
+    const rawWant = String(name || "");
+    const want = rawWant.toLowerCase();
+    const shortWant = rawWant.includes('/')
+      ? rawWant.slice(rawWant.lastIndexOf('/') + 1).toLowerCase() : want;
+    let g = groups.find(k => k.toLowerCase() === want);
+    if (!g && shortWant !== want) {
+      g = groups.find(k => k.toLowerCase() === shortWant);
+    }
     if (!g) { sendEvt("error", { code: "unknownMotion", name }); return; }
     // **只在手动时钟下**先归零再重播：motion() 会用当前 elapsedTime 记
     // fade 起点，顺序反了起点就是遗留的墙钟大数，进度算成负数 -> 动作
@@ -1553,9 +1568,14 @@ const puppetAPI = {
       return;
     }
     const list = (s.model.internalModel.settings.expressions || []).map(e => e.name);
+    // ★ v3.11.27：同 playMotion —— 剥前缀回退（工程 soyo/xxx vs 模型裸键 xxx）
     const want = raw.toLowerCase();
-    const e = list.find(k => k.toLowerCase() === want) ||
-              list.find(k => k.toLowerCase().includes(want));
+    const shortWant = raw.includes('/')
+      ? raw.slice(raw.lastIndexOf('/') + 1).toLowerCase() : want;
+    let e = list.find(k => k.toLowerCase() === want);
+    if (!e && shortWant !== want) {
+      e = list.find(k => k.toLowerCase() === shortWant);
+    }
     if (!e) { sendEvt("error", { code: "unknownExpression", name }); return; }
     // ===== v3.7.23：修「人物总是眯眯眼」的根因 =====
     //

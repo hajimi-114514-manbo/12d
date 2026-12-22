@@ -36,6 +36,7 @@ import numpy as np
 import cv2
 from PIL import Image
 import contextlib
+import cubism_keys
 
 # 应用目录（本文件所在处）。FFMPEG_CANDIDATES 值复制自 l2d_rig_qt.py:119
 # ——规格要求"复制常量不要 import"，两处若挪动需同步。
@@ -595,14 +596,7 @@ class PuppetSource(FrameSource):
         ``soyo/smile03``。其他角色模型声明了完整的 ``anon/smile03``，
         因而不会被这个兼容逻辑改变。
         """
-        v = str(value or "")
-        if not v or not keys or v in keys:
-            return v
-        if "/" in v:
-            short = v.rsplit("/", 1)[-1]
-            if short in keys:
-                return short
-        return v
+        return cubism_keys.normalize_key(value, keys)
 
     @staticmethod
     def _cubism_keys(model, field):
@@ -612,24 +606,12 @@ class PuppetSource(FrameSource):
         and standard FileReferences form. Array entries use either Name/name
         (or id/Id in some converted manifests); dictionaries use their keys.
         """
-        values = []
-        if isinstance(model, dict):
-            values.append(model.get(field))
-            refs = model.get("FileReferences")
-            if isinstance(refs, dict):
-                refs_field = "Motions" if field == "motions" else "Expressions"
-                values.append(refs.get(refs_field))
+        refs_field = "Motions" if field == "motions" else "Expressions"
         keys = set()
-        for value in values:
-            if isinstance(value, dict):
-                keys.update(str(k) for k in value)
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, dict):
-                        name = (item.get("Name") or item.get("name") or
-                                item.get("id") or item.get("Id"))
-                        if name:
-                            keys.add(str(name))
+        keys |= cubism_keys._names_from(model.get(field))
+        refs = model.get("FileReferences")
+        if isinstance(refs, dict):
+            keys |= cubism_keys._names_from(refs.get(refs_field))
         return frozenset(keys)
 
     def set_layout(self, layout):

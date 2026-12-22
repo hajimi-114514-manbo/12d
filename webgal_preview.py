@@ -912,54 +912,64 @@ if HAS_WEBENGINE:
 
         # ---------- v3.6.4：口型匹配 ----------
         def _apply_lip(self, proj, t):
-            """把每个立绘的口型绑定算成开口度表下发（diff，不重复发）。
+            """把每个立绘的口型算成开口度表下发（diff，不重复发）。
 
             **vals 是「片段内相对时间」的序列**，因为页面的 seek(k, dt)
             也是从片段起点算 k —— 两边必须同一基准，否则嘴会整体错位。
             片段起点 = 立绘 clip 的 start（模型就是那一刻加载的）。
+
+            v3.9.x：与导出对齐（video_export._lip_seq_for）。
+            旧实现每个 clip 只读 `clip["lip"]["voice"]` **一句**语音，而一个
+            立绘 clip 常跨好几句（如 c18_s02 9 秒里有 6 句素世台词）——预览
+            里除第一句外嘴全不动（用户报「素世有些口型没绑上」）。
+            现在：按「与本 clip 时间重叠的全部同角色语音」逐句烘焙后逐帧取
+            max；没绑 lip 的 clip 也走同一套（视频/角色自动匹配）。
+            缓存与增益规则全在 _lip_seq_for 里，预览与导出同一真相。
             """
             with contextlib.suppress(Exception):
                 import video_model as VM
-                import lip_sync as LS
+                import video_export as VE
                 aid = getattr(self, "_aid", None)
-                binds = VM.lip_bindings(proj, aid)
                 if not hasattr(self, "_lip_sig"):
                     self._lip_sig = {}
                 sig_now = {}
                 fps = float((proj or {}).get("fps") or 30.0)
-                figs = {str(c.get("id")): c
-                        for c in VM.figure_clips_at(proj, t)}
+                figs = VM.figure_clips_at(proj, t)
                 # 只处理**当前在场**的立绘：不在场的模型页面上也没有，
                 # 发了也白发（还占 diff 表）
                 # v3.6.9：立绘按 slot 复用后，口型也必须按 **slot** 下发，
                 # 否则 setLip 发到一个不存在的 modelId（clip id）上，嘴就不动。
                 slots_map = VM.figure_slot_map(proj)
-                for cid, lp in binds.items():
-                    fig = figs.get(cid)
-                    if fig is None:
+                # clip -> 所属轨道（overlap_voices 要按轨道名推角色做筛选）
+                tr_of = {}
+                for _tr in (proj.get("tracks") or []):
+                    if not isinstance(_tr, dict):
+                        continue
+                    for _c in (_tr.get("clips") or []):
+                        if isinstance(_c, dict) and _c.get("id") is not None:
+                            tr_of[str(_c.get("id"))] = _tr
+                for fig in figs:
+                    if not isinstance(fig, dict):
+                        continue
+                    cid = str(fig.get("id"))
+                    try:
+                        vals, gain, info = VE._lip_seq_for(
+                            proj, fig, aid, tr_of.get(cid))
+                    except Exception:
+                        continue
+                    if not vals:
                         continue
                     slot_id = slots_map.get(cid) or cid
-                    vc = VM.voice_clip_by_id(proj, lp.get("voice"), aid)
-                    if vc is None:
-                        continue
                     fig_start = float(fig.get("start") or 0.0)
-                    # 语音在片段内的偏移：语音起点 - 立绘起点（可为负，
-                    # 表示这句话在人物入场之前就说了）
-                    off = float(vc.get("t") or 0.0) - fig_start
-                    dur = float(fig.get("dur") or 0.0)
-                    env = LS.envelope(vc.get("path"), "")
-                    if env is None:
-                        continue
-                    vals = env.bake(fps, dur, offset=-off)
-                    sig = (lp.get("voice"), round(off, 3), round(dur, 3),
-                           round(float(lp.get("gain") or 1.0), 3),
-                           len(vals), round(fig_start, 3))
+                    g = float(gain or 1.0)
+                    sig = (round(g, 3), len(vals), round(fig_start, 3),
+                           tuple(info.get("voices") or ()))
                     sig_now[slot_id] = sig
                     if self._lip_sig.get(slot_id) == sig:
                         continue                      # 没变，不重发
                     self._send("setLip", {
                         "modelId": slot_id, "vals": vals, "fps": fps,
-                        "gain": float(lp.get("gain") or 1.0),
+                        "gain": g,
                         # v3.6.5：片段起点 —— 页面用它把**工程时间**换算成
                         # 片段内时间。不下发的话页面只能拿墙上时钟猜，
                         # 嘴会越播越偏（用户报「做动作时嘴闭上不对口型」）。
