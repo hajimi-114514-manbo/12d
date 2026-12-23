@@ -79,7 +79,7 @@ import sys
 import threading
 import time
 
-ROOT = r"D:\work\puppet\muppet_studio"
+ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
 #: 内存里保留的条数

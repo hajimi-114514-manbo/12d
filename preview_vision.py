@@ -48,7 +48,7 @@ import os
 import sys
 import time
 
-ROOT = r"D:\work\puppet\muppet_studio"
+ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
 # 默认输出目录（与 contact_sheet 同款：放系统临时目录）

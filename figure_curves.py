@@ -54,7 +54,7 @@ import io
 import os
 import sys
 
-ROOT = r"D:\work\puppet\muppet_studio"
+ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
 #: 四个通道的定义：名字 -> (从 layout 取哪个键, 单位, 中文)
