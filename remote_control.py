@@ -453,6 +453,58 @@ def _cmd_project_load(wb, args):
         "voice": len(V.voice_clips(proj)), "lip": binds}
 
 
+def _cmd_project_list(wb, args):
+    """project.list：列出磁盘上的可用视频工程。
+
+    ## 为什么需要
+
+    C++ 版 `muppet_studio_cpp` 要做「欢迎页 + 工程选择」，但它**不解析
+    工程文件**（那是内核的职责，见其 README 第 5 章的边界）。原来内核
+    只有 `project.load{dir}`（要已知路径），没有「有哪些工程」的查询 ——
+    C++ 端无法列出可选项，只能让用户手敲路径。
+
+    ## 返回
+
+    {"projects": [{"dir":..., "name":..., "mtime":..., "size":...}, ...]}
+
+    按最近修改排序（用户通常在改最近那个）。
+    """
+    root = str(args.get("dir") or "").strip()
+    if not root:
+        # 默认：**程序所在目录**的 projects/（与 video_workbench.PROJ_BASE 同口径，
+        # L55）。注意不是素材库旁的 —— 素材库与工程目录不同级。
+        try:
+            import video_workbench as _VW
+            root = getattr(_VW, "PROJ_BASE", "") or ""
+        except Exception:
+            root = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "projects")
+    if not root or not os.path.isdir(root):
+        return True, "没有可列出的工程目录", {"projects": [], "root": root}
+    items = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as e:
+        return False, "列目录失败: %r" % e, None
+    for nm in names:
+        d = os.path.join(root, nm)
+        meta = os.path.join(d, "video_project.json")
+        if not os.path.isfile(meta):
+            continue
+        try:
+            st = os.stat(meta)
+            items.append({
+                "dir": d,
+                "name": nm,
+                "mtime": round(st.st_mtime, 3),
+                "size": int(st.st_size),
+            })
+        except OSError:
+            continue
+    items.sort(key=lambda x: -float(x.get("mtime") or 0))
+    return True, "共 %d 个工程" % len(items), {"projects": items, "root": root}
+
+
 def _cmd_scene_set_bg(wb, args):
     V = _vm()
     path = str(args.get("path") or "")
@@ -8087,6 +8139,8 @@ def _cmd_timeline_play(wb, args):
 _HANDLERS = {
     "project.new": _cmd_project_new,
     "project.load": _cmd_project_load,
+    # v3.11.27：列出可用工程（C++ 端欢迎页/工程选择用）
+    "project.list": _cmd_project_list,
     "scene.set_bg": _cmd_scene_set_bg,
     "figure.add": _cmd_figure_add,
     "figure.move": _cmd_figure_move,
