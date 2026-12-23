@@ -6035,6 +6035,7 @@ class VideoWorkbench(QWidget):
         # 与导出 / 验证图共用同一条合成语义 —— 不再有「预览不渲染滤镜」
         # 的旁路，也不会再出现预览与导出不一致。
         arr = self._render_preview_with_fx(t)
+        self._last_preview_arr = arr
         # 交互门控：播放/逐帧合成中 StageView 跳过鼠标，但照常刷新画面与框
         self.stage.playing = bool(self._playing)
         self.stage.tick_busy = bool(self._tick_busy)
@@ -6046,6 +6047,8 @@ class VideoWorkbench(QWidget):
             _se.refresh_highlight()
         # H3：实时预览 diff 同步（非实时态内部零开销直接 return）
         self._sync_real_preview(t)
+        # 普通预览：启动后台预渲染线程（已在跑则立即返回）
+        self._pv_prefetch_ensure_started()
 
     def _sync_real_preview(self, t):
         """render_frame 尾部调用：实时态下按 diff 同步（不实时态零开销）。
@@ -6481,10 +6484,17 @@ class VideoWorkbench(QWidget):
         """
         sess = getattr(self, "_pv_l2d_sess", None)
         self._pv_l2d_sess = None
+        self._pv_cache_invalidate()
         if not sess:
             return
+        # 先等在途的后台预渲染帧合成完再关会话（避免关泵时后台正在取帧）
+        lock = getattr(self, "_pv_compose_lock", None)
         with contextlib.suppress(Exception):
-            sess["_stack"].close()
+            if lock is not None:
+                with lock:
+                    sess["_stack"].close()
+            else:
+                sess["_stack"].close()
 
     def _pv_l2d_ensure(self, w, h):
         """按需建/复用**工作台预览**的 L2D 会话 -> src_get（SourceManager.get）。
@@ -6581,9 +6591,18 @@ class VideoWorkbench(QWidget):
                 _p["height"] = h
             # ★ 2026-12-19：预览的立绘源走 L2D 会话（不再是 wb._sources
             # 里那个启动时定死的剪影占位对象）。见 _pv_l2d_ensure 注释。
-            _src_get = self._pv_l2d_ensure(w, h)
-            arr = VE.compose_frame(_p, t, _src_get,
-                                   aid=aid, subtitle=False)
+            # ★ 预渲染缓存串行保护（v4.0.1）：
+            # 后台预渲染线程与主线程兜底合成共用一把锁，避免同时改同一
+            # PuppetSource 的状态（motion/口型）。播放命中缓存时不走这里，
+            # 所以播放端完全不会等这把锁。
+            self._pv_cache_init()
+            with self._pv_compose_lock:
+                if getattr(self, "_preview_real", False):
+                    # 实时态在锁内状态变了，交给实时态处理
+                    return None
+                _src_get = self._pv_l2d_ensure(w, h)
+                arr = VE.compose_frame(_p, t, _src_get,
+                                       aid=aid, subtitle=False)
             return None if arr is None else _np.asarray(arr)
         except Exception:
             return None
@@ -6617,6 +6636,141 @@ class VideoWorkbench(QWidget):
             interval = math.ceil(1000.0 / min(fps, 15.0))
         self.timer.setInterval(max(1, int(interval)))
 
+    # ---------------- 预渲染帧缓存（普通预览） ----------------
+    # 用户要求（v4.0.1）：「预览卡顿可以用预渲染缓存的方式，至少看渲染完
+    # 部分不卡顿」。思路：后台线程把播放头前方的帧提前渲染进内存缓存，
+    # 播放主线程只查缓存贴图（毫秒级），绝不现场等 L2D 渲染。
+
+    def _pv_cache_init(self):
+        if getattr(self, "_pv_cache", None) is None:
+            import preview_cache as _PC
+            self._pv_cache = _PC.PreviewFrameCache(
+                max_bytes=200 * 1024 * 1024, max_frames=360)
+            self._pv_compose_lock = threading.RLock()
+            self._pv_prefetch_stop = False
+            self._pv_prefetch_gen = 0
+            self._pv_prefetch_thread = None
+            self._last_preview_arr = None
+
+    def _pv_cache_invalidate(self):
+        self._pv_cache_init()
+        self._pv_cache.clear()
+        # 递增代数让正在渲染的在途帧作废（编辑后不能贴出旧画面）
+        self._pv_prefetch_gen += 1
+        self._pv_prefetch_stop = False
+        self._last_preview_arr = None
+
+    def _pv_grid_fps(self):
+        try:
+            return min(float(self.proj.get("fps") or 30.0), 15.0)
+        except Exception:
+            return 15.0
+
+    def _pv_prefetch_ensure_started(self):
+        if getattr(self, "_preview_real", False):
+            return
+        self._pv_cache_init()
+        t = getattr(self, "_pv_prefetch_thread", None)
+        if t is not None and t.is_alive():
+            return
+        self._pv_prefetch_stop = False
+        gen = self._pv_prefetch_gen
+        t = threading.Thread(target=self._pv_prefetch_loop, args=(gen,),
+                             name="muppet-preview-prefetch", daemon=True)
+        self._pv_prefetch_thread = t
+        t.start()
+
+    def _pv_prefetch_loop(self, gen):
+        """后台预渲染循环：持续补齐播放头前方的缓存帧。
+
+        · 播放中：优先补 ahead（默认 6 秒 ≈ 90 帧）窗口，其次身后 1 秒
+          （回拖/重看直接命中）；
+        · 暂停中：补播放头前 1.3 秒（约 20 帧）的小窗口 —— 用户按下
+          播放的前一秒立即全缓存命中，剩余部分后台继续追赶；
+        · 窗口内全命中后 sleep 等待，空闲 CPU 占用接近 0。
+        """
+        try:
+            import shiboken6 as _sh
+        except Exception:
+            _sh = None
+        while not getattr(self, "_pv_prefetch_stop", True):
+            if _sh is not None:
+                try:
+                    if not _sh.isValid(self):
+                        return
+                except Exception:
+                    return
+            try:
+                if gen != self._pv_prefetch_gen:
+                    gen = self._pv_prefetch_gen
+                    time.sleep(0.15)
+                    continue
+                if getattr(self, "_preview_real", False):
+                    time.sleep(0.25)
+                    continue
+                dur = V.project_duration(self.proj, getattr(self, "_cur_aid", None))
+                if dur <= 0.05:
+                    time.sleep(0.3)
+                    continue
+                fps = self._pv_grid_fps()
+                cur_t = float(getattr(self, "_t", 0.0) or 0.0)
+                cur_k = int(round(cur_t * fps))
+                playing = bool(getattr(self, "_playing", False))
+                ahead_n = 90 if playing else 20
+                back_n = 20 if playing else 5
+                # 候选顺序：先当前帧与前方（播放优先），再身后一小段
+                ks = ([cur_k] + [cur_k + i for i in range(1, ahead_n + 1)]
+                      + [cur_k - i for i in range(1, back_n + 1) if cur_k - i >= 0])
+                # 过滤超时长（dur*fps 之外的不渲染）
+                max_k = int(dur * fps)
+                ks = [k for k in ks if 0 <= k <= max_k]
+                missing = self._pv_cache.missing_in_range(ks, limit=1)
+                if not missing:
+                    time.sleep(0.06 if playing else 0.25)
+                    continue
+                k = missing[0]
+                t_k = k / fps
+                arr = self._render_preview_with_fx(t_k)
+                if arr is None or getattr(arr, "size", 0) == 0:
+                    # 失败退避，避免死循环打满 CPU
+                    time.sleep(0.2)
+                    continue
+                if gen != self._pv_prefetch_gen:
+                    continue      # 期间被编辑/换工程过，丢弃这帧旧结果
+                self._pv_cache.put(k, arr, center_k=int(round(
+                    float(getattr(self, "_t", cur_t) or cur_t) * fps)))
+            except Exception:
+                time.sleep(0.3)
+
+    def _pv_advance_from_cache(self, nt):
+        """从预渲染缓存显示 nt 时刻的画面；只读缓存，不阻塞主线程。
+
+        返回 True 表示已完成本帧显示（无需再调 render_frame 现场渲染）。
+        """
+        self._pv_cache_init()
+        fps = self._pv_grid_fps()
+        k = int(round(nt * fps))
+        # 1) 命中精确帧或相邻 1 帧内的缓存 -> 直接用（画面与相位基本一致）
+        arr, _kh = self._pv_cache.get_near(k, max_dist=1)
+        if arr is None:
+            # 2) 预渲染还没追上的段落：显示最近已渲染好的缓存帧（不卡主线程），
+            #    播放头仍按真实时间前进，后台预渲染继续追赶。
+            arr, _kh = self._pv_cache.nearest_available(k)
+        if arr is None:
+            arr = getattr(self, "_last_preview_arr", None)
+        if arr is None or getattr(arr, "size", 0) == 0:
+            return False      # 第一帧还没渲染出来，让调用方现场渲一帧
+        self._last_preview_arr = arr
+        self.stage.playing = bool(self._playing)
+        self.stage.tick_busy = bool(self._tick_busy)
+        self.stage.set_frame(arr, self.proj, nt,
+                              getattr(self, "_cur_aid", None))
+        _se = getattr(self, "script_editor", None)
+        if _se is not None:
+            with contextlib.suppress(Exception):
+                _se.refresh_highlight()
+        return True
+
     def _advance(self):
         if self._tick_busy or not self._playing:
             return
@@ -6636,7 +6790,12 @@ class VideoWorkbench(QWidget):
                 return
             self._t = nt
             self.timeline.set_time(nt)
-            self.render_frame(nt)
+            if not self._preview_real:
+                self._pv_prefetch_ensure_started()
+                if not self._pv_advance_from_cache(nt):
+                    self.render_frame(nt)
+            else:
+                self.render_frame(nt)
             self._update_transport()
         finally:
             self._tick_busy = False
@@ -8248,6 +8407,8 @@ class VideoWorkbench(QWidget):
 
     def _after_edit(self):
         """任何成功编辑后：刷新预览/时长/属性。"""
+        # 工程内容变了 -> 预渲染缓存里的旧画面作废
+        self._pv_cache_invalidate()
         self._update_transport()
         self._fill_clip_props()
         # v3.6.2：滤镜/特效列表跟着工程变（插入特效、套滤镜、删片段都要刷）
