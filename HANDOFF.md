@@ -1,4 +1,4 @@
-# 木偶工作室 · 交接文档
+# 木偶制作 · 交接文档
 
 > 更新时间：2026-12-03 23:30
 > 交接人：DSH（木偶项目会话）
@@ -268,18 +268,18 @@ log 和 state，`last_id` 互相覆盖，日志里出现两套不同间隔的「
 
 | 文件 | 行 | 内容 |
 |---|---|---|
-| `l2d_rig_qt.py` | 5129 | `setWindowTitle("木偶工作室 v" + VERSION)` |
-| `l2d_rig_qt.py` | 6199 | 视频窗标题 `"木偶工作室 v%s - %s%s"` |
+| `l2d_rig_qt.py` | 5129 | `setWindowTitle("木偶制作 v" + VERSION)` |
+| `l2d_rig_qt.py` | 6199 | 视频窗标题 `"木偶制作 v%s - %s%s"` |
 | `welcome_window.py` | 242 | 欢迎页窗口标题 |
-| `welcome_window.py` | 339 | 欢迎页大字 `"欢迎使用 木偶工作室"` |
+| `welcome_window.py` | 339 | 欢迎页大字 `"欢迎使用 木偶制作"` |
 | `welcome_window.py` | 6 | docstring 里的 ASCII 示意图 |
-| `model_editor.py` | 336 | `setWindowTitle("模型编辑 - 木偶工作室")` |
+| `model_editor.py` | 336 | `setWindowTitle("模型编辑 - 木偶制作")` |
 | `webgal_export.py` | 93/462/940/1014/1120/1231/2612 | 导出产物里的水印/注释/游戏名 |
 | `character_library.py` | 813 | 导入模型时写的 author 注释 |
 | `l2d_export.py` | 408 | 迁移指引标题 |
 | `app_control.py` / `remote_control.py` / `motion_table.py` / `webgal_import.py` | — | docstring 与说明文字 |
 
-**`update_checker.py:756` 的 `木偶工作室.exe` 不要动** —— 那是更新器找程序用的，
+**`update_checker.py:756` 的 `木偶制作.exe` 不要动** —— 那是更新器找程序用的，
 而真实产物名是 `MuppetStudio-Setup-*.exe`（英文），两者本来就不一致。
 改它反而可能让更新链路找不到程序。
 

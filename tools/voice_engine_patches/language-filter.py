@@ -22,7 +22,7 @@ special = [
 def _available_language_modules(mapping):
     """挑出**当前引擎档位真的装了**的语言模块。
 
-    木偶工作室的分档发行补丁：分档发行时某些语言的前端依赖不在包里
+    木偶制作的分档发行补丁：分档发行时某些语言的前端依赖不在包里
     （比如纯日档没有 pyopenjtalk/ipadic），原来写死的映射会让
     __import__ 直接抛 ModuleNotFoundError，把整个合成链路带崩。
 

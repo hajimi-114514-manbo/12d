@@ -810,7 +810,7 @@ def add_model(src_dir, role_slug, author, costume, thumb_mode="none",
         try:
             with io.open(os.path.join(dst, "改模作者：%s.txt" % author),
                          "w", encoding="utf-8") as f:
-                f.write("改模作者：%s\n（由木偶工作室导入时写入）\n" % author)
+                f.write("改模作者：%s\n（由木偶制作导入时写入）\n" % author)
         except Exception:
             pass                      # 署名写不进去不影响导入
 

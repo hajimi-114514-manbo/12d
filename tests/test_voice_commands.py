@@ -42,7 +42,7 @@ with open(os.path.join(ENG, "GPT_SoVITS", "pretrained_models", "s1v3.ckpt"),
 os.environ["MUPPET_VOICE_DIR"] = ENG
 
 # DSH 联动测试必须用独立端口：默认 8765 可能被**用户正在运行的
-# 木偶工作室**占着（它的 DSH 服务在监听），测试的请求会打到
+# 木偶制作**占着（它的 DSH 服务在监听），测试的请求会打到
 # 那个进程上，拿到它的环境而不是测试的 —— 症状是断言「引擎未就绪」
 # 而直接调用明明是「就绪」。这里挑一个空闲端口互不干扰。
 os.environ["MUPPET_REMOTE_PORT"] = str(_free_port())

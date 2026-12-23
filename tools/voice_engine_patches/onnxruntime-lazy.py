@@ -17,7 +17,7 @@ from ..zh_normalization.char_convert import tranditional_to_simplified
 from .dataset import get_char_phoneme_labels, get_phoneme_labels, prepare_onnx_input
 from .utils import load_config
 
-# onnxruntime 改**懒加载**（木偶工作室分档发行补丁）：
+# onnxruntime 改**懒加载**（木偶制作分档发行补丁）：
 # 原来这里是模块级 import，但 G2PW 只在 is_g2pw=True 时才真正需要它。
 # 分档发行时「中文基础档」不带 onnxruntime（481MB），模块级 import 会让
 # 整个中文链路直接 ModuleNotFoundError —— 报错还完全看不出是哪个包。

@@ -3,7 +3,7 @@
 
 布局仿 After Effects 主页：
     ┌──────────┬────────────────────────────────────┐
-    │ 新建项目  │        欢迎使用 木偶工作室            │
+    │ 新建项目  │        欢迎使用 木偶制作            │
     │ 打开项目  │  最近使用项          [筛选][____]    │
     │ ──────   │  ┌────────┬────────┬─────┬────┐    │
     │ 🏠 主页  │  │ 名称    │最近使用 │ 大小 │类型 │    │
@@ -283,7 +283,7 @@ class WelcomeWindow(QWidget):
     def __init__(self, items=None, version="", icon_path="", parent=None):
         super().__init__(parent)
         self.setObjectName("welcomeRoot")
-        self.setWindowTitle("木偶工作室" + (" v" + version if version else ""))
+        self.setWindowTitle("木偶制作" + (" v" + version if version else ""))
         if icon_path and os.path.exists(icon_path): self.setWindowIcon(QIcon(icon_path))
         self.items = [it for it in (items or [])
                       if it.get("dir") and os.path.isdir(it["dir"])]
@@ -400,7 +400,7 @@ class WelcomeWindow(QWidget):
         ml = QVBoxLayout(main)
         ml.setContentsMargins(40, 36, 40, 28)
         ml.setSpacing(12)
-        self.title = StrongBodyLabel("欢迎使用 木偶工作室", main)
+        self.title = StrongBodyLabel("欢迎使用 木偶制作", main)
         f = self.title.font()
         f.setPixelSize(28)
         f.setBold(True)
@@ -408,6 +408,14 @@ class WelcomeWindow(QWidget):
         self.title.setAlignment(Qt.AlignHCenter)
         self.title.setStyleSheet("color:%s;" % TH.t("text_hi"))
         ml.addWidget(self.title)
+        # 英文品牌名（Muppet），与中文名「木偶制作」配套
+        self.subtitle = CaptionLabel("Muppet", main)
+        sf = self.subtitle.font()
+        sf.setPixelSize(13)
+        self.subtitle.setFont(sf)
+        self.subtitle.setAlignment(Qt.AlignHCenter)
+        self.subtitle.setStyleSheet("color:%s;" % TH.t("text_dim"))
+        ml.addWidget(self.subtitle)
         ml.addSpacing(22)
 
         head = QHBoxLayout()

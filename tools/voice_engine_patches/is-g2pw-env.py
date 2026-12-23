@@ -25,7 +25,7 @@ import jieba_fast.posseg as psg
 
 # is_g2pw_str = os.environ.get("is_g2pw", "True")##默认开启
 # is_g2pw = False#True if is_g2pw_str.lower() == 'true' else False
-# 木偶工作室分档发行补丁：默认关（不加载 G2PW 模型，省 608MB），
+# 木偶制作分档发行补丁：默认关（不加载 G2PW 模型，省 608MB），
 # 需要多音字判读时设环境变量 is_g2pw=true（且引擎档位含 onnxruntime）。
 is_g2pw = os.environ.get('is_g2pw', 'False').lower() == 'true'
 if is_g2pw:

@@ -1,6 +1,6 @@
-﻿// 木偶工作室 卸载器（内置于安装目录）
-// 编译: csc /target:winexe /win32icon:..\assets\anon_sewing_icon.ico /r:System.Management.dll /out:卸载木偶工作室.exe Uninstaller.cs
-// 安全铁律：只删"确认是木偶工作室安装目录"内的文件；拒绝盘根/系统目录/含 .git 的源码目录；
+// 木偶制作 卸载器（内置于安装目录）
+// 编译: csc /target:winexe /win32icon:..\assets\anon_sewing_icon.ico /r:System.Management.dll /out:卸载木偶制作.exe Uninstaller.cs
+// 安全铁律：只删"确认是木偶制作安装目录"内的文件；拒绝盘根/系统目录/含 .git 的源码目录；
 //           目录联接(junction)只删链接本身，绝不跟随删除链接目标。
 using System;
 using System.Collections.Generic;
@@ -13,7 +13,7 @@ using System.Windows.Forms;
 
 class Uninstaller
 {
-    static readonly string[] MARKERS = { "launcher.ini", "l2d_rig_qt.py", "木偶工作室.exe" };
+    static readonly string[] MARKERS = { "launcher.ini", "l2d_rig_qt.py", "木偶制作.exe" };
 
     [STAThread]
     static void Main(string[] args)
@@ -93,14 +93,14 @@ class Uninstaller
         // 标志文件必须齐全
         foreach (string m in MARKERS)
             if (!File.Exists(Path.Combine(full, m)))
-            { reason = "缺少标志文件「" + m + "」，这不是木偶工作室安装目录"; return false; }
+            { reason = "缺少标志文件「" + m + "」，这不是木偶制作安装目录"; return false; }
 
         // launcher.ini 内容核对
         try
         {
             string ini = File.ReadAllText(Path.Combine(full, "launcher.ini"));
             if (!ini.Contains("l2d_rig_qt"))
-            { reason = "launcher.ini 不是木偶工作室的配置"; return false; }
+            { reason = "launcher.ini 不是木偶制作的配置"; return false; }
         }
         catch (Exception ex) { reason = "无法读取 launcher.ini: " + ex.Message; return false; }
         return true;
@@ -208,13 +208,13 @@ class Uninstaller
         string reason;
         if (!IsSafeInstallDir(dir, out reason))
         {
-            if (!noPause) MessageBox.Show("已拒绝卸载：" + reason, "木偶工作室 卸载",
+            if (!noPause) MessageBox.Show("已拒绝卸载：" + reason, "木偶制作 卸载",
                             MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
         if (AppRunning())
         {
-            if (!noPause) MessageBox.Show("木偶工作室正在运行，请先关闭窗口再卸载。", "木偶工作室 卸载",
+            if (!noPause) MessageBox.Show("木偶制作正在运行，请先关闭窗口再卸载。", "木偶制作 卸载",
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
@@ -244,7 +244,7 @@ class Uninstaller
                 File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(false));
             return;
         }
-        MessageBox.Show(sb.ToString(), "木偶工作室 卸载", MessageBoxButtons.OK,
+        MessageBox.Show(sb.ToString(), "木偶制作 卸载", MessageBoxButtons.OK,
                         errors.Count == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
     }
 
@@ -256,7 +256,7 @@ class Uninstaller
         bool safe = IsSafeInstallDir(dir, out reason);
 
         Form f = new Form();
-        f.Text = "木偶工作室 卸载";
+        f.Text = "木偶制作 卸载";
         f.ClientSize = new System.Drawing.Size(480, 250);
         f.FormBorderStyle = FormBorderStyle.FixedDialog;
         f.MaximizeBox = false; f.MinimizeBox = false;
@@ -286,7 +286,7 @@ class Uninstaller
         f.Controls.Add(chk);
 
         Label l3 = new Label();
-        l3.Text = "卸载只删除本目录内的木偶工作室文件与指向它的快捷方式；\r\n" +
+        l3.Text = "卸载只删除本目录内的木偶制作文件与指向它的快捷方式；\r\n" +
                   "盘根、系统目录、源码目录一律拒绝；目录联接不会跟随删除。";
         l3.SetBounds(100, 104, 360, 44);
         f.Controls.Add(l3);
@@ -304,12 +304,12 @@ class Uninstaller
         {
             if (AppRunning())
             {
-                MessageBox.Show(f, "木偶工作室正在运行，请先关闭。", "卸载",
+                MessageBox.Show(f, "木偶制作正在运行，请先关闭。", "卸载",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             DialogResult dr = MessageBox.Show(f,
-                "确定卸载木偶工作室？\n\n将删除:\n  " + dir + "\\ 内所有程序文件（含模型）\n  桌面/开始菜单的「木偶工作室」快捷方式\n\n"
+                "确定卸载木偶制作？\n\n将删除:\n  " + dir + "\\ 内所有程序文件（含模型）\n  桌面/开始菜单的「木偶制作」快捷方式\n\n"
                 + (chk.Checked ? "将一并删除拆分产物 seethrough_out\\" : "拆分产物 seethrough_out\\ 将保留"),
                 "确认卸载", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (dr != DialogResult.Yes) return;
@@ -338,7 +338,7 @@ class Uninstaller
         Directory.CreateDirectory(inst);
         File.WriteAllText(Path.Combine(inst, "launcher.ini"), "python=D:\\x\\python.exe\nscript=l2d_rig_qt.py\n");
         File.WriteAllText(Path.Combine(inst, "l2d_rig_qt.py"), "#app");
-        File.WriteAllText(Path.Combine(inst, "木偶工作室.exe"), "MZ-dummy");
+        File.WriteAllText(Path.Combine(inst, "木偶制作.exe"), "MZ-dummy");
         File.WriteAllText(Path.Combine(inst, "README.md"), "doc");
         Directory.CreateDirectory(Path.Combine(inst, "models"));
         File.WriteAllText(Path.Combine(inst, "models", "a.bin"), "model");
@@ -427,9 +427,9 @@ class Uninstaller
         Type wt = Type.GetTypeFromProgID("WScript.Shell");
         object sh = Activator.CreateInstance(wt);
         object s1 = wt.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh,
-            new object[] { Path.Combine(desk, "木偶工作室.lnk") });
+            new object[] { Path.Combine(desk, "木偶制作.lnk") });
         s1.GetType().InvokeMember("TargetPath", BindingFlags.SetProperty, null, s1,
-            new object[] { Path.Combine(inst, "木偶工作室.exe") });
+            new object[] { Path.Combine(inst, "木偶制作.exe") });
         s1.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, s1, null);
         object s2 = wt.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh,
             new object[] { Path.Combine(desk, "记事本.lnk") });
@@ -438,7 +438,7 @@ class Uninstaller
         s2.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, s2, null);
         List<string> e4 = new List<string>();
         CleanShortcuts(inst, new string[] { desk }, e4);
-        Assert(ref fail, lines, "指向安装目录的快捷方式被删", !File.Exists(Path.Combine(desk, "木偶工作室.lnk")));
+        Assert(ref fail, lines, "指向安装目录的快捷方式被删", !File.Exists(Path.Combine(desk, "木偶制作.lnk")));
         Assert(ref fail, lines, "无关快捷方式保留", File.Exists(Path.Combine(desk, "记事本.lnk")));
 
         // 清理沙箱

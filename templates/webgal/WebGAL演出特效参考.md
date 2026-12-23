@@ -10,7 +10,7 @@
 
 **`setTransform` 滤镜已实测被本引擎支持，可以正常使用。**
 
-实测方式：用本工作室导出包（WebGAL 木偶工作室 Engine v3.4.3，基于官方
+实测方式：用本工作室导出包（WebGAL 木偶制作 Engine v3.4.3，基于官方
 WebGAL v4.6.6）真实运行一条
 `setTransform:{"brightness":0.7,"saturation":0.2,"colorRed":180,...}
  -target=bg-main`——画面明显变暗、降饱和、偏蓝（截图存档

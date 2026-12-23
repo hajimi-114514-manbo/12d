@@ -1,4 +1,4 @@
-// 木偶工作室 安装器（支持 更新安装 / 全新安装 两种模式）
+// 木偶制作 安装器（支持 更新安装 / 全新安装 两种模式）
 // 编译: csc /target:winexe /win32icon:anon_sewing_icon.ico
 //       /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll
 //       /resource:muppet_app.zip /resource:model_manifest.json installer.cs
@@ -293,7 +293,7 @@ class Installer
             try { return File.ReadAllText(ini).Contains("l2d_rig_qt"); } catch { }
         }
         // 无 launcher.ini 的更早版本：认主程序 + exe 双标志
-        return File.Exists(Path.Combine(dir, "木偶工作室.exe"));
+        return File.Exists(Path.Combine(dir, "木偶制作.exe"));
     }
 
     static string DetectInstall()
@@ -317,18 +317,18 @@ class Installer
             try
             {
                 string root = Environment.GetFolderPath(f);
-                cands.Add(Path.Combine(root, "木偶工作室"));
+                cands.Add(Path.Combine(root, "木偶制作"));
                 cands.Add(Path.Combine(root, "MuppetStudio"));
-                cands.Add(Path.Combine(root, "Programs", "木偶工作室"));
+                cands.Add(Path.Combine(root, "Programs", "木偶制作"));
                 cands.Add(Path.Combine(root, "Programs", "MuppetStudio"));
             }
             catch { }
         }
         foreach (string drive in new string[] { "C:", "D:", "E:" })
         {
-            cands.Add(drive + "\\木偶工作室");
+            cands.Add(drive + "\\木偶制作");
             cands.Add(drive + "\\MuppetStudio");
-            cands.Add(drive + "\\Program Files\\木偶工作室");
+            cands.Add(drive + "\\Program Files\\木偶制作");
         }
         foreach (string c in cands)
             if (HasMarkers(c)) return c;
@@ -343,7 +343,7 @@ class Installer
         string root = Path.GetPathRoot(dir);
         if (dir == (root ?? "").TrimEnd('\\', '/')) { reason = "盘根目录"; return false; }
         if (!HasMarkers(dir))
-        { reason = "该目录不含木偶工作室旧版文件（缺 l2d_rig_qt.py / launcher.ini 标志）"; return false; }
+        { reason = "该目录不含木偶制作旧版文件（缺 l2d_rig_qt.py / launcher.ini 标志）"; return false; }
         return true;
     }
 
@@ -352,12 +352,12 @@ class Installer
         try
         {
             using (ManagementObjectSearcher s =
-                new ManagementObjectSearcher("select CommandLine,Name from Win32_Process where Name='python.exe' or Name='木偶工作室.exe'"))
+                new ManagementObjectSearcher("select CommandLine,Name from Win32_Process where Name='python.exe' or Name='木偶制作.exe'"))
                 foreach (ManagementObject o in s.Get())
                 {
                     string name = o["Name"] as string;
                     string c = o["CommandLine"] as string;
-                    if (name == "木偶工作室.exe") return true;
+                    if (name == "木偶制作.exe") return true;
                     if (c != null && c.Contains("l2d_rig_qt.py")) return true;
                 }
         }
@@ -425,7 +425,7 @@ class Installer
         }
         if (AppRunning())
         {
-            Report(noPause, "木偶工作室正在运行，请先关闭再更新");
+            Report(noPause, "木偶制作正在运行，请先关闭再更新");
             return 3;
         }
         SetStatus("正在覆盖程序文件（保留模型与用户产物）…");
@@ -522,21 +522,21 @@ class Installer
         return !DirAppRunning(dir);
     }
 
-    // 该安装目录是否被 python.exe / 木偶工作室.exe 进程引用
+    // 该安装目录是否被 python.exe / 木偶制作.exe 进程引用
     static bool DirAppRunning(string dir)
     {
         try
         {
             string norm = Path.GetFullPath(dir).TrimEnd('\\', '/').ToLowerInvariant();
             using (ManagementObjectSearcher s =
-                new ManagementObjectSearcher("select CommandLine,Name,ExecutablePath from Win32_Process where Name='python.exe' or Name='木偶工作室.exe'"))
+                new ManagementObjectSearcher("select CommandLine,Name,ExecutablePath from Win32_Process where Name='python.exe' or Name='木偶制作.exe'"))
                 foreach (ManagementObject o in s.Get())
                 {
                     string name = o["Name"] as string;
                     string c = (o["CommandLine"] as string) ?? "";
                     string ep = (o["ExecutablePath"] as string) ?? "";
                     // exe 主程序：进程可执行文件路径在该目录下即算
-                    if (name == "木偶工作室.exe")
+                    if (name == "木偶制作.exe")
                     {
                         if (!string.IsNullOrEmpty(ep) &&
                             ep.TrimEnd('\\', '/').ToLowerInvariant().StartsWith(norm + "\\", StringComparison.OrdinalIgnoreCase))
@@ -614,13 +614,13 @@ class Installer
                 }
             if (!HasMarkers(full))
             {
-                AutoLog("退出码 3：目录不含木偶工作室标志（l2d_rig_qt.py / launcher.ini） " + full);
-                Report(noPause, "--auto 目录不是木偶工作室安装目录: " + full);
+                AutoLog("退出码 3：目录不含木偶制作标志（l2d_rig_qt.py / launcher.ini） " + full);
+                Report(noPause, "--auto 目录不是木偶制作安装目录: " + full);
                 return 3;
             }
             AutoLog("目录校验通过 " + full);
             // 3) 等待应用退出：每 2s 一次，最多 60s；超时退出码 4（不强杀）
-            SetStatus("等待木偶工作室退出…");
+            SetStatus("等待木偶制作退出…");
             if (!WaitAppExit(full, 60))
             {
                 AutoLog("退出码 4：等待应用退出超时（60s） " + full);
@@ -641,7 +641,7 @@ class Installer
             // 5) 成功后拉起应用（用户无感回到应用）；拉起失败不影响退出码 0
             try
             {
-                string exe = Path.Combine(full, "木偶工作室.exe");
+                string exe = Path.Combine(full, "木偶制作.exe");
                 string py = Path.Combine(full, "runtime", "python.exe");
                 if (File.Exists(exe))
                 {
@@ -657,7 +657,7 @@ class Installer
                 }
                 else
                 {
-                    AutoLog("安装目录无 木偶工作室.exe / runtime\\python.exe，不拉起应用");
+                    AutoLog("安装目录无 木偶制作.exe / runtime\\python.exe，不拉起应用");
                 }
             }
             catch (Exception ex)
@@ -966,7 +966,7 @@ class Installer
     static string AmdGuide(string dir)
     {
         return
-"木偶工作室 — AMD 显卡拆图指引\r\n" +
+"木偶制作 — AMD 显卡拆图指引\r\n" +
 "========================================\r\n\r\n" +
 "CPU 与拆图的关系（v3.2.0 定位）：\r\n" +
 "  内置运行时的 CPU 版 torch 主要保证**程序运行环境**（打开软件、编辑、\r\n" +
@@ -993,7 +993,7 @@ class Installer
 "日常用法（推荐，应用内一键）\r\n" +
 "----------------------------------------\r\n" +
 "1) 启动 ComfyUI（默认端口 8188，保持开着）；\r\n" +
-"2) 打开木偶工作室 → 菜单「拆分图片（SeeThrough）」→ 选插画；\r\n" +
+"2) 打开木偶制作 → 菜单「拆分图片（SeeThrough）」→ 选插画；\r\n" +
 "   应用会自动以 quant_mode=none(bf16) 提交工作流、轮询、把分层结果收进工程；\r\n" +
 "3) 首次运行插件会自动从 HuggingFace 拉 SeeThrough 模型，约 12.5GB\r\n" +
 "   （layerdiff3d 9.46GB + marigold 3.05GB，是 N 卡 nf4 版 5.31GB 的 2.4 倍）。\r\n" +
@@ -1009,7 +1009,7 @@ class Installer
 "在 ComfyUI 导入插件自带工作流跑完，输出目录会得到若干分层 PNG 和一份\r\n" +
 "*_layers.json（注意：插件的 SeeThrough_SavePSD 节点并不产出 PSD 文件，\r\n" +
 "PSD 是它网页界面上的 \"Download PSD\" 按钮在浏览器里合成的——我们不需要它）。\r\n" +
-"回到木偶工作室：菜单「打开工程」→ 直接选那个 ComfyUI 输出目录即可，\r\n" +
+"回到木偶制作：菜单「打开工程」→ 直接选那个 ComfyUI 输出目录即可，\r\n" +
 "应用认 layers_meta.json，也认 ComfyUI 的 *_layers.json。\r\n\r\n" +
 "常见问题\r\n" +
 "----------------------------------------\r\n" +
@@ -1364,7 +1364,7 @@ class Installer
         Type t = Type.GetTypeFromProgID("WScript.Shell");
         if (t == null) return;
         dynamic sh = Activator.CreateInstance(t);
-        string exe = Path.Combine(dir, "木偶工作室.exe");
+        string exe = Path.Combine(dir, "木偶制作.exe");
         if (!File.Exists(exe)) return;
         string startMenu = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
         string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -1372,11 +1372,11 @@ class Installer
         {
             try
             {
-                dynamic lnk = sh.CreateShortcut(Path.Combine(folder, "木偶工作室.lnk"));
+                dynamic lnk = sh.CreateShortcut(Path.Combine(folder, "木偶制作.lnk"));
                 lnk.TargetPath = exe;
                 lnk.WorkingDirectory = dir;
                 lnk.IconLocation = Path.Combine(dir, "anon_sewing_icon.ico");
-                lnk.Description = "木偶工作室 —— SeeThrough 分层骨架动画工作台";
+                lnk.Description = "木偶制作 —— SeeThrough 分层骨架动画工作台";
                 lnk.Save();
             }
             catch { }
@@ -1401,7 +1401,7 @@ class Installer
             return;
         }
         SetStatus(msg.Split('\n')[0]);
-        MessageBox.Show(win, msg, "木偶工作室 安装", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(win, msg, "木偶制作 安装", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     // ---------------- GUI ----------------
@@ -1410,7 +1410,7 @@ class Installer
         detected = DetectInstall();
 
         win = new Form();
-        win.Text = "木偶工作室 v" + APP_VERSION + " 安装向导";
+        win.Text = "木偶制作 v" + APP_VERSION + " 安装向导";
         win.ClientSize = new System.Drawing.Size(760, 400);
         win.FormBorderStyle = FormBorderStyle.FixedDialog;
         win.MaximizeBox = false; win.MinimizeBox = true;   // 允许最小化，下载时可缩到任务栏后台跑
@@ -1464,7 +1464,7 @@ class Installer
         dirBox = new TextBox();
         dirBox.SetBounds(LX + 100, 52, 300, 24);
         dirBox.Text = string.IsNullOrEmpty(detected)
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "木偶工作室")
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "木偶制作")
             : detected;
         win.Controls.Add(dirBox);
 
@@ -1553,7 +1553,7 @@ class Installer
             string d = dirBox.Text.Trim();
             if (d.Length == 0) { MessageBox.Show(win, "请填写安装目录", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
             if (!Directory.Exists(d)) { MessageBox.Show(win, "目录不存在: " + d, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            if (AppRunning()) { MessageBox.Show(win, "木偶工作室正在运行，请先关闭再修复", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            if (AppRunning()) { MessageBox.Show(win, "木偶制作正在运行，请先关闭再修复", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
             running = true; installBtn.Enabled = false; repairBtn.Enabled = false;
             browseBtn.Enabled = false; diagBtn.Enabled = false; quit.Enabled = false;
             cancelFlag = false;

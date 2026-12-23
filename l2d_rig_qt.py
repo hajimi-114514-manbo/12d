@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""伪L2D 木偶工作室 V2.0 —— PySide6 + qfluentwidgets（照 Vocal2Midi 风格）
+"""伪L2D 木偶制作 V2.0 —— PySide6 + qfluentwidgets（照 Vocal2Midi 风格）
 
 功能对齐 V1.0。标题栏左上角两个下拉按钮：「文件」（新建/打开/导入/保存/另存为/导出 PSD·AE·JSON·MP4·GIF）与「编辑」（撤销/重做/拆分图片）。
 SeeThrough 拆分走 QThread，绝不阻塞 UI。
@@ -298,7 +298,7 @@ def zh_err(e):
     return "%s：%s" % (type(e).__name__, s[:160])
 V2 = os.path.dirname(os.path.abspath(__file__))
 # 单一版本源：每次小更新 patch+1（v2.0.1、v2.0.2…），成体系大功能 minor+1
-VERSION = "3.12.0"
+VERSION = "4.0.0"
 # 输出/示例数据全部相对应用目录：整个文件夹搬到哪都不影响
 OUT_BASE = os.path.join(V2, "seethrough_out")
 PREVIEW_SCALE = 0.5          # 播放/画布用 LOD 分辨率（导出 PSD/帧/MP4 仍是全分辨率）
@@ -2172,7 +2172,7 @@ class AssetMenuMixin:
 
     v3.4.6（用户要求「资产管理里面和当前编辑页无关的资产就不显示了」）：
     按**当前编辑页**过滤。宿主通过 `ASSET_PAGE` 类属性声明自己是什么页：
-      - "skeleton"：木偶工作室图片编辑页（拆图/骨骼）。需要 Python 运行时、拆图模型
+      - "skeleton"：木偶制作图片编辑页（拆图/骨骼）。需要 Python 运行时、拆图模型
         （LayerDiff3D / Marigold / MobileSAM）、CUDA 加速包。
         **不需要** WebGAL 运行时、WebEngine 预览包（那是视频/网页预览的事）。
       - "video"：视频编辑工作台。需要 Python 运行时、WebEngine 预览包、
@@ -5321,7 +5321,7 @@ def _install_glass_backdrop(win):
 class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("木偶工作室 v" + VERSION)
+        self.setWindowTitle("木偶制作 v" + VERSION)
         self.resize(1280, 780)
         from PySide6.QtGui import QIcon
         if os.path.exists(ICON_ICO):
@@ -6400,7 +6400,7 @@ def _open_video_window(proj_dir=None):
 
     def set_proj(name, dirty=False):
         title["name"] = name or "未命名视频工程"
-        win.setWindowTitle("木偶工作室 v%s - %s%s" % (
+        win.setWindowTitle("木偶制作 v%s - %s%s" % (
             VERSION, title["name"], "*" if dirty else ""))
 
     # v3.7.21：标题星号跟随真实脏状态（保存后能自动清掉）。
@@ -6633,7 +6633,7 @@ def _welcome_gate():
                 if name:
                     with contextlib.suppress(Exception):
                         wb2.setWindowTitle(
-                            "木偶工作室 v%s - %s" % (VERSION, name))
+                            "木偶制作 v%s - %s" % (VERSION, name))
                 # 新建后把联动挂到这个新工作台
                 if RC is not None:
                     with contextlib.suppress(Exception):

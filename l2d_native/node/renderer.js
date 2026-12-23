@@ -138,7 +138,7 @@ function buildEnv(w, h) {
       + '（SDK 版本不兼容）。\n'
       + '  file: ' + LIB + '\n'
       + '  window 上相关的键: ' + (keys.length ? keys.join(', ') : '（无）')
-      + '\n  -> 请换用与木偶工作室配套的 live2d.min.js；'
+      + '\n  -> 请换用与木偶制作配套的 live2d.min.js；'
       + '或用 MUPPET_L2D_SDK 指向正确的文件');
   }
   return { win, LW: win.Live2DModelWebGL, L2D: win.Live2D };

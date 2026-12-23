@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from AR.models.t2s_lightning_module import Text2SemanticLightningModule
-# BigVGAN 改**懒加载**（木偶工作室分档发行补丁）：
+# BigVGAN 改**懒加载**（木偶制作分档发行补丁）：
 # 原来这里是模块级 import，但 BigVGAN 只在 v3/v4 的 vocoder 路径用
 # （见下方 init_vocoder）。我们用 v2ProPlus —— 根本不走那条路。
 # 模块级 import 的代价：分档发行时「中文基础档」不带 BigVGAN（271MB），

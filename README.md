@@ -1,4 +1,4 @@
-# 木偶工作室（Muppet Studio）
+# 木偶制作（Muppet Studio）
 
 > **v3.5.3** —— 把动漫立绘自动拆成分层骨架并做动画（伪 L2D），同时内置剪映式视频编辑工作台的 PySide6 桌面应用。
 >
@@ -14,7 +14,7 @@
 **推荐**：从 [GitHub Releases](https://github.com/hajimi-114514-manbo/12d/releases) 下载 `MuppetStudio-Setup-v3.4.4.exe`（约 419MB，文件名带版本号便于区分）。
 安装包**内置 Python 运行时**（含 CPU 版 torch 推理栈），装完即可打开软件、编辑、做视频，**不需要自备 Python 环境**。
 
-装完后双击 `木偶工作室.exe`；源码运行则在工作目录执行：
+装完后双击 `木偶制作.exe`；源码运行则在工作目录执行：
 
 ```
 D:\Python312\python.exe l2d_rig_qt.py
@@ -37,14 +37,14 @@ D:\Python312\python.exe l2d_rig_qt.py
 
 ## 欢迎页
 
-- **新建项目**：图片编辑（木偶工作室）/ 视频编辑（测试功能）
+- **新建项目**：图片编辑（木偶制作）/ 视频编辑（测试功能）
 - **打开项目**：在欢迎页内直接选目录（校验工程标志后进入对应工作台，失败留在原地）
 - **最近使用项**：按 全部/图片工程/视频工程 分页展示（每种工程最多 50 个），支持筛选
 - **左下角圆形「检查更新」按钮**：见下文自动更新
 
 ---
 
-## 图片编辑工作台（木偶工作室）
+## 图片编辑工作台（木偶制作）
 
 ### 主流程
 
@@ -177,7 +177,7 @@ D:\work\puppet\muppet_studio\
 ├─ projects\              图片工程默认目录
 ├─ dist\                  安装包工程（installer.cs / 重新打包.bat）
 ├─ version.json           更新数据源（发版必须更新）
-├─ 木偶工作室.exe          启动器（launcher.cs，多级 python 探测）
+├─ 木偶制作.exe          启动器（launcher.cs，多级 python 探测）
 └─ README.md              本文档
 ```
 

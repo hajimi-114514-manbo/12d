@@ -753,7 +753,7 @@ def launch_patch(install_dir):
     log = os.path.join(d, "patch_apply.log")
     bak = _patch_backup_dir(dst, hops[0].get("to"))
     # 启动器中文名只走命令行参数，绝不写进 bat 正文（见 _apply_bat_text 注释）
-    exe = os.path.join(dst, "木偶工作室.exe")
+    exe = os.path.join(dst, "木偶制作.exe")
     try:
         with open(bat, "w", encoding="ascii", newline="\r\n") as f:
             f.write(_apply_bat_text())

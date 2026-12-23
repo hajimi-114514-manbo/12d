@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """C1 预置动作表 + 表情表（纯数据 + 纯函数，无 Qt / 无 cv2 / 无 IO 副作用）。
 
-定位：木偶工作室的「预置动作表 + 表情表」，供 app 播放、StageView 下拉、
+定位：木偶制作的「预置动作表 + 表情表」，供 app 播放、StageView 下拉、
 remote_control catalog.get、WebGAL 导出脚本名 四方共用。
 
 两层数据（K4 / task-70 扩容）

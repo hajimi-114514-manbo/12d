@@ -1,5 +1,5 @@
-﻿// 木偶工作室启动器（v3.0.1 重建：原源码从未入库，按 CHANGELOG v2.8.0 行为规格重写）
-// 编译: csc /target:winexe /win32icon:..\assets\anon_sewing_icon.ico /out:木偶工作室.exe launcher.cs
+// 木偶制作启动器（v3.0.1 重建：原源码从未入库，按 CHANGELOG v2.8.0 行为规格重写）
+// 编译: csc /target:winexe /win32icon:..\assets\anon_sewing_icon.ico /out:木偶制作.exe launcher.cs
 // 行为（与 v2.8.0 一致）：
 //   1. launcher.ini 的 python= 存在 → 用它
 //   2. 同目录 runtime\python.exe（内置便携运行时）
@@ -35,7 +35,7 @@ static class Launcher
         {
             MessageBox.Show("找不到主程序脚本：\n" + script +
                 "\n\n请把应用完整安装到同一目录。",
-                "木偶工作室", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                "木偶制作", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
@@ -49,7 +49,7 @@ static class Launcher
                 "  pip install PySide6 PySide6-Fluent-Widgets opencv-python numpy scipy pillow psd-tools\n" +
                 "  pip install torch diffusers transformers accelerate peft bitsandbytes scikit-image\n" +
                 "（N 卡建议装 CUDA 版 torch，见 pytorch.org）",
-                "木偶工作室", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                "木偶制作", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
@@ -80,7 +80,7 @@ static class Launcher
         }
         catch (Exception ex)
         {
-            MessageBox.Show("启动失败：" + ex.Message, "木偶工作室",
+            MessageBox.Show("启动失败：" + ex.Message, "木偶制作",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }

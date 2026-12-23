@@ -333,7 +333,7 @@ class ModelEditorWindow(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("modelEditorRoot")
-        self.setWindowTitle("模型编辑 - 木偶工作室")
+        self.setWindowTitle("模型编辑 - 木偶制作")
         self.resize(1100, 740)
         self._thumb_worker = None
         self._build()

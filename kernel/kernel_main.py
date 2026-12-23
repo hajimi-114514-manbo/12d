@@ -64,7 +64,7 @@ def _ensure_import_path():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="木偶工作室 Python 内核")
+    ap = argparse.ArgumentParser(description="木偶制作 Python 内核")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--project", default="", help="启动时打开的工程目录")
     ap.add_argument("--headless", action="store_true",

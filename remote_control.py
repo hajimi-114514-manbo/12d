@@ -7433,7 +7433,7 @@ def _cmd_app_open_project(wb, args):
 
 
 def _cmd_app_restart(wb, args):
-    """app.restart{dir?}：**重启木偶工作室**（可指定重启后打开哪个工程）。
+    """app.restart{dir?}：**重启木偶制作**（可指定重启后打开哪个工程）。
 
     用户要求「你可以重启木偶并且选择项目打开」。实现：写「待打开工程」
     记录 -> startDetached 起新进程 -> 当前进程走正常退出序列。
@@ -8943,6 +8943,39 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        # v4.0.0：**MCP over HTTP**（JSON-RPC 2.0）。
+        # MCP 客户端可能带 Origin（浏览器 / Streamable HTTP），故这里**不套用**
+        # /cmd 的 Origin 拒绝；仍由 127.0.0.1 绑定 + 对端 loopback 校验保证仅本机。
+        if path == "/mcp":
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                self._send(403, {"ok": False, "msg": "仅允许本机访问 /mcp"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                self._send(400, {"ok": False, "msg": "Content-Length 非法"})
+                return
+            if length < 0 or length > _MAX_BODY:
+                self._send(413 if length > _MAX_BODY else 400,
+                           {"ok": False, "msg": "请求体长度非法"})
+                return
+            try:
+                raw = self.rfile.read(length) if length > 0 else b""
+                req = json.loads(raw.decode("utf8")) if raw else {}
+            except Exception as e:
+                self._send(400, {"ok": False, "msg": "JSON 解析失败: %s" % e})
+                return
+            import muppet_mcp
+            resp = muppet_mcp.handle_request(
+                req, muppet_mcp.make_http_dispatch(_port()))
+            if resp is None:
+                # JSON-RPC 通知（如 notifications/initialized）：202 空响应
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send(200, resp)
+            return
         # v3.8.2：**同时接受 /cmd 与 /command**。
         # 历史包袱：文档自 v3.6 起一直写 `/command`（给 AI 看的对外承诺），
         # 而服务端只认 `/cmd` —— 照文档调必然 404「未知路由」。反过来，

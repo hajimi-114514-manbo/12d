@@ -1,4 +1,4 @@
-# 木偶工作室 更新日志（CHANGELOG）
+# 木偶制作 更新日志（CHANGELOG）
 
 > 给后续会话/维护者快速回忆用。按时间倒序，最新在最上。
 > 目录铁律：本项目一切用相对路径（以仓库根为根）。
@@ -7,6 +7,74 @@
 
 ---
 
+
+## v4.0.0（2026-12-24）主题：**品牌改名「木偶制作 / Muppet」+ 动作渐变修复 + 预览提速 + 3D 视差 + C++ 内核链路**
+
+> 一次性定档发版。不做老版本兼容，只兼容工程文件（`video_project.json`）。
+
+### 一、品牌改名
+
+- 中文产品名「木偶工作室」→「木偶制作」，英文品牌名 `Muppet`（欢迎页副标题）。
+- 启动器 `木偶制作.exe`、卸载器 `卸载木偶制作.exe` 重编译；安装目录、快捷方式、安装向导、进程检测标志全部同步。
+- 内部标识 `MuppetStudio` 保留（路径、配置目录、包名、version.json patches 历史条目不动）。
+
+### 二、L2D 动作与表情渐变（修「秒切」回归）
+
+- `renderer.js`：切动作只打 `_rewindPending`，k 继续增长时只补差额（正常 1 步），不再一帧连推 k+1 步把 500ms 渐变大步跨完。
+  实测（anon nf01→angry01，k=30）：切点相邻帧差 16.281（段内抖动 1.755，9.3× 巨跳）→ 2.068（1.2×），过渡跨 39 帧。
+- `animator.js` / `state_controller.js`：表情参数完全交给 Expression 渐变状态机（calc mult/set/add + fade + 旧参数淡出 + `restoreBase`），修「表情硬切」。
+  实测 `PARAM_EYE_L_OPEN` 1.0→0 平滑跨 24 帧。
+
+### 三、角色前缀动作映射统一
+
+- 新增 `cubism_keys.py`：工程用 `soyo/smile03`、素世模型用裸键 `smile03` 的统一归一化；接入 `PuppetSource`、`l2d_prefetch` 缓存键、Node `state_controller`、实时预览页 `stage_preview.html`（含 `_thumb_host.html` 生成源）。
+- 修实时预览素世木桩（页面 `includes(want)` 兜底方向反了，组名比请求名短，永远不命中）。
+- 修预渲染缓存键与查询键不一致导致的 miss/剪影回退。
+
+### 四、普通预览提速
+
+- 播放上限 15 FPS（播放头改按 `time.monotonic` 真实时间推进，画面掉帧但音画同步不破）；实时模式仍用工程原始 fps。
+- 预览分辨率 ≤640×480（16:9 工程 640×360），实测合成 54.1ms → 36.2ms（-33%）。
+- `_PerSourceLocks` 按源对象分派的取帧锁：不同模型可并行取帧（同一模型仍串行防爆脸），实测 30.96ms → 18.10ms（1.71×，像素 mean_diff=0）。
+- 预渲染按实际输出尺寸渲染，不再出现 1920×1080 重建。
+
+### 五、镜头 3D 视差（近处移动多、远处移动少）
+
+- `camera.apply target=both` 写全部四个槽位（`bg-main` / `fig-center` / `fig-left` / `fig-right`），修侧位立绘完全不随镜头移动的缺陷。
+- `depth=None` 按中性深度 0.55 参与视差，避免「未设深度层超车」。
+- 实测 300px 横移：背景(depth 0.0) +157.5px、远景(0.2) +238.5px、近景(0.9) +522.0px（近:远:背景 ≈ 3.3:1.5:1）。
+- 可选 `depth_scale=true` 实现景深近大远小（远 0.88 / 近 1.16），导出与实时预览同口径。
+
+### 六、独立 Python 内核 + C++ 前端链路
+
+- 新增 `kernel/kernel_main.py`：不显示窗口的 QApplication + VideoWorkbench + HTTP 联动服务，供 C++ 前端驱动（保留 Qt 事件循环，否则 L2D 渲染泵失效）。
+- 新增 `project.list` 命令列出可用工程。
+- 修 `mix_audio` 区间导出音轨全丢（原来永远混整片音频，视频 1s + 音频 16min 导致 ffmpeg `-shortest` 选错流）；现在按区间裁剪并补起点偏移，与全片对应区间逐样本相同。
+- C++ 端 `muppet_studio_cpp` 完成内核链路 + `--kernel-self-test`（7 步全通过）+ 时间线真面板；`KernelClient` 超时按命令名分档。
+
+### 七、共享内存文件泄漏修复
+
+- `NodeL2DRenderer.close()` 补 `_shm_close()`；`_ensure_shm` 创建句柄后立即登记路径；模块导入时清扫 TEMP 残留。
+- 实测 TEMP 曾堆 579 个 `muppet_l2d_*.shm` 共 5.58GB，已清理并修复根因。
+
+### 八、安装包配图
+
+- 更新 `dist/installer_banner.png` 为「安装包4.jpeg」（220×400 居中裁切，不拉伸变形）。
+
+---
+
+
+## v3.12.0 工作区补充（2026-12-23）：片段级深度 `clip["depth"]`
+
+> 尚未进入安装包（VERSION 仍 3.12.0，发版时统一 bump）。
+
+- `focus.depth_of_clip(track, clip)`：clip 带 `depth`（0~1）时优先用它，否则退回 `track.depth`；两边都没有仍返回 None（老工程逐像素不变）。
+- `video_export.py`：无滤镜路径与分层合成路径取深度都改走 `depth_of_clip(tr, clip)`（视差 + 离焦模糊都跟着走）。
+- `video_model._sanitize_clip`：透传 `clip["depth"]`（0~1 钳制；脏值/NaN 丢键不丢 clip；老工程往返不写键）。
+- 回归：`tests/test_focus_depth.py`、`tests/test_focus_persist.py` 全通过；9话工程 `project.save` 往返后 48 个 clip 的 depth 保留、全部 clip 关键帧 0 变化。
+- 缘起：9话拐角偷听段（163.83–676.28s）爱音要从近景退到远景（躲到拐角后偷听），只靠轨道级 depth 表达不了「同一角色分段远近」；远景段深度 0.50（素世/灯 0.78），并配 0.835× 缩放（近大远小）。
+
+---
 
 ## v3.12.0（2026-12-15 下午 → 2026-12-21 凌晨）主题：**滤镜三类 + 景深/运镜/预览可靠性 + 事务安全**
 

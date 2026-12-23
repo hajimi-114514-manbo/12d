@@ -90,7 +90,7 @@ DEFAULT_LAYOUT = {"x": 0.5, "y": 0.5, "scale": 1.0, "rot": 0.0}
 GAME_SUBDIRS = ("scene", "background", "figure", "bgm", "vocal",
                 "video", "tex", "animation", "template")
 _EMPTY_SCRIPT = (";空白 WebGAL 工程;\n"
-                "intro:你好|欢迎使用木偶工作室导出;\n")
+                "intro:你好|欢迎使用木偶制作导出;\n")
 
 
 # 台词正文里的「空格+减号」保护符（U+200B 零宽空格）。
@@ -459,7 +459,7 @@ def _cubism_hint_dir(src_path):
 
 
 _CUBISM_GUIDE = """\
-Cubism 模型接入 WebGAL 指引（木偶工作室导出）
+Cubism 模型接入 WebGAL 指引（木偶制作导出）
 =================================================
 1. 本次导出仅包含 puppet  clip 的首帧静态立绘（figure/ 下 PNG）。
 2. 若源目录含 Live2D Cubism 工程：用 Cubism Editor 将 .cmo3 另存/构建出 .moc3，
@@ -937,7 +937,7 @@ def _note(text):
     形态 + 统一 NOTE_MARK，导入端 _comment_text 会跳过带标记行。"""
     return _comment("%s [%s]" % (text, NOTE_MARK))
 
-SKIN_CSS = ("/* 木偶工作室 MyGO 风字幕皮肤（" + SKIN_STYLE_MARK + "） */\n"
+SKIN_CSS = ("/* 木偶制作 MyGO 风字幕皮肤（" + SKIN_STYLE_MARK + "） */\n"
             + """/* 1) 去底框：台词框/名牌背景层全透明，去毛玻璃与投影 */""")
 SKIN_CSS += """
 [class*="TextBox_Background"], [class*="ShowName_Background"] {
@@ -1011,7 +1011,7 @@ def _merge_missing(src_dir, dst_dir, warn):
 
 
 def _app_version():
-    """水印里的木偶工作室版本。
+    """水印里的木偶制作版本。
 
     优先级：① l2d_rig_qt.py 的 VERSION 常量（**程序真实版本，唯一版本源**）
             ② version.json 的 version 字段（**发布/更新检查用**，可能与
@@ -1117,7 +1117,7 @@ def _skin_watermark_html(app_ver, rt_ver, live_badge):
             'text-align:right;font:12px/1.5 \'Segoe UI\',sans-serif;'
             'color:rgba(255,255,255,.78);'
             'text-shadow:0 1px 2px rgba(0,0,0,.8);">'
-            'WebGAL 木偶工作室 Engine v%s<br>(Based on WebGAL v%s)</div>'
+            'WebGAL 木偶制作 Engine v%s<br>(Based on WebGAL v%s)</div>'
             % (app_ver, rt_ver))
     try:
         n = int(live_badge or 0)
@@ -1228,7 +1228,7 @@ def _inject_skin_content_only(game_root, warn):
         if os.path.isfile(sp):
             with open(sp, encoding="utf8") as f:
                 s = f.read()
-            tip = _comment("视觉皮肤（木偶工作室 MyGO 风）：把本游戏包的 "
+            tip = _comment("视觉皮肤（木偶制作 MyGO 风）：把本游戏包的 "
                            "index.html </head> 前加 link 标签引入 "
                            'game/style/muppet.css（rel=stylesheet, '
                            'href=game/style/muppet.css）即生效 [%s]'
@@ -2609,7 +2609,7 @@ def export_game(proj, out_dir, proj_dir=None, game_name=None, dialect="webgal",
     # ---- config.txt（Key:Value;）----
     # F2-L2：多幕时只写一次（第一幕写完后 _ctx 标记，后续幕跳过）
     if not ctx.get("cfg_written"):
-        gname = game_name or proj.get("name") or "木偶工作室导出"
+        gname = game_name or proj.get("name") or "木偶制作导出"
         cfg = ["Game_name:%s;" % gname,
                "Game_key:%s;" % _rand_key(),
                "Title_img:%s;" % (first_bg or ""),
