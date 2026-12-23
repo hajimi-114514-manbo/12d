@@ -196,6 +196,8 @@ def proj_hash(proj, aid=None):
             if _dep is not None and not isinstance(_dep, bool):
                 try:
                     items.append("DEPTH:%.4f" % float(_dep))
+                    if tr.get("depth_scale") is True:
+                        items.append("DEPTH_SCALE")
                 except (TypeError, ValueError):
                     pass
             for c in (tr.get("clips") or []):

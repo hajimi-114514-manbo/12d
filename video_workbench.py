@@ -19,6 +19,7 @@
 """
 import contextlib
 import json
+import math
 import os
 import threading
 import time
@@ -2652,7 +2653,7 @@ class VideoWorkbench(QWidget):
             return
         self._push_pending()
         self.proj["fps"] = float(v)
-        self.timer.setInterval(max(1, int(round(1000.0 / v))))
+        self._set_preview_timer_interval()
         self._refresh_all()
 
     # ---------- 历史（工程快照栈，先改后推约定同 puppet 工作台） ----------
@@ -6406,6 +6407,9 @@ class VideoWorkbench(QWidget):
         """切实时/布局态。实时态=WebEngine 画面为底；布局态=QPainter 帧。"""
         if not on:
             self._preview_real = False
+            self._preview_clock_start = time.monotonic()
+            self._preview_clock_time = self._t
+            self._set_preview_timer_interval()
             self._stack.setCurrentIndex(0)          # 回 StageView（不销毁）
             if self._webview is not None:
                 self._webview.clear_all()           # 清掉页面侧模型
@@ -6425,6 +6429,7 @@ class VideoWorkbench(QWidget):
             TOAST.toast_info(self, "实时预览", "实时预览不可用：需要 WebEngine 能力包与 WebGAL 运行时", duration=4000)
             return
         self._preview_real = True
+        self._set_preview_timer_interval()
         self._stack.setCurrentIndex(1)
         btn = getattr(self, "_preview_badge", None)
         if btn is not None:
@@ -6550,9 +6555,8 @@ class VideoWorkbench(QWidget):
 
         ## 尺寸选择
 
-        预览控件通常几百像素宽，960 已经偏大。取 **≤800 宽**（1080p 工程
-        约 0.417 倍 -> 800x450），兼顾清晰度与速度；小工程不放大
-        （`min(1.0, ...)`，放大只会更糊更慢）。
+        普通预览限制在 640x480 内，保持原构图比例，小工程不放大。
+        16:9 工程用 640x360，低于之前的 800x450，才能实际减少像素。
         """
         import copy as _copy
         import numpy as _np
@@ -6561,8 +6565,7 @@ class VideoWorkbench(QWidget):
             ph = int(self.proj.get("height") or 1080)
         except Exception:
             pw, ph = 1920, 1080
-        _maxw = 800
-        s = 1.0 if pw <= _maxw else (_maxw / float(pw))
+        s = min(1.0, 640 / max(1, pw), 480 / max(1, ph))
         w = max(2, int(round(pw * s)) & ~1)
         h = max(2, int(round(ph * s)) & ~1)
         aid = getattr(self, "_cur_aid", None)
@@ -6588,6 +6591,8 @@ class VideoWorkbench(QWidget):
     def seek(self, t):
         self._t = float(max(0.0, min(
             t, V.project_duration(self.proj, getattr(self, "_cur_aid", None)))))
+        self._preview_clock_start = time.monotonic()
+        self._preview_clock_time = self._t
         self.timeline.set_time(self._t)
         self.render_frame(self._t)
         self._update_transport()
@@ -6603,13 +6608,26 @@ class VideoWorkbench(QWidget):
             self.proj.get("fps") or 30.0))
         self.seek(self._t + direction * step)
 
+    def _set_preview_timer_interval(self):
+        fps = float(self.proj.get("fps") or 30.0)
+        if self._preview_real:
+            interval = round(1000.0 / fps)
+        else:
+            # 向上取整，保证 15 FPS 上限。工程 FPS 和 L2D 相位网格不改。
+            interval = math.ceil(1000.0 / min(fps, 15.0))
+        self.timer.setInterval(max(1, int(interval)))
+
     def _advance(self):
-        if self._tick_busy:
+        if self._tick_busy or not self._playing:
             return
         self._tick_busy = True
         try:
-            step = 1.0 / float(self.proj["fps"])
-            nt = self._t + step
+            if self._preview_real:
+                nt = self._t + 1.0 / float(self.proj["fps"])
+            else:
+                # 渲染超预算时跳过显示帧，不让播放头落后于声音。
+                nt = self._preview_clock_time + (
+                    time.monotonic() - self._preview_clock_start)
             _dur = V.project_duration(self.proj,
                                       getattr(self, "_cur_aid", None))
             if nt >= _dur:
@@ -6697,8 +6715,10 @@ class VideoWorkbench(QWidget):
             if self._t >= _dur - 1e-6:
                 self.seek(0.0)
             self._playing = True
+            self._preview_clock_start = time.monotonic()
+            self._preview_clock_time = self._t
             self.btn_play.setIcon(FluentIcon.PAUSE.icon())
-            self.timer.setInterval(max(1, int(round(1000.0 / self.proj["fps"]))))
+            self._set_preview_timer_interval()
             self.timer.start()
             # 预览要有声音（用户要求）：准备混音并起播
             self._ensure_mix_async(then_play=True)

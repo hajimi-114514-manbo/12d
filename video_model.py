@@ -2325,6 +2325,8 @@ def _sanitize_tracks(tracks, proj_for_id, seen_clip_ids=None):
                 _depv = None
             if _depv is not None:
                 _rec["depth"] = max(0.0, min(1.0, _depv))
+                if tr.get("depth_scale") is True:
+                    _rec["depth_scale"] = True
         out.append(_rec)
     return out
 
@@ -3571,6 +3573,19 @@ def _sanitize_clip(c, seen_clip_ids):
     if _akfs:
         out["alpha_keyframes"] = [{"t": round(_t, 1), "v": round(_v, 4)}
                                   for _t, _v in _akfs]
+    # ★ 2026-12-23：**片段级深度覆盖** clip["depth"]（0~1）。
+    # 深度默认是轨道级（track.depth），但同一角色在不同场次可以处在不同远近
+    # （9话爱音拐角偷听段退到远景）。clip 带 depth 时优先用它，没有则走轨道值。
+    # 脏值丢键不丢 clip；老工程没有这个键 -> 不写键（往返一致）。
+    _cdep = c.get("depth")
+    if _cdep is not None and not isinstance(_cdep, bool):
+        try:
+            _cdepv = float(_cdep)
+        except (TypeError, ValueError):
+            _cdepv = None
+        if _cdepv is not None and _cdepv == _cdepv:      # 排除 NaN
+            out["depth"] = round(
+                0.0 if _cdepv < 0.0 else (1.0 if _cdepv > 1.0 else _cdepv), 4)
     return out
 
 

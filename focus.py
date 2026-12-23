@@ -93,6 +93,25 @@ def depth_of(track):
     return max(0.0, min(1.0, d))
 
 
+def depth_of_clip(track, clip=None):
+    """取「这一刻这条轨」的深度：**clip["depth"] 优先**，否则退回轨道 depth。
+
+    ## 为什么需要片段级覆盖（2026-12-23）
+
+    深度是"这一层离镜头多远"。同一角色在不同场次站位不同 —— 9话拐角偷听段
+    爱音从近景退到远景（躲到拐角后面）。只靠 track.depth（全片一个值）表达不了：
+    要么全片近、要么全片远，都会和另一段的构图打架。
+
+    所以 clip 上可以带 `depth`（0~1），有就用它，没有就用轨道值。
+    两边都没有 -> None（未设，走老路径，逐像素不变）。
+    """
+    if isinstance(clip, dict) and clip.get("depth") is not None:
+        d = depth_of(clip)           # depth_of 只读 .get("depth")，clip 同样适用
+        if d is not None:
+            return d
+    return depth_of(track)
+
+
 def auto_depth_of(track, index=0, total=1):
     """没设 depth 时按轨道顺序猜一个（只在显式开启自动分层时用）。
 
@@ -120,6 +139,18 @@ def parallax_factor(depth, axis="position"):
     if axis == "scale":
         return SCALE_BASE + SCALE_GAIN * depth
     return PARALLAX_BASE + PARALLAX_GAIN * depth
+
+
+def perspective_layout(track, lay):
+    """Scale an opted-in figure by depth without changing its stored layout."""
+    if (not isinstance(track, dict) or track.get("depth_scale") is not True
+            or not str(track.get("name") or "").upper().startswith("FIG")
+            or lay.get("cover")):
+        return lay
+    depth = depth_of(track)
+    if depth is None:
+        return lay
+    return dict(lay, scale=float(lay["scale"]) * (0.8 + 0.4 * depth))
 
 
 def blur_for(depth, focus, aperture):

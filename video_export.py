@@ -4245,7 +4245,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
             # 老工程逐像素不变）
             try:
                 import focus as _FOC0
-                _depth0 = _FOC0.depth_of(tr)
+                # ★ 2026-12-23：clip 级深度覆盖优先（同一角色可分段近/远景）
+                _depth0 = _FOC0.depth_of_clip(tr, clip)
             except Exception:
                 _depth0 = None
             if _is_fig0 and not placeholder_is_known_ok(clip):
@@ -4346,7 +4347,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
             # ★ 本轨深度（None = 未设 -> 视差/聚焦不参与）
             try:
                 import focus as _FOC2
-                _depth2 = _FOC2.depth_of(tr)
+                # ★ 2026-12-23：clip 级深度覆盖优先（与无滤镜路径同口径）
+                _depth2 = _FOC2.depth_of_clip(tr, clip)
             except Exception:
                 _depth2 = None
             if is_fig and _cam_any:
