@@ -31,14 +31,9 @@ class Installer
     TextBox dirBox;
     RadioButton radioUpdate, radioFresh;
     Label detectLbl;
-    CheckBox modelChk;
-    Label gpuLbl;
-    CheckBox amdChk;
-    string gpuV = "unknown", gpuN = "未检测到";
     ProgressBar bar;
     Label status;
     Button browseBtn, installBtn;
-    Button repairBtn;
     string appZip, manifest, runtimeZip;
     // 由打包脚本注入（从 l2d_rig_qt.py 的 VERSION 读取）
     const string APP_VERSION = "@@APP_VERSION@@";
@@ -428,7 +423,7 @@ class Installer
             Report(noPause, "木偶制作正在运行，请先关闭再更新");
             return 3;
         }
-        SetStatus("正在覆盖程序文件（保留模型与用户产物）…");
+        SetStatus("正在覆盖程序文件（保留模型与工程文件）…");
         List<string> errors = new List<string>();
         long written = ExtractOverwrite(appZip, dir, errors);
         // 更新时确保运行时在位（已存在则内部直接跳过）
@@ -438,47 +433,8 @@ class Installer
         WriteRegistry(dir);
         try { MakeShortcuts(dir); } catch { }
         string msg = "更新完成：覆盖 " + written + " 个程序文件。\n" +
-                     "models\\（模型）与 seethrough_out\\（你的产物）未改动。";
+                     "模型与你的工程文件未改动。";
 
-        // 更新时模型处理：**只检查完整性 + 分类归位，不下载**（v2.9.0 起下载移到应用内「资产管理」）。
-        //   1) 模型完整 -> 走老路，绝不动 models 目录
-        //   2) 不完整/有平铺文件 -> RepairModels 归位整理 + 报告缺哪些，提示去应用里下载
-        //   3) 完全没有 -> 提示安装后到「资产管理」下载
-        // 注意：这里刻意不再调用 DownloadModels —— 安装包不再承担 5.3GB 模型下载，
-        //       用户装完即可打开应用，缺什么在资产中心按需下（可续传、有进度、可最小化）。
-        if (Directory.Exists(Path.Combine(dir, "models", "24yearsold")))
-        {
-            SetStatus("正在检查模型完整性并分类整理…");
-            int moved2 = 0;
-            List<string> bad = RepairModels(dir, out moved2);
-            if (moved2 > 0)
-                msg += "\n模型目录已整理：归位 " + moved2 + " 个文件（旧版平铺存放的已放回 repo 子目录）。";
-            if (bad.Count == 0)
-            {
-                msg += "\n模型完整性检查通过，未改动。";
-            }
-            else
-            {
-                msg += "\n\n检测到模型不完整（" + bad.Count + " 个文件缺失/大小不符）。"
-                       + "\n本次更新不下载模型，请打开应用后在顶部「资产管理」里下载缺失的模型"
-                       + "（支持断点续传，可最小化后台下载）。";
-            }
-        }
-        else
-        {
-            msg += "\n\n未检测到模型。安装完成后请打开应用，在顶部「资产管理」里下载"
-                   + "「分层模型 LayerDiff3D」与「深度模型 Marigold」即可开始拆图"
-                   + "（支持断点续传、可最小化后台下载）。";
-        }
-
-        if (withAmd)
-        {
-            List<string> aerrs = DownloadAmdExtras(dir);
-            foreach (string e in aerrs) errors.Add(e);
-            msg += aerrs.Count == 0
-                ? "\n\nA 卡资产已就位：comfyui_setup\\（ComfyUI 安装器 + See-through 插件 + 指引）"
-                : "\n\nA 卡资产部分失败（见下方失败项，可重跑安装器补下，支持断点续传）";
-        }
         if (errors.Count > 0)
             msg += "\n失败 " + errors.Count + " 项: " + errors[0];
         Report(noPause, msg);
@@ -1087,8 +1043,7 @@ class Installer
                 : "\nA 卡资产部分失败（见下方失败项，可重跑安装器补下，支持断点续传）";
         }
         string msg = "安装完成: " + full +
-            (withModels ? (linkOk ? "\n模型已就位。" : "\n（模型未下载：网络不通）")
-                        : "\n（未下载模型，可随时重新运行安装器选择更新/补装。）") + amdNote;
+            "\n模型可在应用内按需下载，工程文件请自行管理。";
         if (errors.Count > 0) msg += "\n失败 " + errors.Count + " 项: " + errors[0];
         Report(noPause, msg);
         return (errors.Count == 0 && linkOk) ? 0 : 1;
@@ -1474,51 +1429,31 @@ class Installer
         browseBtn.Click += delegate { Browse(); };
         win.Controls.Add(browseBtn);
 
-        modelChk = new CheckBox();
-        modelChk.Text = "检查并整理已有模型（模型改由应用内「资产管理」下载）";
-        modelChk.SetBounds(LX + 2, 86, LW - 4, 24);
-        win.Controls.Add(modelChk);
-
         Label l3 = new Label();
-        l3.Text = "更新只覆盖程序文件，模型与你的拆分产物（seethrough_out\\）保持不变；\r\n" +
+        l3.Text = "安装只覆盖程序文件，模型与你的工程文件保持不变；\r\n" +
                  "新安装会创建开始菜单与桌面快捷方式，并把安装路径记录到注册表供下次更新检测。";
-        l3.SetBounds(LX + 2, 166, LW - 4, 40);
+        l3.SetBounds(LX + 2, 104, LW - 4, 40);
         win.Controls.Add(l3);
 
-        // 显卡路线：安装前检测，A 卡自动勾选 ComfyUI(ROCm) 路线（N 卡不受影响）
-        gpuV = GpuVendor(out gpuN);
-        gpuLbl = new Label();
-        gpuLbl.SetBounds(LX + 2, 112, LW - 4, 20);
-        gpuLbl.Text = gpuV == "nvidia" ? ("检测到显卡：" + gpuN + "（N 卡，应用内可直接拆图）")
-                    : gpuV == "amd" ? ("检测到显卡：" + gpuN + "（A 卡，建议走 ComfyUI + ROCm 拆图）")
-                    : ("检测到显卡：" + gpuN);
-        win.Controls.Add(gpuLbl);
-
-        amdChk = new CheckBox();
-        amdChk.SetBounds(LX + 2, 136, LW - 4, 24);
-        amdChk.Text = "A 卡拆图支持：代下 ComfyUI 安装器(172MB) + See-through 插件 + 中文指引（也可自行下载，见指引）";
-        if (gpuV == "amd") amdChk.Checked = true;
-        win.Controls.Add(amdChk);
-
         bar = new ProgressBar();
-        bar.SetBounds(LX + 2, 222, LW - 4, 20);
+        bar.SetBounds(LX + 2, 166, LW - 4, 20);
         bar.Maximum = 1000;
         win.Controls.Add(bar);
 
         status = new Label();
         status.Text = "就绪";
-        status.SetBounds(LX + 2, 246, LW - 4, 20);
+        status.SetBounds(LX + 2, 192, LW - 4, 20);
         win.Controls.Add(status);
 
         installBtn = new Button();
         installBtn.Text = "安 装";
-        installBtn.SetBounds(LX + 20, 300, 110, 34);
+        installBtn.SetBounds(LX + 20, 250, 110, 34);
         installBtn.Click += delegate { StartInstall(relaunched); };
         win.Controls.Add(installBtn);
 
         Button diagBtn = new Button();
         diagBtn.Text = "网络诊断";
-        diagBtn.SetBounds(LX + 140, 300, 110, 34);
+        diagBtn.SetBounds(LX + 140, 250, 110, 34);
         diagBtn.Click += delegate
         {
             if (running) return;
@@ -1541,82 +1476,9 @@ class Installer
 
         Button quit = new Button();
         quit.Text = "退出";
-        quit.SetBounds(LX + 370, 300, 100, 34);
+        quit.SetBounds(LX + 370, 250, 100, 34);
         quit.Click += delegate { if (!running) win.Close(); else cancelFlag = true; };
         win.Controls.Add(quit);
-        repairBtn = new Button();
-        repairBtn.Text = "修复模型";
-        repairBtn.SetBounds(LX + 260, 300, 100, 34);
-        repairBtn.Click += delegate
-        {
-            if (running) return;
-            string d = dirBox.Text.Trim();
-            if (d.Length == 0) { MessageBox.Show(win, "请填写安装目录", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            if (!Directory.Exists(d)) { MessageBox.Show(win, "目录不存在: " + d, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            if (AppRunning()) { MessageBox.Show(win, "木偶制作正在运行，请先关闭再修复", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            running = true; installBtn.Enabled = false; repairBtn.Enabled = false;
-            browseBtn.Enabled = false; diagBtn.Enabled = false; quit.Enabled = false;
-            cancelFlag = false;
-            Thread rt = new Thread(new ThreadStart(delegate
-            {
-                string rep;
-                try
-                {
-                    var sb = new StringBuilder();
-                    // 步骤 1：程序文件更新到最新（本安装器内置的版本即最新版）
-                    // 复用 ExtractOverwrite：它就是"覆盖程序文件、绝不动 models/ 与产物"
-                    SetStatus("正在更新程序文件到最新版…");
-                    List<string> uerr = new List<string>();
-                    long written = ExtractOverwrite(appZip, d, uerr);
-                    sb.AppendLine("程序文件已更新到最新版（覆盖 " + written + " 个文件）。");
-                    if (uerr.Count > 0) sb.AppendLine("其中有 " + uerr.Count + " 个文件未能写入。");
-                    WriteRegistry(d);
-                    try { MakeShortcuts(d); } catch { }
-                    // 步骤 2：整理模型目录（平铺文件归位 + 清 .part）
-                    SetStatus("正在扫描并整理模型目录…");
-                    int moved = 0;
-                    List<string> bad = RepairModels(d, out moved);
-                    sb.AppendLine("模型目录整理：归位 " + moved + " 个文件。");
-                    // 步骤 3：只补缺失/损坏的文件
-                    if (bad.Count == 0)
-                    {
-                        sb.AppendLine("模型已完整，无需下载。");
-                    }
-                    else
-                    {
-                        sb.AppendLine("缺失/损坏 " + bad.Count + " 个文件，开始补下…");
-                        string linkErr = CheckLinkAvailable();
-                        if (linkErr != null)
-                        {
-                            sb.AppendLine("无法连接下载源，未下载。\n" + linkErr);
-                        }
-                        else
-                        {
-                            SetStatus("正在补下缺失的 " + bad.Count + " 个文件…");
-                            DownloadOnlyMissing(d, bad);
-                            List<string> still = FindBadModels(d);
-                            sb.AppendLine(still.Count == 0
-                                ? "缺失文件已全部补齐，修复完成。"
-                                : ("仍有 " + still.Count + " 个文件未完成，可再次点修复续传。"));
-                        }
-                    }
-                    rep = sb.ToString();
-                }
-                catch (Exception ex) { rep = "修复失败: " + ex.Message; }
-                running = false;
-                InvokeOnUI(delegate
-                {
-                    installBtn.Enabled = true; repairBtn.Enabled = true;
-                    browseBtn.Enabled = !radioUpdate.Checked;
-                    diagBtn.Enabled = true; quit.Enabled = true;
-                    SetStatus("就绪");
-                    MessageBox.Show(win, rep, "修复完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                });
-            }));
-            rt.IsBackground = true;
-            rt.Start();
-        };
-        win.Controls.Add(repairBtn);
 
         radioUpdate.CheckedChanged += delegate { SyncModeUI(); };
         radioFresh.CheckedChanged += delegate { SyncModeUI(); };
@@ -1636,54 +1498,6 @@ class Installer
         dirBox.ReadOnly = upd;
         browseBtn.Enabled = !upd;
         if (upd) dirBox.Text = detected;
-        string target = dirBox.Text.Trim();
-        bool hasModels = HasModels(target);
-        if (hasModels)
-        {
-            List<string> badM = FindBadModels(target);
-            if (badM.Count == 0)
-            {
-                modelChk.Checked = false;
-                modelChk.Enabled = false;
-                modelChk.Text = "模型已就位，无需重复动作";
-            }
-            else
-            {
-                modelChk.Checked = true;
-                modelChk.Enabled = false;
-                modelChk.Text = "检测到 " + badM.Count + " 个模型文件不完整，本次更新将自动修复（重下坏文件，需联网）";
-            }
-        }
-        else
-        {
-            modelChk.Enabled = true;
-            modelChk.Checked = true;
-            modelChk.Enabled = gpuV != "amd";
-            modelChk.Checked = gpuV != "amd";
-            modelChk.Text = gpuV == "amd"
-                ? "已安装模型，A 卡不适用，可跳过"
-                : (upd
-                    ? "未检测到模型（安装后在应用内「资产管理」下载）"
-                    : "检查并整理已有模型（模型改由应用内「资产管理」下载）");
-        }
-        // A 卡才需要 ComfyUI 路线；N 卡用户禁用该项（不影响其原有流程）
-        if (gpuV == "nvidia")
-        {
-            amdChk.Checked = false;
-            amdChk.Enabled = false;
-            amdChk.Text = "A 卡拆图支持：当前为 N 卡，应用内可直接拆图，无需下载";
-        }
-        else if (gpuV == "amd")
-        {
-            amdChk.Enabled = true;
-            amdChk.Checked = true;
-            amdChk.Text = "A 卡拆图支持（已检测到 A 卡，自动勾选）：代下 ComfyUI 安装器 + 插件 + 指引";
-        }
-        else
-        {
-            amdChk.Enabled = true;
-            amdChk.Text = "A 卡拆图支持（若你的显卡是 AMD 或本机无 N 卡，可勾选代下；也可自行下载）";
-        }
     }
 
     void Browse()
@@ -1727,15 +1541,13 @@ class Installer
         }
 
         bool upd = radioUpdate.Checked;
-        bool withModels = modelChk.Checked && modelChk.Enabled;
-        bool withAmd = amdChk.Checked && amdChk.Enabled;
         running = true; cancelFlag = false;
         installBtn.Enabled = false; browseBtn.Enabled = false;
         Thread t = new Thread(new ThreadStart(delegate
         {
             int code;
-            if (upd) code = DoUpdate(dir, withModels, false, withAmd);
-            else code = DoFresh(dir, withModels, false, withAmd);
+            if (upd) code = DoUpdate(dir, false, false);
+            else code = DoFresh(dir, false, false);
             if (code != 0 && !cancelFlag)
                 InvokeOnUI(delegate { status.Text = "未完成 (code " + code + ")"; });
             running = false;
