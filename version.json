@@ -1,6 +1,6 @@
 {
   "version": "4.0.0",
-  "installer_sha256": "02d0b5bb14182bf6d2a1afc4a6c91e6ed13c61a8c5dd43a41519b3359035afa2",
+  "installer_sha256": "aa712698eece3888f24c067bb52fde5d2f6bd1f947f0bc8d5f6016102ecc1e29",
   "patches": [],
   "notes": "v4.0.0：品牌改名「木偶制作 / Muppet」（不做老版本兼容，只兼容工程文件 video_project.json）；L2D 动作/表情渐变修复、角色前缀映射统一、预览提速、镜头 3D 视差、独立 Python 内核与 C++ 前端链路、共享内存泄漏修复。整包安装。"
 }
