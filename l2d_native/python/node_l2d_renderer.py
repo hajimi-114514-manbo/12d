@@ -801,10 +801,17 @@ eset_phase + 从 0 重走，成本 < 1ms。
             fd, path = _tf.mkstemp(prefix="muppet_l2d_",
                                    suffix=".shm")
             os.close(fd)
+            # ★ 2026-12-23：**先登记路径/句柄，再继续初始化**。
+            # 原来 _shm_path 等字段是在 shm_open 成功之后才赋值 -> 中间任何
+            # 一步失败(truncate/mmap/shm_open 超时)时 except 里调 _shm_close()
+            # 根本不知道刚创建的文件，mkstemp 出的 .shm 就永久残留。
+            self._shm_path = path
             f = open(path, "r+b")
+            self._shm_file = f
             f.truncate(total)
             f.flush()
             mm = _mm.mmap(f.fileno(), total, access=_mm.ACCESS_WRITE)
+            self._shm_mm = mm
             # 清零头部
             mm[0:64] = b"\0" * 64
             mm.flush()
@@ -1084,6 +1091,16 @@ eset_phase + 从 0 重走，成本 < 1ms。
                 self._proc.kill()
             except Exception:
                 pass
+        # ★ 2026-12-23 修 .shm 泄漏：原来 close 只杀 Node 子进程，从不调
+        # _shm_close()（它只在尺寸变化/异常分支里被调）。渲染器每关闭一次
+        # 就留下一个 muppet_l2d_*.shm（2.75~15.8MB/个）——实测 TEMP 里
+        # 曾堆了 579 个共 5.58GB。
+        # 顺序：等子进程退出后再关 mmap + remove；Windows 上 Node 还持有
+        # 句柄时 remove 会失败，所以必须放在 wait/kill 之后。
+        try:
+            self._shm_close()
+        except Exception:
+            pass
         self._ready = False
 
 
@@ -1168,3 +1185,43 @@ def shutdown():
                 pass
             _RENDERER = None
     gc.collect()
+
+
+# ══════════════════════════════════════════════════════════
+#  残留 .shm 清扫（2026-12-23）
+# ══════════════════════════════════════════════════════════
+_SHM_SWEEP_ONCE = False
+_SHM_SWEEP_LOCK = threading.Lock()
+
+
+def sweep_stale_shm_files():
+    """删除 TEMP 里残留的 muppet_l2d_*.shm（尽力而为，每进程只跑一次）。
+
+    这些文件是 L2D 共享内存传帧的临时文件。正常 close 现在会自己删；
+    本函数兜底「上次进程被强杀/崩溃」留下的死文件。
+    正在被其它实例使用的文件删不掉（Windows 持有句柄 -> PermissionError），
+    直接跳过，不会影响在跑的程序。
+    """
+    global _SHM_SWEEP_ONCE
+    with _SHM_SWEEP_LOCK:
+        if _SHM_SWEEP_ONCE:
+            return 0
+        _SHM_SWEEP_ONCE = True
+    n = 0
+    try:
+        import tempfile as _tf
+        temp = _tf.gettempdir()
+        for name in os.listdir(temp):
+            if name.startswith("muppet_l2d_") and name.endswith(".shm"):
+                try:
+                    os.remove(os.path.join(temp, name))
+                    n += 1
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return n
+
+
+# 模块被导入时顺手清一次死文件（一次 listdir，开销可忽略）。
+sweep_stale_shm_files()
