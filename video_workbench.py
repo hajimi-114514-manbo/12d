@@ -6031,10 +6031,21 @@ class VideoWorkbench(QWidget):
         #   · 无滤镜时保持原路径（fx=False + 原尺寸），零行为变化
         #
         # ★ 2026-12-19：**去掉了无滤镜的 fx=False 快路径**（用户要求）。
-        # 预览一律走 `_render_preview_with_fx`（≤800 宽 + 完整滤镜链），
+        # 预览一律走 `_render_preview_with_fx`（480p + 完整滤镜链），
         # 与导出 / 验证图共用同一条合成语义 —— 不再有「预览不渲染滤镜」
         # 的旁路，也不会再出现预览与导出不一致。
-        arr = self._render_preview_with_fx(t)
+        # v4.0.2：暂停/定位时，如果 t 正好落在已预渲染分段的帧网格上，
+        # 直接读硬盘（省一次现场渲染）；网格对不上（拖动 scrub）仍现场
+        # 渲染，保证暂停画面精确到 t。
+        arr = None
+        if not getattr(self, "_playing", False):
+            self._pv_sync_store()
+            store = getattr(self, "_pv_store", None)
+            if store is not None and not getattr(self, "_pv_sig_dirty", True):
+                with contextlib.suppress(Exception):
+                    arr = store.read_frame(t, mode="exact")
+        if arr is None:
+            arr = self._render_preview_with_fx(t)
         self._last_preview_arr = arr
         # 交互门控：播放/逐帧合成中 StageView 跳过鼠标，但照常刷新画面与框
         self.stage.playing = bool(self._playing)
@@ -6172,6 +6183,8 @@ class VideoWorkbench(QWidget):
     def _apply_cur_act(self):
         """把当前幕游标同步给所有幕感知组件（时间轴/剧情编辑器/舞台）。"""
         aid = self._cur_aid
+        # 切幕 = 预览内容整体换了：分段签名重算（多幕各用各的文件夹）
+        self._pv_cache_invalidate()
         with contextlib.suppress(Exception): self.timeline.set_act(aid)
         # 剧情编辑器必须整表重刷：台词表与分支区都是按幕取的数据，
         # 只 render_frame 不够（那只刷高亮）——切幕后表格会停在旧幕内容。
@@ -6476,15 +6489,29 @@ class VideoWorkbench(QWidget):
             return False
         return False
 
-    def _pv_l2d_close(self):
-        """关掉工作台预览的 L2D 会话（泵 / 新 SourceManager）。
+    def _pv_l2d_close(self, wait_worker=True):
+        """关掉工作台预览的 L2D 会话（泵 / 新 SourceManager）与分段读句柄。
 
         会话由 ExitStack 持有，close() 会走 `l2d_session` 的 finally：
         `sm.close_all()` + `l2d_end(cert)`（只停自己起的泵）。
+
+        v4.0.2：同时停掉后台分段渲染线程、关闭分段 mp4 读句柄。注意
+        `wait_worker=False` 用于「调用方正持有 _pv_compose_lock」的场合
+        （`_pv_l2d_ensure` 在渲染函数内部），避免 join 一个正等锁的线程。
+        分段文件本身**不删**（换工程/导出只是关闭句柄，下次还能复用）。
         """
         sess = getattr(self, "_pv_l2d_sess", None)
         self._pv_l2d_sess = None
+        self._pv_cache_init()
         self._pv_cache_invalidate()
+        if wait_worker:
+            self._pv_worker_stop(wait=True)
+        store = getattr(self, "_pv_store", None)
+        if store is not None:
+            with contextlib.suppress(Exception):
+                store.close()
+            self._pv_store = None
+            self._pv_store_key = None
         if not sess:
             return
         # 先等在途的后台预渲染帧合成完再关会话（避免关泵时后台正在取帧）
@@ -6524,7 +6551,7 @@ class VideoWorkbench(QWidget):
             if sess.get("_proj") is self.proj and \
                     sess.get("_size") == (w, h):
                 return sess["sm"].get
-            self._pv_l2d_close()
+            self._pv_l2d_close(wait_worker=False)
         stack = contextlib.ExitStack()
         try:
             sess = stack.enter_context(_VE2.l2d_session(
@@ -6565,8 +6592,9 @@ class VideoWorkbench(QWidget):
 
         ## 尺寸选择
 
-        普通预览限制在 640x480 内，保持原构图比例，小工程不放大。
-        16:9 工程用 640x360，低于之前的 800x450，才能实际减少像素。
+        v4.0.2：普通预览改为**磁盘分段预渲染**（30 秒一段，480p / 10fps）。
+        尺寸口径统一在 `_pv_preview_size()`：高度 ≤ 480、保持原构图比例，
+        小工程不放大。16:9 的 1080p 工程 -> 852x480。
         """
         import copy as _copy
         import numpy as _np
@@ -6575,9 +6603,7 @@ class VideoWorkbench(QWidget):
             ph = int(self.proj.get("height") or 1080)
         except Exception:
             pw, ph = 1920, 1080
-        s = min(1.0, 640 / max(1, pw), 480 / max(1, ph))
-        w = max(2, int(round(pw * s)) & ~1)
-        h = max(2, int(round(ph * s)) & ~1)
+        w, h = self._pv_preview_size()
         aid = getattr(self, "_cur_aid", None)
         try:
             # 浅拷贝 proj 改宽高：只影响本次渲染，不动真实工程。
@@ -6632,63 +6658,298 @@ class VideoWorkbench(QWidget):
         if self._preview_real:
             interval = round(1000.0 / fps)
         else:
-            # 向上取整，保证 15 FPS 上限。工程 FPS 和 L2D 相位网格不改。
-            interval = math.ceil(1000.0 / min(fps, 15.0))
+            # v4.0.2：普通预览的预渲染分段是 10fps，播放/回退也按 10fps 驱动
+            # （向上取整）。工程 FPS 和 L2D 相位网格不改。
+            interval = math.ceil(1000.0 / min(fps, 10.0))
         self.timer.setInterval(max(1, int(interval)))
 
-    # ---------------- 预渲染帧缓存（普通预览） ----------------
-    # 用户要求（v4.0.1）：「预览卡顿可以用预渲染缓存的方式，至少看渲染完
-    # 部分不卡顿」。思路：后台线程把播放头前方的帧提前渲染进内存缓存，
-    # 播放主线程只查缓存贴图（毫秒级），绝不现场等 L2D 渲染。
+    # ---------------- 普通预览：磁盘分段预渲染缓存 ----------------
+    # 用户要求（v4.0.2）：
+    #   · 取消内存淘汰缓存（200MB 装不下整片，看过的地方一淘汰就白渲）；
+    #   · 30 秒一段预渲染成 mp4 放硬盘（480p / 10fps），播放直接读硬盘；
+    #   · 工程改动后**修改的分段删除旧文件并重新渲染**，没改动的段继续复用；
+    #   · 导出仍走自己的完整管线（不受这里影响）。
+    # 分段目录：<程序目录>/.runtime/preview_segments/<工程名>_<路径hash>/
+    _PV_SEG_SEC = 30.0
+    _PV_BASE_FPS = 10.0
+    _PV_MAX_H = 480
+    _PV_AHEAD_SEGS = 3
+    _PV_BEHIND_SEGS = 1
 
     def _pv_cache_init(self):
-        if getattr(self, "_pv_cache", None) is None:
-            import preview_cache as _PC
-            self._pv_cache = _PC.PreviewFrameCache(
-                max_bytes=200 * 1024 * 1024, max_frames=360)
-            self._pv_compose_lock = threading.RLock()
-            self._pv_prefetch_stop = False
-            self._pv_prefetch_gen = 0
-            self._pv_prefetch_thread = None
-            self._last_preview_arr = None
+        if getattr(self, "_pv_inited", False):
+            return
+        self._pv_inited = True
+        self._pv_store = None
+        self._pv_store_key = None
+        self._pv_compose_lock = threading.RLock()
+        self._pv_prefetch_stop = False
+        self._pv_prefetch_gen = 0
+        self._pv_prefetch_thread = None
+        self._last_preview_arr = None
+        self._pv_sig_dirty = True
+        self._pv_destroy_hooked = False
 
     def _pv_cache_invalidate(self):
+        """工程内容变了：签名待重算（下一次 sync 会删除受影响段的旧文件）。"""
         self._pv_cache_init()
-        self._pv_cache.clear()
-        # 递增代数让正在渲染的在途帧作废（编辑后不能贴出旧画面）
+        self._pv_sig_dirty = True
+        # 递增代数让正在渲染的在途分段作废（编辑后不能写出旧画面）
         self._pv_prefetch_gen += 1
-        self._pv_prefetch_stop = False
         self._last_preview_arr = None
 
     def _pv_grid_fps(self):
         try:
-            return min(float(self.proj.get("fps") or 30.0), 15.0)
+            return min(float(self.proj.get("fps") or 30.0), self._PV_BASE_FPS)
         except Exception:
-            return 15.0
+            return self._PV_BASE_FPS
+
+    def _pv_preview_size(self):
+        """普通预览/预渲染分段的统一尺寸：高度 ≤ 480，保持原比例，不放大。"""
+        try:
+            pw = int(self.proj.get("width") or 1920)
+            ph = int(self.proj.get("height") or 1080)
+        except Exception:
+            pw, ph = 1920, 1080
+        s = min(1.0, float(self._PV_MAX_H) / max(1, ph))
+        w = max(2, int(round(pw * s)) & ~1)
+        h = max(2, int(round(ph * s)) & ~1)
+        return w, h
+
+    def _pv_segments_dir(self):
+        import hashlib as _hl
+        root = os.path.join(_HERE, ".runtime", "preview_segments")
+        pd = getattr(self, "proj_dir", None) or ""
+        if pd:
+            ident = os.path.normcase(os.path.abspath(pd))
+        else:
+            ident = "untitled:%d" % id(self.proj)
+        h = _hl.sha1(ident.encode("utf-8")).hexdigest()[:10]
+        name = os.path.basename(os.path.normpath(pd)) if pd else "未命名"
+        safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_"
+                       for ch in name)[:24] or "project"
+        base = os.path.join(root, "%s_%s" % (safe, h))
+        # 多幕工程按幕分文件夹（切幕不互相删缓存）；单幕固定 main
+        try:
+            multi = bool(V.is_multi_act(self.proj))
+        except Exception:
+            multi = False
+        aid = getattr(self, "_cur_aid", None)
+        if multi and aid is not None:
+            act = "".join(ch if (ch.isalnum() or ch in "-_") else "_"
+                          for ch in str(aid))[:24] or "act"
+            return os.path.join(base, act)
+        return base
+
+    def _pv_ensure_store(self):
+        """按当前工程/尺寸/fps 取（或重建）分段 store。"""
+        self._pv_cache_init()
+        w, h = self._pv_preview_size()
+        fps = self._pv_grid_fps()
+        key = (self._pv_segments_dir(), round(fps, 4), w, h)
+        old = getattr(self, "_pv_store", None)
+        if old is not None and getattr(self, "_pv_store_key", None) == key:
+            return old
+        self._pv_store = None
+        self._pv_store_key = None
+        if old is not None:
+            with contextlib.suppress(Exception):
+                old.close()
+        import preview_segments as _PS
+        try:
+            store = _PS.PreviewSegmentStore(
+                key[0], fps=fps, width=w, height=h, seg_sec=self._PV_SEG_SEC)
+        except Exception:
+            return None
+        self._pv_store = store
+        self._pv_store_key = key
+        return store
+
+    def _pv_ser(self, obj, cache):
+        """把工程里的 dict 序列化成稳定字符串（一次 sync 内按对象缓存）。"""
+        if cache is None:
+            return json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                              default=str)
+        k = id(obj)
+        hit = cache.get(k)
+        if hit is not None and hit[0] is obj:
+            return hit[1]
+        s = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+        cache[k] = (obj, s)
+        return s
+
+    def _pv_segment_sig(self, idx, _ser=None):
+        """分段签名：只覆盖会影响本段 [t0, t1) 画面的工程内容。
+
+        改了哪个分段，只有那个分段（以及确实被跨段改到的邻段）签名变化；
+        其余分段签名不变 -> 磁盘上的旧视频继续复用。
+        """
+        import hashlib as _hl
+        seg_sec = self._PV_SEG_SEC
+        fps = self._pv_grid_fps()
+        aid = getattr(self, "_cur_aid", None)
+        try:
+            dur = V.project_duration(self.proj, aid)
+        except Exception:
+            dur = 0.0
+        t0 = idx * seg_sec
+        t1 = min(dur, (idx + 1) * seg_sec)
+        margin = 0.5
+        lo = t0 - margin
+        hi = t1 + margin
+        try:
+            multi = bool(V.is_multi_act(self.proj))
+        except Exception:
+            multi = False
+        act_key = str(aid) if (multi and aid is not None) else ""
+        parts = {
+            "w": self.proj.get("width"), "h": self.proj.get("height"),
+            "fps": self.proj.get("fps"), "grid": fps,
+            "t0": round(t0, 6), "t1": round(t1, 6),
+            "aid": act_key,
+            "bg_transition": self.proj.get("bg_transition"),
+            "transition": self.proj.get("transition"),
+        }
+        try:
+            view = V.act_view(self.proj, aid)
+        except Exception:
+            view = self.proj or {}
+        tracks = []
+        for tr in (view.get("tracks") or []):
+            if not isinstance(tr, dict):
+                continue
+            trc = {k: v for k, v in tr.items() if k != "clips"}
+            picked = []
+            prev = None
+            for c in (tr.get("clips") or []):
+                if not isinstance(c, dict):
+                    continue
+                try:
+                    cs = float(c.get("start") or 0.0)
+                    cd = float(c.get("dur") or 0.0)
+                except Exception:
+                    continue
+                ce = cs + cd
+                if ce <= lo:
+                    prev = c
+                    continue
+                if cs >= hi:
+                    break
+                picked.append(c)
+            if prev is not None:
+                picked.insert(0, prev)     # 跟随/继承要看本段之前最近那个 clip
+            tracks.append({"track": self._pv_ser(trc, _ser),
+                           "clips": [self._pv_ser(c, _ser) for c in picked]})
+        parts["tracks"] = tracks
+        # 特效是「持续到被下一条覆盖」：本段之前的所有特效都可能影响本段
+        effs = []
+        for src_eff in (view.get("effects"), self.proj.get("effects")):
+            if not isinstance(src_eff, list):
+                continue
+            out = []
+            for ef in src_eff:
+                if not isinstance(ef, dict):
+                    continue
+                try:
+                    et = float(ef.get("t") or 0.0)
+                except Exception:
+                    et = 0.0
+                if et <= t1 + 1e-6:
+                    out.append(self._pv_ser(ef, _ser))
+            if out and out not in effs:
+                effs.append(out)
+        parts["effects"] = effs
+        # 口型：dialogue 里带 voice 的台词，与 [lo, hi] 有重叠的
+        voices = []
+        for i, it in enumerate(view.get("dialogue") or []):
+            if not isinstance(it, dict):
+                continue
+            v = it.get("voice")
+            if not isinstance(v, dict) or not v.get("path"):
+                continue
+            try:
+                vt = float(v.get("t") if v.get("detach") is True
+                           else (it.get("t") or 0.0))
+                vd = float(v.get("dur") or 0.0)
+            except Exception:
+                vt, vd = 0.0, 0.0
+            if vd <= 0:
+                vd = 1.0
+            if vt + vd >= lo and vt <= hi:
+                voices.append(self._pv_ser(
+                    {"i": i, "who": it.get("who"), "voice": v,
+                     "t": it.get("t")}, _ser))
+        parts["voices"] = voices
+        blob = json.dumps(parts, sort_keys=True, ensure_ascii=False,
+                          default=str)
+        return _hl.sha1(blob.encode("utf-8")).hexdigest()
+
+    def _pv_sync_store(self, force=False):
+        """主线程：重算分段签名。
+
+        签名变化 / 缺失的分段 -> store.refresh 里**删除旧文件**并进入待重渲；
+        签名没变的分段 -> 保留磁盘文件，继续复用。
+        返回当前 store（失败 None）。
+        """
+        self._pv_cache_init()
+        if not force and not getattr(self, "_pv_sig_dirty", True) and \
+                getattr(self, "_pv_store", None) is not None:
+            return self._pv_store
+        store = self._pv_ensure_store()
+        if store is None:
+            return None
+        try:
+            import preview_segments as _PS
+            dur = V.project_duration(self.proj, getattr(self, "_cur_aid", None))
+            n = _PS.segment_count(dur, self._PV_SEG_SEC)
+            _ser = {}
+            sigs = [self._pv_segment_sig(i, _ser=_ser) for i in range(n)]
+            changed = store.refresh(dur, sigs)
+            self._pv_sig_dirty = False
+            if changed:
+                # 旧文件已删；在途分段渲染作废（它可能正按旧签名写 tmp）
+                self._pv_prefetch_gen += 1
+            return store
+        except Exception:
+            self._pv_sig_dirty = True
+            return store
 
     def _pv_prefetch_ensure_started(self):
         if getattr(self, "_preview_real", False):
             return
         self._pv_cache_init()
+        if not getattr(self, "_pv_destroy_hooked", False):
+            self._pv_destroy_hooked = True
+            with contextlib.suppress(Exception):
+                self.destroyed.connect(
+                    lambda *a: self._pv_worker_stop(wait=False))
+        store = self._pv_sync_store()
+        if store is None or getattr(self, "_pv_sig_dirty", True):
+            return
         t = getattr(self, "_pv_prefetch_thread", None)
         if t is not None and t.is_alive():
             return
         self._pv_prefetch_stop = False
-        gen = self._pv_prefetch_gen
-        t = threading.Thread(target=self._pv_prefetch_loop, args=(gen,),
-                             name="muppet-preview-prefetch", daemon=True)
+        t = threading.Thread(target=self._pv_worker_loop,
+                             name="muppet-preview-segments", daemon=True)
         self._pv_prefetch_thread = t
         t.start()
 
-    def _pv_prefetch_loop(self, gen):
-        """后台预渲染循环：持续补齐播放头前方的缓存帧。
+    def _pv_worker_stop(self, wait=True):
+        """停后台分段渲染线程。wait=False 用于可能持有合成锁的调用方。"""
+        self._pv_prefetch_stop = True
+        t = getattr(self, "_pv_prefetch_thread", None)
+        if t is not None and t.is_alive() and \
+                t is not threading.current_thread():
+            if wait:
+                with contextlib.suppress(Exception):
+                    t.join(timeout=3.0)
+        if t is not None and t.is_alive():
+            return      # 还活着：保留引用，避免同时跑起两个渲染线程
+        self._pv_prefetch_thread = None
 
-        · 播放中：优先补 ahead（默认 6 秒 ≈ 90 帧）窗口，其次身后 1 秒
-          （回拖/重看直接命中）；
-        · 暂停中：补播放头前 1.3 秒（约 20 帧）的小窗口 —— 用户按下
-          播放的前一秒立即全缓存命中，剩余部分后台继续追赶；
-        · 窗口内全命中后 sleep 等待，空闲 CPU 占用接近 0。
-        """
+    def _pv_worker_loop(self):
+        """后台分段渲染循环：当前段 → 前方 3 段 → 后方 1 段。"""
         try:
             import shiboken6 as _sh
         except Exception:
@@ -6701,65 +6962,105 @@ class VideoWorkbench(QWidget):
                 except Exception:
                     return
             try:
-                if gen != self._pv_prefetch_gen:
-                    gen = self._pv_prefetch_gen
-                    time.sleep(0.15)
-                    continue
                 if getattr(self, "_preview_real", False):
-                    time.sleep(0.25)
-                    continue
-                dur = V.project_duration(self.proj, getattr(self, "_cur_aid", None))
-                if dur <= 0.05:
-                    time.sleep(0.3)
-                    continue
-                fps = self._pv_grid_fps()
-                cur_t = float(getattr(self, "_t", 0.0) or 0.0)
-                cur_k = int(round(cur_t * fps))
-                playing = bool(getattr(self, "_playing", False))
-                ahead_n = 90 if playing else 20
-                back_n = 20 if playing else 5
-                # 候选顺序：先当前帧与前方（播放优先），再身后一小段
-                ks = ([cur_k] + [cur_k + i for i in range(1, ahead_n + 1)]
-                      + [cur_k - i for i in range(1, back_n + 1) if cur_k - i >= 0])
-                # 过滤超时长（dur*fps 之外的不渲染）
-                max_k = int(dur * fps)
-                ks = [k for k in ks if 0 <= k <= max_k]
-                missing = self._pv_cache.missing_in_range(ks, limit=1)
-                if not missing:
-                    time.sleep(0.06 if playing else 0.25)
-                    continue
-                k = missing[0]
-                t_k = k / fps
-                arr = self._render_preview_with_fx(t_k)
-                if arr is None or getattr(arr, "size", 0) == 0:
-                    # 失败退避，避免死循环打满 CPU
                     time.sleep(0.2)
                     continue
-                if gen != self._pv_prefetch_gen:
-                    continue      # 期间被编辑/换工程过，丢弃这帧旧结果
-                self._pv_cache.put(k, arr, center_k=int(round(
-                    float(getattr(self, "_t", cur_t) or cur_t) * fps)))
+                if getattr(self, "_pv_sig_dirty", True):
+                    time.sleep(0.05)
+                    continue
+                store = getattr(self, "_pv_store", None)
+                if store is None:
+                    time.sleep(0.05)
+                    continue
+                cur_t = float(getattr(self, "_t", 0.0) or 0.0)
+                center = int(max(0.0, cur_t) // self._PV_SEG_SEC)
+                idx = store.next_task(center, ahead=self._PV_AHEAD_SEGS,
+                                      behind=self._PV_BEHIND_SEGS)
+                if idx is None:
+                    time.sleep(0.15)
+                    continue
+                self._pv_render_segment(store, idx)
             except Exception:
-                time.sleep(0.3)
+                time.sleep(0.25)
 
-    def _pv_advance_from_cache(self, nt):
-        """从预渲染缓存显示 nt 时刻的画面；只读缓存，不阻塞主线程。
+    def _pv_render_segment(self, store, idx):
+        """渲染一整段（30 秒 / 10fps = 300 帧）到临时 mp4，完成后原子替换。"""
+        import cv2 as _cv2
+        import preview_segments as _PS
+        sig = store.sig_of(idx)
+        if not sig:
+            return
+        gen = self._pv_prefetch_gen
+        dur = V.project_duration(self.proj, getattr(self, "_cur_aid", None))
+        fps = store.fps
+        t0, t1, k0, k1 = _PS.segment_frame_range(idx, dur, fps, store.seg_sec)
+        nframes = k1 - k0
+        if nframes <= 0:
+            return
+        w, h = int(store.width), int(store.height)
+        # 临时文件名带线程 id：极端情况下新旧两个渲染线程短暂并存也不会
+        # 抢同一个临时文件
+        tmp = os.path.join(store.dir, ".tmp_%s_%d.mp4" % (
+            _PS.segment_filename(idx), threading.get_ident()))
+        with contextlib.suppress(Exception):
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        vw = _cv2.VideoWriter(tmp, _cv2.VideoWriter_fourcc(*"mp4v"),
+                              float(fps), (w, h))
+        if not vw.isOpened():
+            with contextlib.suppress(Exception):
+                os.remove(tmp)
+            time.sleep(0.5)
+            return
+        ok = True
+        written = 0
+        try:
+            for k in range(k0, k1):
+                if getattr(self, "_pv_prefetch_stop", True) or \
+                        gen != self._pv_prefetch_gen or \
+                        getattr(self, "_preview_real", False):
+                    ok = False
+                    break
+                arr = self._render_preview_with_fx(k / fps)
+                if arr is None or getattr(arr, "size", 0) == 0:
+                    ok = False
+                    break
+                if arr.shape[0] != h or arr.shape[1] != w:
+                    arr = _cv2.resize(arr, (w, h),
+                                      interpolation=_cv2.INTER_AREA)
+                vw.write(_cv2.cvtColor(arr, _cv2.COLOR_RGB2BGR))
+                written += 1
+        except Exception:
+            ok = False
+        finally:
+            with contextlib.suppress(Exception):
+                vw.release()
+        if not ok or written != nframes:
+            with contextlib.suppress(Exception):
+                os.remove(tmp)
+            return
+        if getattr(self, "_pv_prefetch_stop", True) or \
+                gen != self._pv_prefetch_gen:
+            with contextlib.suppress(Exception):
+                os.remove(tmp)
+            return
+        try:
+            done = store.finish_render(idx, tmp, sig, nframes)
+        except Exception:
+            done = False
+        if not done:
+            with contextlib.suppress(Exception):
+                os.remove(tmp)
 
-        返回 True 表示已完成本帧显示（无需再调 render_frame 现场渲染）。
-        """
+    def _pv_advance_from_disk(self, nt):
+        """从磁盘分段读 nt 时刻的预渲染帧；读不到返回 False（调用方现场渲染）。"""
         self._pv_cache_init()
-        fps = self._pv_grid_fps()
-        k = int(round(nt * fps))
-        # 1) 命中精确帧或相邻 1 帧内的缓存 -> 直接用（画面与相位基本一致）
-        arr, _kh = self._pv_cache.get_near(k, max_dist=1)
-        if arr is None:
-            # 2) 预渲染还没追上的段落：显示最近已渲染好的缓存帧（不卡主线程），
-            #    播放头仍按真实时间前进，后台预渲染继续追赶。
-            arr, _kh = self._pv_cache.nearest_available(k)
-        if arr is None:
-            arr = getattr(self, "_last_preview_arr", None)
+        store = getattr(self, "_pv_store", None)
+        if store is None or getattr(self, "_pv_sig_dirty", True):
+            return False
+        arr = store.read_frame(nt, mode="floor")
         if arr is None or getattr(arr, "size", 0) == 0:
-            return False      # 第一帧还没渲染出来，让调用方现场渲一帧
+            return False
         self._last_preview_arr = arr
         self.stage.playing = bool(self._playing)
         self.stage.tick_busy = bool(self._tick_busy)
@@ -6791,8 +7092,11 @@ class VideoWorkbench(QWidget):
             self._t = nt
             self.timeline.set_time(nt)
             if not self._preview_real:
+                # v4.0.2：普通预览从磁盘分段读帧；当前段还没渲好就现场渲染
+                # 兜底（同时后台继续渲染该段，渲好后自动切到读盘）。
+                self._pv_sync_store()
                 self._pv_prefetch_ensure_started()
-                if not self._pv_advance_from_cache(nt):
+                if not self._pv_advance_from_disk(nt):
                     self.render_frame(nt)
             else:
                 self.render_frame(nt)

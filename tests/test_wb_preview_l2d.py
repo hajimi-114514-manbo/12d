@@ -130,6 +130,10 @@ def main():
     old_sess = wb._pv_l2d_sess
     wb.load_dir(proj_dir)
     app.processEvents()
+    # v4.0.2：暂停定位若命中磁盘分段会直接读盘、不建 L2D 会话；这里显式
+    # 走一次预览渲染，验证「换工程后重建会话」这条逻辑本身。
+    if getattr(wb, "_pv_l2d_sess", None) is None:
+        wb._render_preview_with_fx(0.0)
     new_sess = getattr(wb, "_pv_l2d_sess", None)
     check("load_dir 后会重建会话（不沿用旧对象）",
           new_sess is not old_sess,

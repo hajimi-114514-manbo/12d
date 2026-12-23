@@ -139,7 +139,9 @@ def main():
     check("能出帧", arr is not None)
     if arr is not None:
         h, w = arr.shape[:2]
-        check("预览已缩尺寸（≤800 宽）", w <= 800, "%dx%d" % (w, h))
+        # v4.0.2：普通预览/预渲染分段改为 480p（高度 ≤ 480，16:9 -> 852x480）
+        check("预览已缩尺寸（480p：高≤480）", h <= 480 and w <= 860,
+              "%dx%d" % (w, h))
         check("非全黑", float(np.asarray(arr).mean()) > 1)
 
     # 清掉滤镜后应判定为「不需要」（不破坏无滤镜工程的性能）
