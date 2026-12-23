@@ -813,6 +813,14 @@ if HAS_WEBENGINE:
                     _need_idx = any(VM.follow_enabled(_x)
                                     for _x in figs
                                     if isinstance(_x, dict))
+            # ★ 2026-12-23：景深近大远小也需要 clip -> 轨道的索引
+            # （perspective_layout 要读轨道上的 depth_scale / depth）。
+            if not _need_idx:
+                with contextlib.suppress(Exception):
+                    _need_idx = any(
+                        tr.get("depth_scale") is True
+                        for tr in VM._tracks_of(proj)
+                        if isinstance(tr, dict))
             if _need_idx:
                 with contextlib.suppress(Exception):
                     for _t2 in VM._tracks_of(proj):
@@ -860,7 +868,18 @@ if HAS_WEBENGINE:
                         _slot = VE._fig_slot_of_track(_tr, lay)
                         _cam = VE.camera_at(proj, t, None, slot=_slot)
                         if _cam:
-                            lay = VE._camera_lift(_cam, lay, 1920, 1080)
+                            # ★ 2026-12-23：传入深度，实时预览与导出
+                            # 的 3D 视差口径一致（近处移动多、远处少）。
+                            _dep = None
+                            with contextlib.suppress(Exception):
+                                import focus as _FOC
+                                _dep = _FOC.depth_of_clip(_tr, c)
+                            lay = VE._camera_lift(_cam, lay, 1920, 1080,
+                                                  depth=_dep)
+                # ★ 2026-12-23：景深近大远小（可选，与导出同口径）
+                with contextlib.suppress(Exception):
+                    import focus as _FOC
+                    lay = _FOC.perspective_layout(_tr_of_clip.get(cid), lay)
                 target[slot_id] = {
                     "ref": ref,
                     "layout": (round(float(lay["x"]), 4),

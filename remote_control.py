@@ -2724,9 +2724,24 @@ def _cmd_voice_synth(wb, args):
             import voice_refs as _VR2
             _ref_lang = _VR2.detect_text_lang(text) or None
     t0 = time.time()
+    # ★ 修复：把短名（灯/素世）解析成参考库全名（高松灯/长崎素世），
+    # 否则 synth_line 拿不到 role，会退回引擎 ref.wav 报"找不到参考音频"。
+    _ref_role = who
+    with contextlib.suppress(Exception):
+        import voice_refs as _VRR
+        _lib_roles = list(_VRR.roles() or [])
+        if _lib_roles:
+            _hit = _VRR.match_role(_lib_roles, who)
+            if not _hit:
+                _cands = [r for r in _lib_roles if who and who in r]
+                if len(_cands) == 1:
+                    _hit = _cands[0]
+                elif len(_cands) > 1:
+                    _hit = sorted(_cands, key=len)[0]
+            _ref_role = _hit or who
     try:
         ok, msg, info = VS.synth_line(proj_dir, act, idx, who, text,
-                                      ref_lang=_ref_lang)
+                                      ref_lang=_ref_lang, ref_role=_ref_role)
     except Exception as e:
         return False, "合成异常: %s: %s" % (type(e).__name__, e), {
             "index": idx, "probe": probe}
@@ -2904,8 +2919,22 @@ def _cmd_voice_batch(wb, args):
                 _rl = _VR3.detect_text_lang(txt) or None
         t0 = time.time()
         try:
+            # ★ 修复：解析短名->全名，否则 synth 找不到参考音频
+            _ref_role = w
+            with contextlib.suppress(Exception):
+                import voice_refs as _VRB
+                _lib_roles = list(_VRB.roles() or [])
+                if _lib_roles:
+                    _hit = _VRB.match_role(_lib_roles, w)
+                    if not _hit:
+                        _cands = [r for r in _lib_roles if w and w in r]
+                        if len(_cands) == 1:
+                            _hit = _cands[0]
+                        elif len(_cands) > 1:
+                            _hit = sorted(_cands, key=len)[0]
+                    _ref_role = _hit or w
             ok, msg, info = VS.synth_line(proj_dir, act, i, w, txt,
-                                         ref_lang=_rl)
+                                         ref_lang=_rl, ref_role=_ref_role)
         except Exception as e:
             ok, msg, info = False, "异常: %s: %s" % (type(e).__name__, e), None
         el = round(time.time() - t0, 2)
@@ -5914,11 +5943,34 @@ def _cmd_camera_apply(wb, args):
         return out
 
     paths = []
-    # target 归一：both=两层都写；bg-main/fig-center 只写那一层
-    if target in ("both", "", None): want_layers = ("stage", "fig")
-    elif str(target).startswith("bg"): want_layers = ("stage",)
-    else: want_layers = ("fig",)
-    for layer, tgt in (("stage", CP.TARGET_STAGE), ("fig", CP.TARGET_FIG)):
+    # target 归一：both=背景 + **全部立绘槽位**；bg-main 只写背景；
+    # fig-* 只写对应槽位。
+    #
+    # ★ 2026-12-23 修「target=both 时侧位立绘收不到运镜」。
+    #
+    # 原来 both 只写 bg-main + fig-center 两个槽位。而立绘是**按自己
+    # 的位置**解析槽位的（_fig_slot_of_track：x<0.4 -> fig-left，
+    # x>0.6 -> fig-right）。于是站在左右的立绘 camera_at(slot=fig-left)
+    # 永远返 None -> 它们**完全不随镜头移动**，而中间的立绘在动。
+    # 实测：一条 target=both 的横移，FIG-左 / FIG-右 位移 = None。
+    #
+    # 现在 both 把 fig-center / fig-left / fig-right 都写上，三个槽位
+    # 各自独立生效 —— 引擎语义一致（每个 fig-* 是一个图层）。
+    if target in ("both", "", None):
+        want_layers = ("stage", "fig")
+        fig_targets = ("fig-center", "fig-left", "fig-right")
+    elif str(target).startswith("bg"):
+        want_layers = ("stage",)
+        fig_targets = ()
+    elif str(target) in ("fig-left", "fig-right"):
+        want_layers = ("fig",)
+        fig_targets = (str(target),)
+    else:
+        want_layers = ("fig",)
+        fig_targets = ("fig-center",)
+    _layers = [("stage", CP.TARGET_STAGE)]
+    _layers += [("fig", t) for t in fig_targets]
+    for layer, tgt in _layers:
         if layer not in want_layers: continue
         if isinstance(kfs, list) and kfs: use = CP.normalize_keys(kfs)
         elif preset: use = CP.template_keys(preset, layer)
@@ -9067,4 +9119,3 @@ if _AUDIT_OK:
     # 有意替换：run_command 从此带上审计。
     _run_command_unaudited = _run_command_inner
     run_command = _OA.wrap_run_command(_run_command_inner)
-

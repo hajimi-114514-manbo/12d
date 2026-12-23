@@ -1716,6 +1716,22 @@ def _camera_lift(cam, lay, W, H, depth=None):
             _pf_scale = _FOC.parallax_factor(depth, "scale")
         except Exception:
             _pf_pos, _pf_scale = 1.0, 1.0
+    else:
+        # ★ 2026-12-23：没设深度时按**中性深度**参与视差。
+        #
+        # 原来 depth=None -> 系数 1.0（全量位移）。于是没设深度的立绘
+        # 比设了深度的近景还动得多 —— 「近的多、远的少」的关系反了。
+        # 现在用 focus.NEUTRAL_DEPTH（0.55，中景）当默认，保证关系成立。
+        #
+        # 注意：这只影响**运镜带来的增量**，不改 layout 里存的 x/y/scale，
+        # 所以没设深度的老工程在没有运镜时逐像素不变。
+        try:
+            import focus as _FOC
+            _nd = _FOC.NEUTRAL_DEPTH
+            _pf_pos = _FOC.parallax_factor(_nd, "position")
+            _pf_scale = _FOC.parallax_factor(_nd, "scale")
+        except Exception:
+            pass
     out = dict(lay)
     sc = cam.get("scale") or {}
     sx = _fx_num(sc.get("x"), 1.0)
@@ -4247,6 +4263,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
                 import focus as _FOC0
                 # ★ 2026-12-23：clip 级深度覆盖优先（同一角色可分段近/远景）
                 _depth0 = _FOC0.depth_of_clip(tr, clip)
+                # ★ 2026-12-23：景深近大远小（轨道开 depth_scale 时）
+                _lay0 = _FOC0.perspective_layout(tr, _lay0)
             except Exception:
                 _depth0 = None
             if _is_fig0 and not placeholder_is_known_ok(clip):
@@ -4349,6 +4367,8 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
                 import focus as _FOC2
                 # ★ 2026-12-23：clip 级深度覆盖优先（与无滤镜路径同口径）
                 _depth2 = _FOC2.depth_of_clip(tr, clip)
+                # ★ 2026-12-23：景深近大远小（与无滤镜路径同口径）
+                lay = _FOC2.perspective_layout(tr, lay)
             except Exception:
                 _depth2 = None
             if is_fig and _cam_any:

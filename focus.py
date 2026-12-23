@@ -141,6 +141,26 @@ def parallax_factor(depth, axis="position"):
     return PARALLAX_BASE + PARALLAX_GAIN * depth
 
 
+#: 没设深度时的**中性深度**（视差按它算）。
+#:
+#: 为什么要一个中性值而不是「不参与视差」：用户要的是「镜头移动时近处
+#: 移动多、远处移动少」这个**整体关系**。如果一条没设深度的立绘按 1.0
+#: 全量位移，它就会比设了深度的近景还动得多 —— 关系反了，看起来像
+#: 「它飘在镜头前面」。
+#:
+#: 0.55 落在前景立绘（常见 0.55~0.9）与背景（0.0）之间，作为默认的
+#: 「中景」处理。仍然**不改动 layout 里存的坐标**，只是位移/缩放增量
+#: 按深度系数缩放。
+NEUTRAL_DEPTH = 0.55
+
+
+def parallax_depth(depth, neutral=True):
+    """视差用的深度：None 时取中性深度（neutral=True）。"""
+    if depth is None:
+        return NEUTRAL_DEPTH if neutral else None
+    return depth
+
+
 def perspective_layout(track, lay):
     """Scale an opted-in figure by depth without changing its stored layout."""
     if (not isinstance(track, dict) or track.get("depth_scale") is not True
