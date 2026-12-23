@@ -5743,7 +5743,7 @@ def proj_uses_pan(proj, aid=None):
     return False
 
 
-def mix_audio(proj, sr=44100, aid=None, channels=1):
+def mix_audio(proj, sr=44100, aid=None, channels=1, time_range=None):
     """整工程混音 -> int16 ndarray（时长=project_duration）。无音频返回 None。
 
     v3.11.2：`channels` 参数。
@@ -5762,6 +5762,28 @@ def mix_audio(proj, sr=44100, aid=None, channels=1):
     """
     dur = V.project_duration(proj, aid)
     if dur <= 0: return None
+    # ★ 2026-12-24：按导出区间裁剪混音。
+    #
+    # 原来永远混**整片**（时长 = project_duration）。导出片段时
+    # （from_sec/to_sec），视频只有几秒、音频却是整片（实测 9话：
+    # 视频 1 秒 / 音频 16 分钟）—— ffmpeg 合流时 `-shortest` 在这种
+    # 长度悬殊下会选错流，结果**音轨合流失败、输出无声视频**
+    # （C++ 端到端自检实测抓到）。
+    #
+    # 做法：把区间外的样本裁掉，音频长度与视频一致。
+    _seg = None
+    if time_range is not None:
+        try:
+            a = float(time_range[0])
+            b = float(time_range[1])
+            if b > a and a >= 0.0:
+                _seg = (a, min(b, dur))
+        except (TypeError, ValueError, IndexError):
+            _seg = None
+    if _seg is not None:
+        dur = _seg[1] - _seg[0]
+        if dur <= 0:
+            return None
     total = int(dur * sr) + sr // 2
     # ★ v3.11.2：立体声输出（声道关键帧需要独立 L/R）
     #
@@ -5862,6 +5884,14 @@ def mix_audio(proj, sr=44100, aid=None, channels=1):
 
             # ---- 放到时间轴对应位置，越界安全截断 ----
             at = int(round(float(c.get("start") or 0.0) * sr))
+            # ★ 2026-12-24：区间导出时音频要**整体前移**到区间起点。
+            #
+            # 上面 `at` 用的是 clip 的绝对时间，而缓冲区现在只覆盖
+            # [区间起点, 区间终点]。不前移的话，区间之前的音频会被
+            # 当成「越界」丢掉，区间内的音频位置也整体偏后
+            # （导出 0~1s 却听到第 10 秒的声音）。
+            if _seg is not None:
+                at -= int(round(_seg[0] * sr))
             if at < 0:
                 seg = seg[-at:]
                 at = 0
@@ -6911,7 +6941,8 @@ try:
                         # v3.11.2：用了声道就走立体声
                         _ach = 2 if proj_uses_pan(self.proj, self.aid) else 1
                         _audio = (mix_audio(self.proj, 44100, self.aid,
-                                            channels=_ach)
+                                            channels=_ach,
+                                            time_range=self.time_range)
                                   if self.with_audio else None)
                         _wavp = None
                         if _audio is not None and np.any(_audio):
@@ -6970,7 +7001,11 @@ try:
                 # 非「跟工程」档位（720p/540p/480p）导出**静默无声**——
                 # 混音与画面缩放毫无关系，缩放只影响编码分辨率。
                 # v3.8.7：不含音轨时直接跳过混音 + 合流
-                audio = (mix_audio(self.proj, 44100, self.aid)
+                # ★ 2026-12-24：区间导出时混音也按区间裁剪（否则视频 1 秒
+                # + 音频 16 分钟 -> ffmpeg `-shortest` 选错流 -> 合流失败、
+                # 输出无声视频）。
+                audio = (mix_audio(self.proj, 44100, self.aid,
+                                   time_range=self.time_range)
                          if self.with_audio else None)
                 if audio is None or not np.any(audio):
                     self._emit_done(True, self.path)
