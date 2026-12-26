@@ -47,7 +47,7 @@ def main():
         print("  %-8s %-6s %2d  groups=%r"
               % (m["kind"], m["label"], m["count"], m["groups"]))
     check("三类齐全", len(meta) == 3, "%d" % len(meta))
-    check("人物 19 条", len(FF.catalog("role")) == 19,
+    check("人物 20 条", len(FF.catalog("role")) == 20,
           "%d" % len(FF.catalog("role")))
     check("场景 13 条", len(FF.catalog("scene")) == 13,
           "%d" % len(FF.catalog("scene")))
@@ -62,8 +62,8 @@ def main():
     print("  both=%d  role+scene=%d  all=%d"
           % (len(both), len(FF.catalog("role")) + len(FF.catalog("scene")),
              len(FF.catalog("all"))))
-    check("both == role+scene", len(both) == 32, "%d" % len(both))
-    check("all == 三类和", len(FF.catalog("all")) == 51,
+    check("both == role+scene", len(both) == 33, "%d" % len(both))
+    check("all == 三类和", len(FF.catalog("all")) == 52,
           "%d" % len(FF.catalog("all")))
     check("both 不含 common",
           not any(x["kind"] == "common" for x in both))
@@ -185,7 +185,7 @@ def main():
     check("命令成功", ok, msg)
     print("  msg: %s" % msg)
     check("返回 kinds", len((d or {}).get("kinds") or []) == 3)
-    check("返回 items", len((d or {}).get("items") or []) == 51,
+    check("返回 items", len((d or {}).get("items") or []) == 52,
           "%d" % len((d or {}).get("items") or []))
     check("返回 common_groups",
           len((d or {}).get("common_groups") or []) == 5,

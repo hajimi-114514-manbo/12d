@@ -100,9 +100,9 @@ def main():
           % (n_scene, n_role, n_common,
              len(FF.catalog("all"))))
     check("场景 13", n_scene == 13, "%d" % n_scene)
-    check("人物 19", n_role == 19, "%d" % n_role)
+    check("人物 20", n_role == 20, "%d" % n_role)
     check("通用 19", n_common == 19, "%d" % n_common)
-    check("合计 51", len(FF.catalog("all")) == 51)
+    check("合计 52", len(FF.catalog("all")) == 52)
 
     print()
     print("=" * 74)
@@ -110,7 +110,7 @@ def main():
     print("=" * 74)
     n, cards, hdr = rebuild(None)
     print("  None      控件=%d 真卡片=%d 组标题=%d" % (n, cards, hdr))
-    check("★ None -> 51 张真卡片", cards == 51, "%d" % cards)
+    check("★ None -> 52 张真卡片", cards == 52, "%d" % cards)
     check("None -> 7 个组标题（1+1+5）", hdr == 8, "%d" % hdr)
 
     n, cards, hdr = rebuild("场景滤镜")
@@ -119,7 +119,7 @@ def main():
 
     n, cards, hdr = rebuild("人物滤镜")
     print("  人物滤镜   控件=%d 真卡片=%d 组标题=%d" % (n, cards, hdr))
-    check("★ 人物滤镜 -> 19 张（不累加）", cards == 19, "%d" % cards)
+    check("★ 人物滤镜 -> 20 张（不累加）", cards == 20, "%d" % cards)
 
     n, cards, hdr = rebuild("通用滤镜")
     print("  通用滤镜   控件=%d 真卡片=%d 组标题=%d" % (n, cards, hdr))
@@ -135,7 +135,7 @@ def main():
         _n, c, _h = rebuild(None)
         seq.append(c)
     print("  连建 10 次真卡片数: %r" % (seq,))
-    check("★ 10 次都是 51（稳定）", all(x == 51 for x in seq), "%r" % (seq,))
+    check("★ 10 次都是 52（稳定）", all(x == 52 for x in seq), "%r" % (seq,))
     seq2 = []
     for _ in range(6):
         _n, c, _h = rebuild("通用滤镜")
@@ -156,7 +156,7 @@ def main():
 
     print()
     print("=" * 74)
-    print("⑤ 51 条不重不漏")
+    print("⑤ 52 条不重不漏")
     print("=" * 74)
     rebuild(None)
     names = []
@@ -173,9 +173,9 @@ def main():
     for _nm, k in names:
         kinds[k] = kinds.get(k, 0) + 1
     print("  按 kind: %r" % (kinds,))
-    check("★ kind 分布正确（scene 13 / role 19 / common 19）",
+    check("★ kind 分布正确（scene 13 / role 20 / common 19）",
           kinds.get("filter_scene") == 13
-          and kinds.get("filter_role") == 19
+          and kinds.get("filter_role") == 20
           and kinds.get("filter_common") == 19,
           "%r" % (kinds,))
     # ★ 同名不在**同一类内**重复就行。

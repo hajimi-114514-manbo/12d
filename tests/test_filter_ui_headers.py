@@ -216,7 +216,7 @@ def main():
     check("★ None 时 8 个分组标题全在（3 类 + 通用 5 子组）",
           len(hs) == 8 and not missing,
           "标题=%r 缺=%r" % (titles, sorted(missing)))
-    check("★ None 时卡片 51 张", len(cs) == 51, "%d" % len(cs))
+    check("★ None 时卡片 52 张", len(cs) == 52, "%d" % len(cs))
     rebuild("通用滤镜")
     hs2, cs2 = scan()
     t2 = [t for (_w, t) in hs2]

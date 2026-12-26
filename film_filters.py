@@ -296,6 +296,18 @@ FILM_FILTERS = [
             "bevelRed": 253, "bevelGreen": 255, "bevelBlue": 181
         },
     },
+    # ★ 2026-12-26：用户要求加的**人物滤镜「背影」**。
+    #   只作用于立绘层（bg=None），brightness=0 把人物 RGB 全置 0，
+    #   alpha 通道不动 -> 保留人物轮廓的纯黑剪影，背景完全不受影响。
+    #   走 _fx_chain_rgba（clip["filter"] / setTransform fig-* 均支持），
+    #   导出 / 普通预览 / preview.frame 同一条合成语义。
+    {
+        "name": "背影",
+        "desc": "人物立绘变为全黑剪影（保留轮廓，背景不变）",
+        "credit": "",
+        "bg": None,
+        "fig": {"brightness": 0.0},
+    },
 ]
 
 
