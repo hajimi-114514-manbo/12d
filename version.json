@@ -1,6 +1,6 @@
 {
-  "version": "4.0.0",
-  "installer_sha256": "288158d51ca0ea527dbe34db968bbbe36d4736c338ec0083691ac1cfbd6cc35e",
+  "version": "4.0.2",
+  "installer_sha256": "4969fdce7b504a3e3c336900fad1232502e1f5e4c61cc7101a1707b4a9cf96de",
   "patches": [],
-  "notes": "v4.0.0：品牌改名「木偶制作 / Muppet」（不做老版本兼容，只兼容工程文件 video_project.json）；L2D 动作/表情渐变修复、角色前缀映射统一、预览提速、镜头 3D 视差、独立 Python 内核与 C++ 前端链路、共享内存泄漏修复。整包安装。"
+  "notes": "v4.0.2：景深模糊总开关（project.dof_blur）、setLayer/setBlur 演出指令 + 自动图层/相机自动景深、背景层镜像续边、区间导出配音前移；修复 follow_prev 经 sanitize 丢失导致的立绘不渲染、Node 表情 neutral 残留、相对 voice.path 静默跳过、export.run 尺寸/续传/停止、WebGAL 导入、配音合成等问题。整包安装。"
 }
