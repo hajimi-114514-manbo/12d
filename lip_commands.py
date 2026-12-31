@@ -326,7 +326,10 @@ def _lip_bind(wb, args):
     if vc is None:
         return False, ("找不到语音: %s（当前幕共 %d 句；用 lip.list 查）"
                        % (vid, len(voices))), None
-    if not os.path.isfile(str(vc.get("path") or "")):
+    # 2026-12-25（踩坑记录 1.7）：voice.path 可能是相对工程目录的
+    # `vocal/xxx.wav`，直接 isfile(raw) 会把有效绑定误拒。
+    if not os.path.isfile(VM.resolve_asset_path(
+            vc.get("path"), getattr(wb, "proj_dir", None))):
         # 语音文件不在了：明确拒绝，别写进一个永远没声音的绑定
         return False, ("语音文件不存在，拒绝绑定: %s"
                        % vc.get("path")), {"voice": _voice_brief(vc)}

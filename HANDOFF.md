@@ -1,9 +1,12 @@
 # 木偶制作 · 交接文档
 
-> 更新时间：2026-12-03 23:30
+> 更新时间：2027-01-01 00:40
 > 交接人：DSH（木偶项目会话）
-> 仓库：`D:\work\puppet\muppet_studio`（分支 `main`，HEAD `6c72a37`，已推 Gitee）
-> 版本：`VERSION = "3.8.0"`（按规矩：**只在决定发版时定档，开发期不 bump**）
+> 仓库：`D:\work\muppet\muppet_studio`（分支 `main`，已推 Gitee / origin）
+> 版本：`VERSION = "4.0.2"`（2027-01-01 发版；此前 4.0.0，4.0.1 未单独发版）
+> 本版内容见 `CHANGELOG.md` 顶部 v4.0.2 条目（景深模糊总开关 + setLayer/setBlur
+> 演出指令 + 自动图层/自动景深 + 背景镜像续边 + follow_prev 透传 + 踩坑修复包）。
+> 按规矩：**只在决定发版时改 VERSION，开发期不 bump**。
 
 **这份文档只写「下次接手不看就会踩坑」的东西。**
 已完成的实现细节不在这里 —— 它们都在 git log 和 `docs/需求池.md` 里，别重复抄。
@@ -288,8 +291,9 @@ log 和 state，`last_id` 互相覆盖，日志里出现两套不同间隔的「
 
 ### 待办
 
-- 需求池「已知但未做」四项：`voice_synth` 的 cut5 硬编码、`lip.auto` 多句无告警、
-  1%~20% 中度降级告警文案、`export.parallel` 的 stop 管不到
+- 需求池「已知但未做」四项（2026-12-25 更新）：`voice_synth` 的 cut5 硬编码**已修**（v4.0.1 → `cut0`）、
+  `export.parallel` 的 stop 管不到**已修**（v4.0.1 → `cancel_active`/`export.stop` 可取消）；
+  仍未做：`lip.auto` 多句无告警、1%~20% 中度降级告警文案
 - 「爆脸」竞态已修（`SourceManager` 加锁 + `_FRAME_STATE_LOCK`），但只验证到
   「workers=1 和 workers=4 结果逐点相同」，**没让剧本创作用他的工程实测确认**
 - 立绘 `FIT_MARGIN = 0.96` 只验证了羽泽鸫一个模型，没穷举 402 个

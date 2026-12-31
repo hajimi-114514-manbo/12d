@@ -150,7 +150,7 @@ def _find_sdk(recheck=False):
         cands.append(os.path.join(d, "live2d.min.js"))
         cands.append(os.path.join(d, "lib", "live2d.min.js"))
     # 开发机兜底
-    cands.append(r"D:\work\puppet\webgal_games\asset_library"
+    cands.append(r"D:\work\muppet\webgal_games\asset_library"
                  r"\lib\live2d.min.js")
     hit = None
     for p in cands:
@@ -500,7 +500,7 @@ d.ready()。
             if self._proc is None or self._proc.poll() is not None:
                 return False
             # SDK 文件存在
-            lib = (r"D:\work\puppet\webgal_games\asset_library"
+            lib = (r"D:\work\muppet\webgal_games\asset_library"
                    r"\lib\live2d.min.js")
             if not os.path.isfile(lib):
                 return False
@@ -941,12 +941,20 @@ eset_phase + 从 0 重走，成本 < 1ms。
             # 而定位写文件 0.45 ms（6027 MB/s）+ Python mmap 零拷贝读 → 19x。
             img = None
             _used_shm = False
-            if self._shm_on and self._ensure_shm(int(self.size[0]),
-                                                 int(self.size[1])):
-                self._cur_w = int(self.size[0])
-                self._cur_h = int(self.size[1])
+            if self._shm_on:
+                # ★ 2026-12-25 修：_ensure_shm + _shm_render 必须整体持 self._lock。
+                # 原实现 _ensure_shm 在锁外调 -> 并发导出时多个合成线程同时
+                # 给同一个新进程初始化 shm：彼此 _shm_close 删文件、各自 mkstemp
+                # 发 shm_open，pipe 回包互相错位 -> 各自拿到不同 mmap，Node 只
+                # 往最后一个写字，其余线程永久读到 0（_frame_usable 报
+                # "opaque 0.000%"），整段之后全成定格废片（后果见踩坑记录）。
+                # 日志特征：一个模型只该有 1 行「[l2d] shm 就绪」，曾打出 5~7 行。
                 with self._lock:
-                    img, _r = self._shm_render(k, k)
+                    if self._ensure_shm(int(self.size[0]),
+                                        int(self.size[1])):
+                        self._cur_w = int(self.size[0])
+                        self._cur_h = int(self.size[1])
+                        img, _r = self._shm_render(k, k)
                 if img is not None:
                     _used_shm = True
                 else:

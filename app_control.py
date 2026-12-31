@@ -72,7 +72,7 @@ _NEXT_TTL = 120.0          # 「待打开工程」有效期（秒）
 #   ③ 最要紧的：如果某个用户恰好也有同名目录，会被**误拦**
 # 所以改成「只在路径确实存在时才纳入护栏」——本机上照旧生效（目录在），
 # 别人机器上自然为空，不拦任何东西。
-_AI_TALK_DIR = r"D:\work\puppet\ai交流"
+_AI_TALK_DIR = r"D:\work\muppet\ai交流"
 
 
 def _guard_path(name):

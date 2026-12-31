@@ -189,6 +189,30 @@ def main():
     proj = wb.proj
     aid = getattr(wb, "_cur_aid", None)
 
+    # 2027-01-01：8话工程里的素材路径还写着目录迁移前的 D:\work\puppet\...
+    # （素材实际已在 D:\work\muppet\...）。这里只在内存里把「旧根 → 新根」
+    # 映射到真实存在的文件，不改工程文件；映射不到就保持原样。
+    _old_root = "D:\\work\\puppet\\"
+    _new_root = "D:\\work\\muppet\\"
+    if not os.path.isdir(_old_root) and os.path.isdir(_new_root):
+        for _tr in proj.get("tracks") or []:
+            for _c in _tr.get("clips") or []:
+                _src = _c.get("source") or {}
+                _p = str(_src.get("path") or "")
+                if _p.lower().startswith(_old_root.lower()):
+                    _np = _new_root + _p[len(_old_root):]
+                    if os.path.exists(_np):
+                        _src["path"] = _np
+
+    # 2027-01-01：本测试要比较同一 t 两次合成的**逐像素**差异（无 depth 时
+    # 加聚焦必须零变化）。实时预览会话会把 L2D 泵打开（逐帧动画，首帧未就绪
+    # 时回退静态图），连续两次合成可能差一帧 → 这里显式定格后再比较。
+    try:
+        import l2d_pump as _LPM
+        _LPM.pump().configure(False)
+    except Exception:
+        pass
+
     def comp(t=20.0):
         return VE.compose_frame(proj, t, wb._sources.get, aid=aid)
 

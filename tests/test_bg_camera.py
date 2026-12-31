@@ -73,6 +73,20 @@ def main():
     proj = wb.proj
     aid = getattr(wb, "_cur_aid", None)
 
+    # 2027-01-01：8话工程里的素材路径还写着目录迁移前的 D:\work\puppet\...
+    # 只在内存里把「旧根 → 新根」映射到真实存在的文件，不改工程文件。
+    _old_root = "D:\\work\\puppet\\"
+    _new_root = "D:\\work\\muppet\\"
+    if not os.path.isdir(_old_root) and os.path.isdir(_new_root):
+        for _tr in proj.get("tracks") or []:
+            for _c in _tr.get("clips") or []:
+                _src = _c.get("source") or {}
+                _p = str(_src.get("path") or "")
+                if _p.lower().startswith(_old_root.lower()):
+                    _np = _new_root + _p[len(_old_root):]
+                    if os.path.exists(_np):
+                        _src["path"] = _np
+
     def comp(t=20.0):
         return VE.compose_frame(proj, t, wb._sources.get, aid=aid)
 

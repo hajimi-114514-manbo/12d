@@ -107,11 +107,19 @@ def _kind_of(path):
 
 
 def _resolve(game_dir, rel):
-    """资源路径：绝对路径原样，相对路径按 game_dir 解析成绝对路径。"""
+    """资源路径：绝对路径原样，相对路径按 game_dir 解析成绝对路径。
+
+    v4.0.1（踩坑记录 3.1）：**反斜杠统一转正斜杠**。
+    `changeBg:D:\\work\\...\\x.png` 这种反斜杠路径旧版原样透传，落进工程
+    与 WebGAL 渲染链路后静默失效（导入看似成功、画面连续黑屏，不报错）；
+    正斜杠正常。这里统一归一化，两种写法都能用（Windows 也认正斜杠）。
+    """
     p = str(rel or "").strip()
     if not p: return p
-    if os.path.isabs(p): return os.path.normpath(p)
-    return os.path.normpath(os.path.join(str(game_dir or ""), p))
+    p = p.replace("\\", "/")
+    if os.path.isabs(p):
+        return os.path.normpath(p).replace("\\", "/")
+    return os.path.normpath(os.path.join(str(game_dir or ""), p)).replace("\\", "/")
 
 
 def _probe(path, kind):
@@ -673,7 +681,7 @@ class _Builder:
         clip = self.VM.new_clip(src, start, self.VM.MIN_DUR)
         ok, cid = self.VM.add_clip(self.proj, tid, clip)
         if not ok:
-            self.warnings.append("上轨失败 %s: %s" % (tid, cid))
+            self.warnings.append("上轨失败（第 %d 条语句）%s: %s" % (self.stmt_n, tid, cid))
             return None
         return self.VM.find_clip(self.proj, cid)[1]
 
@@ -699,26 +707,40 @@ class _Builder:
         # 正确做法是识别成纯色背景，落一个【不发文件请求】的 source：
         # 导出时原样写回 `changeBg:black;`，视频合成时铺黑。
         raw = _parse_file(arg)
-        if str(raw).strip().lower() in _COLOR_BG_KEYWORDS:
-            bt = self._track("BG", "video")
-            if bt is None: return
+        _low = str(raw).strip().lower()
+        _is_color = _low in _COLOR_BG_KEYWORDS
+        bt = self._track("BG", "video")
+        if bt is None: return
+
+        # v4.0.1（踩坑记录 3.2）：**重复的同一 changeBg 幂等**（直接 return）。
+        # 旧实现第二次 `changeBg:black` 会先 _close 把当前 clip 截成 0
+        # 时长（钳到 MIN_DUR），再 _new_clip 撞重叠失败 —— 只记条警告继续
+        # 导，后面所有 changeBg 的收尾全错位（本该是天文部的地方黑屏 736s）。
+        _cur_bg = self._open.get(bt)
+        if _cur_bg is not None and raw:
+            _cur_src = str((_cur_bg.get("source") or {}).get("path") or "")
+            _want_src = ("color:" + _low) if _is_color \
+                else _resolve(game_dir, raw)
+            if (abs(self.t - float(_cur_bg.get("start") or 0.0)) <= 1e-6
+                    and _cur_src.replace("\\", "/").lower()
+                    == _want_src.replace("\\", "/").lower()):
+                return
+
+        if _is_color:
             self._close(bt)
             src = {"kind": "image",
-                   "path": "color:%s" % str(raw).strip().lower(),
+                   "path": "color:%s" % _low,
                    "w": int(self.proj.get("width") or 1920),
                    "h": int(self.proj.get("height") or 1080),
                    "fps": 0.0, "src_dur": 0.0}
-            clip = self._new_clip(bt, src, self.t)
-            if clip is not None:
-                clip["layout"] = dict(self.VM.default_layout())
-                clip["layout"]["cover"] = True
-                self._open[bt] = clip
-            return
-        path, k = self._locate(game_dir, raw)
-        bt = self._track("BG", "video")
-        if bt is None: return
-        self._close(bt)
-        src = _probe(path, k)
+        else:
+            path, k = self._locate(game_dir, raw)
+            if not os.path.exists(str(path)):
+                # 找不到素材不能静默：旧版直接落一个不存在的 path -> 连续黑屏
+                self.warnings.append(
+                    "背景素材不存在（第 %d 条语句）: %s" % (self.stmt_n, raw))
+            self._close(bt)
+            src = _probe(path, k)
         clip = self._new_clip(bt, src, self.t)
         if clip is not None:
             clip["layout"] = dict(self.VM.default_layout())

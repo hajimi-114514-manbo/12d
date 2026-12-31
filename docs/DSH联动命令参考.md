@@ -222,6 +222,46 @@
 > → 保存。此时 `proj_dir` 还指着 B，且 B 的磁盘文件可能更新，于是保存被拒。
 > 换工程后请立刻保存一次，别隔着 undo 操作。
 
+### `project.dof_blur`
+景深模糊**总开关**（2026-12-25 新增）。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| on | bool | 可选。不给 = 只查询；`true` 开启 / `false` 关闭 |
+
+```json
+{"cmd": "project.dof_blur", "args": {"on": false}}
+```
+
+返回 `data.dof_blur`（当前状态 bool）。
+
+> - **关闭**时合成短路全部三类景深模糊：① setFocus 聚焦离焦、
+>   ② setBlur 槽位附加虚化、③ 相机自动景深；**景深视差**（近大远小）
+>   和**运镜**不受影响——开关只管「糊不糊」，不管「近大远小/镜头动不动」。
+> - **开启**时移除 `proj["dof_blur"]` 字段（JSON 回到老工程形态）。
+>   没有该字段的老工程缺省 = 开启，逐像素不变。
+> - 只改内存工程；要落盘请接着 `project.save`。
+> - 典型用法：布置/审片阶段嫌模糊糊脸看不清 → 关掉看帧；导出前再开回来。
+
+### `preview.frame_errors`
+读取**取帧失败**累计表（只读诊断，2026-12-25 新增）。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| limit | int | 可选，最多返回条数（默认 50） |
+
+```json
+{"cmd": "preview.frame_errors", "args": {}}
+```
+
+返回 `data.rows`：`[{n, clip, kind, path, err, where}]`（按次数降序）、`data.total`。
+
+> `compose_frame` 每轨取帧失败会被 try/except 吞掉继续合成（导出/预览
+> 不中断），明细只记在 `video_export._FRAME_ERRS` 内存表里——**进程内
+> 累计，进程重启清零**。「某条立绘轨突然不渲染」类问题先跑这条命令，
+> `where` 会标明 `compose/plain`（无滤镜路径）还是 `compose/layered`
+> （分层路径），`err` 是真实异常文本（`类型: 消息`）。
+
 ### `project.load`
 从磁盘**加载**一个视频工程（`script.import` 之后、或要接管别人做好的工程时用）。
 
@@ -3082,6 +3122,22 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 
 返回 `data.paths[]` 里有每条生成的指令，便于你校验。
 
+### 演出指令 `setLayer` / `setBlur`（v4.0.2）
+
+与 `setFocus` / `setTempAnimation` 同族，写在工程 `proj["effects"]`（`[{t, cmd}]`）里，
+由预览 / 导出共用 `compose_frame` 解析；**没有单独的 DSH 写命令**，随工程 JSON 一起读写。
+
+| 指令 | 作用 | 例子 |
+|---|---|---|
+| `setLayer:{"z":1} -target=fig-left` | 图层前后：z 大的后画（盖在上面）。只对 `FIG-*` 轨生效，缺省 z=0（列表序）；同 target 后一条覆盖前一条 | 特写时把被特写的人提到最前，不改轨道顺序、不拆 clip |
+| `setBlur:{"blur":9.0} -target=fig-right` | 槽位附加虚化（像素半径，0=关闭）。与 setFocus 景深**叠加**（合成半径 = `hypot(景深, 附加)`），不动 camera scale/position | 聚焦一人、同框另一人退成虚化背景 |
+| `setLayer:{"auto":1} -target=stage` | **自动图层**：未被显式 z 指定的 FIG 槽位，z 取 `layout.scale.x × 当前运镜 scale.x`（视在越大 = 越近 = 越靠上）。只在有活跃 fig 运镜的帧生效 | 推进/推近谁，谁就在前 |
+| `setFocus:{...,"auto":1}` | **相机自动景深**（粘滞开关，`"auto":0` 关闭；普通 setFocus 不改状态）：焦点落到视在最大的人，其余按相对深度差 `1 - s/Smax` 得离焦 `aperture × gap × 12px`；`focus` 在 0.30~0.75 与固定焦点平滑混合 | 镜头自动按人物远近虚化 |
+
+> 没写这些指令的工程逐像素不变（零开销：先粗筛子串）。`setLayer` / `setBlur` 已在
+> `video_model._sanitize_effects` 白名单里，save/load 往返不丢。
+> `project.dof_blur {"on":false}` 会同时关掉 setFocus 离焦、setBlur 附加虚化、自动景深三类模糊。
+
 ---
 
 ## 8. 氛围光效
@@ -3270,6 +3326,7 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 | **to_sec** | number | **可选，时间段终点（秒）**。必须 `> from_sec`，否则忽略 |
 | **with_audio** | bool | **可选，默认 `true`**。`false` = 只导画面，跳过混音（v3.8.7） |
 | scale | number | 可选，0.1~1.0（1.0 = 跟工程分辨率）。**注意：只影响输出尺寸，不影响 L2D 渲染分辨率** |
+| **width / height** | number | **可选（v4.0.1）**，按工程宽高等比换算成 `scale`；可只给一边（另一边按比例补）。只支持等比且 0.1~1.0 范围；非等比、越界或与显式 `scale` 冲突会明确报错（要任意尺寸用 `export.parallel`） |
 | segment_sec | number | 可选，分段导出（≥10 秒才生效），崩溃后续传 |
 | animate | bool | 默认 `true`。关掉会得到定格立绘 |
 | workers / fps | number | 可选，帧级并行线程数 / 覆盖帧率 |
@@ -3335,6 +3392,11 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 >
 > `kind=audio` / `kind=srt` 是**同步**的，在主线程队列里当场跑完，不存在「运行中被
 > 取消」的状态；对它们调 `export.stop` 会返回 `no_worker`，属正常。
+>
+> **并行导出也能停（v4.0.1）**：`export.parallel` 没有 `wb._export_worker`，`export.stop` 现在无 worker 时
+> 自动对正在跑的并行任务置取消标志（`export_parallel.cancel_active()`），主循环杀掉子进程退出、不再补位。
+> 返回里 `parallel: true`、`paths: [...]`；`wait: true` 时会等到 `active_paths()` 清空或 `timeout` 超时。
+> 已完成的段保留在 manifest / 段目录里，可用同一区间 `export.resume` 续传。
 
 - `video` 是**异步**的（后台线程），返回 `data.async: true`；进度看应用界面
 - `audio`/`srt` 是同步的，返回时文件已就绪
@@ -3353,6 +3415,9 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
   摆放仍会各混一次（那是在复用素材，不是重复）。
   配音时长以 `voice.dur`（合成后实测）为准，不照 clip.dur 切——否则每句话
   的尾巴会被切掉（实测 clip.dur 只有真实时长的 75%~91%）。
+- **相对 `voice.path` 也能读到（v4.0.1）**：`dialogue[].voice.path` 写 `vocal/xxx.wav` 这类相对路径时
+  按工程目录解析（旧版直接 `isfile` 判 False 并**静默跳过**，整片只剩 BGM）；解析后仍找不到的记入
+  `video_export.voice_mix_errors()`，不再无声无息。仍推荐写绝对路径。
 - **⚠️ 配音撑不长时间轴（真实陷阱）**：时间轴总长 `project_duration` 只由
   **视频/音频轨的 clip** 决定，`dialogue[].voice` 完全不参与。所以如果最后
   一句配音的结束时刻**超出**所有轨道 clip 的末尾，那部分配音会被直接截掉；
@@ -3483,7 +3548,8 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 >
 > ### 已知缺陷（仍然存在）
 >
-> 1. `export.stop` **管不到它**（只认 VideoExportWorker）—— 用完停不下来，只能杀进程
+> 1. ~~`export.stop` **管不到它**（只认 VideoExportWorker）—— 用完停不下来，只能杀进程~~
+>    **v4.0.1 已修**：`export.stop` 可取消并行导出（见上 `export.stop` 说明）；已完成段保留可续传
 > 2. 子进程会变**孤儿**（父进程死后继续空转）
 > 3. 子进程没调 `cv2.setNumThreads(1)`（与主进程不一致）
 > 4. **画质**：分段边界重新编码（每段独立 H.264，段头是 I 帧），
@@ -3555,7 +3621,10 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 | animate | 默认 `true` |
 | workers | 线程数 |
 
-返回 `data`：`skipped`（跳过的段数）/ `pending`（还要导的段数）/ `total` / `next_parts`。
+返回 `data`：`skipped`（跳过的段数）/ `pending`（还要导的段数）/ `total` / `next_parts` / `time_range`。
+
+> **区间导出也能续传（v4.0.1）**：校验改传 manifest 自己的 `range_sig`/`render_sig`（不再把区间段误判成
+> 「不是全片」而拒绝），并按 `range_sig` 还原 `time_range` 传给导出；`data.time_range` 回显生效区间。
 
 **前提**：先用 `export.run` 带 `segment_sec` 导过一次。分段导出会在
 `<成品目录>\_segments\export_manifest.json` 记录每段状态。
@@ -3598,6 +3667,7 @@ AI 听不见声音，静默降级后你只会觉得「输出有点怪」，查�
 
 返回 `data`：`stopped` / `requested` / `path` / `reason`
 （`no_worker` 未导出过 / `not_running` 已结束 / `timeout` 超时未退）。
+取消的是并行导出（`export.parallel`）时另有 `parallel: true`、`paths: [...]`（超时还有 `remaining`）。
 
 > ⚠️ **半成品 mp4 不会自动删除**，需要自己清。
 

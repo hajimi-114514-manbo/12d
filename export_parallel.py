@@ -102,6 +102,39 @@ except (TypeError, ValueError):
 MIN_SEG_SEC_PARALLEL = 60.0
 MAX_PARALLEL = 4          # 实测 3 进程还有收益，4 未验证，上限先设 4
 
+# v4.0.1（踩坑记录 2.7）：正在跑的并行导出登记表 -> export.stop 能停掉它。
+# 以前 export.stop 只认单进程 worker（wb._export_worker），并行导出用的是
+# 独立线程 + spawn 子进程，完全摸不到；强杀子进程还会被调度循环立刻补位。
+# 现在每个 run_parallel 注册一个 cancel Event，主循环轮询到就杀子进程退出。
+_ACTIVE = {}              # 规范化输出路径 -> {"cancel": Event, "out_path": 原文}
+_ACTIVE_LOCK = threading.Lock()
+
+
+def _key_of_path(p):
+    return os.path.normcase(os.path.abspath(str(p or "")))
+
+
+def cancel_active(out_path=None):
+    """给正在跑的并行导出置取消标志。返回被取消项的输出路径列表。"""
+    with _ACTIVE_LOCK:
+        items = list(_ACTIVE.items())
+    hit = []
+    for key, item in items:
+        if out_path and key != _key_of_path(out_path):
+            continue
+        ev = item.get("cancel")
+        if ev is not None:
+            with contextlib.suppress(Exception):
+                ev.set()
+                hit.append(str(item.get("out_path") or key))
+    return hit
+
+
+def active_paths():
+    """当前在跑的并行导出输出路径列表（供 export.stop/诊断用）。"""
+    with _ACTIVE_LOCK:
+        return [str(v.get("out_path") or k) for k, v in _ACTIVE.items()]
+
 # v3.10.3：本进程当前持有的分段目录租约（供 atexit 统一释放）。
 # 为什么不用 try/finally：run_parallel 有 8+ 个 return 出口，
 # 逐个加 finally 容易漏一个，漏了就永久占住锁、下次导出全被拒。
@@ -218,6 +251,11 @@ def load_proj():
 
 def main():
     proj = load_proj()
+    # v4.0.1（踩坑记录 1.7）：子进程也要知道工程目录，相对 voice.path
+    # （口型包络 / 素材相对路径）才解析得了
+    if argv.get("proj_dir"):
+        with __import__("contextlib").suppress(Exception):
+            V.set_proj_context(argv["proj_dir"])
     idx = int(argv["part_index"])
     start = int(argv["start_frame"])
     cnt = int(argv["frames"])
@@ -507,7 +545,8 @@ def _python_exe():
 def run_parallel(proj, out_path, fps, size, segment_frames,
                  proj_path=None, aid=None, animate=True, workers=4,
                  scale=1.0, parallel=2, on_progress=None,
-                 timeout_per_part=7200, time_range=None):
+                 timeout_per_part=7200, time_range=None, proj_dir=None,
+                 cancel_event=None):
     """多进程并行导出的**公开入口**（负责锁的生命周期）。
 
     ## 为什么不把锁写在 impl 里
@@ -533,15 +572,24 @@ def run_parallel(proj, out_path, fps, size, segment_frames,
     got, msg = SE.acquire_lock(seg_dir, note=out_path)
     if not got:
         return False, msg, {}
+    # v4.0.1：登记取消事件（export.stop 通过 cancel_active() 置位）
+    _ev = cancel_event if cancel_event is not None else threading.Event()
+    _key = _key_of_path(out_path)
+    with _ACTIVE_LOCK:
+        _ACTIVE[_key] = {"cancel": _ev, "out_path": str(out_path)}
     try:
         return _run_parallel_impl(
             proj, out_path, fps, size, segment_frames,
             proj_path=proj_path, aid=aid, animate=animate,
             workers=workers, scale=scale, parallel=parallel,
             on_progress=on_progress, timeout_per_part=timeout_per_part,
-            time_range=time_range)
+            time_range=time_range, proj_dir=proj_dir, cancel_ev=_ev)
     finally:
-        # 正常结束 / 异常 / 提前 return —— 都释放
+        with _ACTIVE_LOCK:
+            _cur = _ACTIVE.get(_key)
+            if _cur is not None and _cur.get("cancel") is _ev:
+                _ACTIVE.pop(_key, None)
+        # 正常结束 / 异常 / 提前 return / 取消 —— 都释放
         with contextlib.suppress(Exception):
             SE.release_lock(seg_dir)
 
@@ -555,7 +603,8 @@ def _seg_dir_of(out_path):
 def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
                  proj_path=None, aid=None, animate=True, workers=4,
                  scale=1.0, parallel=2, on_progress=None,
-                 timeout_per_part=7200, time_range=None):
+                 timeout_per_part=7200, time_range=None, proj_dir=None,
+                 cancel_ev=None):
     """多进程并行导出。**阻塞**直到完成（调用方应放在线程里）。
 
     参数：
@@ -753,6 +802,14 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
     failed_parts = set()
     retried = set()
 
+    # v4.0.1（踩坑记录 3.3）：清掉上一轮残留的 _prog_*.txt（旧任务帧数，
+    # 段号变了以后会被误读成本轮进度）
+    with contextlib.suppress(Exception):
+        for _fn in os.listdir(seg_dir):
+            if _fn.startswith("_prog_") and _fn.endswith(".txt"):
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(seg_dir, _fn))
+
     pending = list(mf.pending())     # [(idx, start, cnt)]
 
     # v3.8.5：on_progress 统一成**帧数**语义（原来有段级/帧级两套，
@@ -792,6 +849,7 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
             "fps": fps, "scale": scale, "aid": aid,
             "animate": bool(animate), "workers": workers,
             "seg_dir": seg_dir,
+            "proj_dir": str(proj_dir or ""),
         }
         cmd = [py, child, json.dumps(payload, ensure_ascii=False)]
         try:
@@ -827,6 +885,8 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
 
     # 启动初始批次
     while pending and len(running) < parallel:
+        if cancel_ev is not None and cancel_ev.is_set():
+            break
         part = pending.pop(0)
         if spawn(part) is None:
             continue
@@ -836,7 +896,18 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
     _seen_frames = {}            # part idx -> 已判定为"完成"（=满帧）
     _done_bytes = {}             # part idx -> 该段最终字节数
     _bytes_per_frame = 0.0       # 由已完成段标定，用于估算进行中段的进度
+    # 初始批次启动前就被取消（pending 为空时 while 不执行）也要算取消
+    _cancelled = bool(cancel_ev is not None and cancel_ev.is_set())
     while running:
+        # v4.0.1（踩坑记录 2.7）：取消标志 —— 杀子进程并退出调度循环
+        # （以前 export.stop 摸不到并行导出；杀掉子进程还会被立刻补位）
+        if cancel_ev is not None and cancel_ev.is_set():
+            _cancelled = True
+            with lock:
+                for _pid, (_p, _i, _s, _c, _t) in list(running.items()):
+                    with contextlib.suppress(Exception):
+                        _p.kill()
+            break
         # v3.8.5 帧级进度：每 2 秒扫一次段目录，统计已写帧数。
         #
         # 为什么需要（剧本创作会话指出的缺陷）：
@@ -941,6 +1012,8 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
 
         # 补位
         while pending and len(running) < parallel:
+            if cancel_ev is not None and cancel_ev.is_set():
+                break
             part = pending.pop(0)
             if spawn(part) is None:
                 continue
@@ -951,6 +1024,18 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
     if tmp_proj:
         with contextlib.suppress(OSError):
             os.remove(tmp_proj)
+
+    if _cancelled:
+        # 回收被杀子进程；已完成段保留在 manifest/段目录里，可同区间续传
+        with lock:
+            _left = list(running.values())
+        for _p, _i, _s, _c, _t in _left:
+            with contextlib.suppress(Exception):
+                _p.wait(timeout=5)
+        return False, ("已取消并行导出（已完成 %d/%d 段；未完成段保留，"
+                       "可用同区间再次导出续传）" % (done_n, all_n)), {
+            "cancelled": True, "done_parts": done_n, "total_parts": all_n,
+            "elapsed": round(all_sec, 1)}
 
     if failed_parts:
         return False, ("%d 段导出失败（%s），其他段已完成。"
@@ -973,7 +1058,7 @@ def _run_parallel_impl(proj, out_path, fps, size, segment_frames,
     wavp = None
     try:
         import video_export as VE
-        audio = VE.mix_audio(proj, 44100, aid)
+        audio = VE.mix_audio(proj, 44100, aid, proj_dir=proj_dir)
         if audio is not None and len(audio) and (audio != 0).any():
             wavp = tempfile.mktemp(suffix=".wav")
             VE.write_wav(wavp, audio)

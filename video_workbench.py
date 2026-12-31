@@ -1458,6 +1458,9 @@ class VideoWorkbench(QWidget):
         self.proj_dir = proj_dir
         with contextlib.suppress(Exception):
             self.timeline.set_proj_dir(self.proj_dir or "")
+        with contextlib.suppress(Exception):
+            # 2026-12-25（踩坑记录 1.7）：相对 voice.path 的解析基准
+            V.set_proj_context(self.proj_dir)
         self.assets = []            # source dict 列表
         self._sel_clip = None       # 选中 clip id
         self._sources = VE.SourceManager()
@@ -2828,6 +2831,8 @@ class VideoWorkbench(QWidget):
             self.proj_dir = d
             with contextlib.suppress(Exception):
                 self.timeline.set_proj_dir(self.proj_dir or "")
+            with contextlib.suppress(Exception):
+                V.set_proj_context(self.proj_dir)
         if not force:
             try:
                 meta = os.path.join(self.proj_dir, META_NAME)
@@ -2943,6 +2948,8 @@ class VideoWorkbench(QWidget):
             self.proj_dir = p
             with contextlib.suppress(Exception):
                 self.timeline.set_proj_dir(self.proj_dir or "")
+            with contextlib.suppress(Exception):
+                V.set_proj_context(self.proj_dir)
             # 换目录后「磁盘较新」的基线不再适用：新目录没有旧 mtime，
             # 若不重置会拿上一个工程的 _loaded_mtime 去比，误判为外部改动。
             with contextlib.suppress(Exception):
@@ -3012,6 +3019,9 @@ class VideoWorkbench(QWidget):
         self.proj_dir = d
         with contextlib.suppress(Exception):
             self.timeline.set_proj_dir(self.proj_dir or "")
+        with contextlib.suppress(Exception):
+            # 2026-12-25（踩坑记录 1.7）：相对 voice.path 的解析基准
+            V.set_proj_context(self.proj_dir)
         # v3.7.16：记下载入时的磁盘 mtime —— 保存前据此判断「磁盘是否被外部
         # 改过」，避免把外部修改覆盖掉（见 save_project）
         with contextlib.suppress(Exception):
@@ -5706,6 +5716,9 @@ class VideoWorkbench(QWidget):
         self.proj_dir = None
         with contextlib.suppress(Exception):
             self.timeline.set_proj_dir(self.proj_dir or "")
+        with contextlib.suppress(Exception):
+            # 2026-12-25（踩坑记录 1.7）：相对 voice.path 的解析基准
+            V.set_proj_context(self.proj_dir)
         self._loading = True
         self._apply_project(None)
         self._loading = False
@@ -5771,6 +5784,9 @@ class VideoWorkbench(QWidget):
         self.proj_dir = d
         with contextlib.suppress(Exception):
             self.timeline.set_proj_dir(self.proj_dir or "")
+        with contextlib.suppress(Exception):
+            # 2026-12-25（踩坑记录 1.7）：相对 voice.path 的解析基准
+            V.set_proj_context(self.proj_dir)
         self._loading = True
         self._apply_project(None)
         self._loading = False
@@ -7274,7 +7290,8 @@ class VideoWorkbench(QWidget):
             with contextlib.suppress(Exception):
                 import video_export as _VE
                 buf = _VE.mix_audio(self.proj, 44100,
-                                    getattr(self, "_cur_aid", None))
+                                    getattr(self, "_cur_aid", None),
+                                    proj_dir=getattr(self, "proj_dir", None))
                 if buf is not None and len(buf) > 0:
                     p = os.path.join(self._mix_cache_dir(), "mix_%s.wav" % fp)
                     _VE.write_wav(p, buf, 44100)
@@ -8879,6 +8896,7 @@ class VideoWorkbench(QWidget):
                     proj_path=proj_path, aid=aid, animate=bool(animate),
                     workers=int(workers or 4), scale=float(scale),
                     parallel=int(procs),
+                    proj_dir=getattr(self, "proj_dir", None),
                     on_progress=lambda d, t, m: TOAST.toast_info(
                         self, "多进程导出", "段 %d/%d %s" % (d, t, m or ""),
                         duration=2000))
@@ -8924,7 +8942,8 @@ class VideoWorkbench(QWidget):
                 ok, msg, n = VE.export_srt(self.proj, path, aid=aid)
             else:
                 ok, msg, real = VE.export_audio_only(
-                    self.proj, path, aid=getattr(self, "_cur_aid", None))
+                    self.proj, path, aid=getattr(self, "_cur_aid", None),
+                    proj_dir=getattr(self, "proj_dir", None))
                 path = real
         except Exception as e:
             ok, msg = False, "导出失败：%s" % e
@@ -9034,7 +9053,8 @@ class VideoWorkbench(QWidget):
                                                    parent=self,
                                                    segment_sec=segment_sec,
                                                    time_range=time_range,
-                                                   with_audio=with_audio)
+                                                   with_audio=with_audio,
+                                                   proj_dir=getattr(self, "proj_dir", None))
         self._export_worker.progress.connect(self._export_progress)
         self._export_worker.done.connect(self._export_done)
         self._export_worker.start()

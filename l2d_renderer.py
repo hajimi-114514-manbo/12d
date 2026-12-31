@@ -256,7 +256,7 @@ def _node_available():
         sdk = None
     if not sdk:
         # 兼容：老版本没有 _find_sdk，退回直接判已知路径
-        lib = (r"D:\work\puppet\webgal_games\asset_library"
+        lib = (r"D:\work\muppet\webgal_games\asset_library"
                r"\lib\live2d.min.js")
         if not os.path.isfile(lib):
             sys.stderr.write(

@@ -259,17 +259,23 @@ class StageView(QWidget):
         lay = V.layout_at_abs(c, getattr(self, "t", None))
         # ★ v3.11.2：「跟随前一个 clip」在舞台预览里也要生效，
         # 否则预览看到的位置和成片不一致（用户会以为跟随坏了）。
+        # 2026-12-25（踩坑记录 2.9）：这里原来 `lay = dict(_inh["layout"])`
+        # **整块替换** —— 一旦开启跟随就把本 clip 自己的 layout 关键帧全丢了，
+        # 与导出（layout_with_follow 按通道合并）口径不一致。统一走
+        # layout_with_follow（首帧对齐 + 采样 + 无关键帧通道才用继承值）。
         with contextlib.suppress(Exception):
             _tr = None
             for _t in (self._view()["tracks"] or []):
                 if c in (_t.get("clips") or []):
                     _tr = _t
                     break
-            if _tr is not None and \
-                    str(_tr.get("name") or "").upper().startswith("FIG"):
-                _inh = V.inherited_of(_tr, c)
-                if _inh is not None:
-                    lay = dict(_inh["layout"])
+            if _tr is not None:
+                _lay_f, _fa_f, _fi_f = V.layout_with_follow(
+                    _tr, c, getattr(self, "t", None))
+                if isinstance(_lay_f, dict):
+                    lay = dict(_lay_f)
+                if isinstance(_fa_f, (int, float)):
+                    lay["alpha"] = float(_fa_f)
         src = c.get("source") or {}
         w, h = int(src.get("w") or 0), int(src.get("h") or 0)
         if w <= 0 or h <= 0 or not self.proj: return None

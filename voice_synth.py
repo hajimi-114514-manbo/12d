@@ -24,6 +24,7 @@
     voice_path_of(proj, dialogue_item, act=None) -> str 绝对路径（不存在返回 ""）
     play(path) -> bool     试听（QMediaPlayer，UI 层用）
 """
+import contextlib
 import io
 import json
 import os
@@ -98,9 +99,42 @@ def voice_file(proj_dir, act, index, who):
                                                _safe_name(who or "旁白")))
 
 
+def _gbk_safe_prompt(text):
+    """把 prompt_text 里 GBK 编不了的字符换成安全近似/删除。
+
+    v4.0.1（踩坑记录 4.1）。返回 (清洗后文本, 被替换或删除的字符数)。
+    """
+    s = str(text or "")
+    if not s:
+        return s, 0
+    try:
+        s.encode("gbk")
+        return s, 0
+    except UnicodeEncodeError:
+        pass
+    _MAP = {"\u301c": "\uff5e", "\u223c": "~", "\u02dc": "~"}
+    out = []
+    nfix = 0
+    for ch in s:
+        try:
+            ch.encode("gbk")
+            out.append(ch)
+            continue
+        except UnicodeEncodeError:
+            pass
+        nfix += 1
+        rep = _MAP.get(ch)
+        if rep:
+            with contextlib.suppress(Exception):
+                rep.encode("gbk")
+                out.append(rep)
+    return "".join(out), nfix
+
+
 def synth_line(proj_dir, act, index, who, text, host=None, port=None,
                timeout=300.0, text_lang=None, prompt_lang=None,
-               ref_role=None, ref_name="", ref_lang=None, prompt_text=None):
+               ref_role=None, ref_name="", ref_lang=None, prompt_text=None,
+               speed_factor=1.0):
     """合成一句话，落盘到工程 vocal/。返回 (ok, msg, info)。
 
     info = {"path": 相对工程目录的路径, "dur": 实测时长, "file": 绝对路径}
@@ -160,6 +194,13 @@ def synth_line(proj_dir, act, index, who, text, host=None, port=None,
     else:
         pt = str(prompt_text or "").strip()
     pt_ok = bool(pt)
+    # v4.0.1（踩坑记录 4.1）：prompt_text 做 GBK 安全清洗。
+    # GPT-SoVITS 服务端对 prompt_text 走 GBK 编码，参考音文件名里的 `〜`
+    # （U+301C）等符号会直接抛编码异常 -> HTTP 400（第 7 话羽泽 11 条全挂）。
+    pt_before = pt
+    pt, _pt_fixed = _gbk_safe_prompt(pt)
+    if pt_before and not pt:
+        pt_ok = False
 
     body = {
         "text": text,
@@ -172,8 +213,12 @@ def synth_line(proj_dir, act, index, who, text, host=None, port=None,
         # 空 = 引擎降级 naive_infer（吞字风险）。能填就一定要填。
         "prompt_text": pt,
         "top_k": 15, "top_p": 1, "temperature": 1,
-        "text_split_method": "cut5", "batch_size": 1,
-        "speed_factor": 1.0, "seed": 42,
+        # v4.0.1（踩坑记录 4.2）：默认不切句（cut0）。
+        # 旧值写死 "cut5" —— 会硬切句子，听起来像卡带；cut0 整句交给模型。
+        "text_split_method": "cut0", "batch_size": 1,
+        # speed_factor：GPT-SoVITS 原语速倍率（<1 放慢、>1 加快），
+        # 需要「慢一点/急一点」的台词直接传，不要再在外面 atempo 手工拉伸。
+        "speed_factor": float(speed_factor), "seed": 42,
         "media_type": "wav", "streaming_mode": False,
     }
     req = urllib.request.Request(
@@ -188,7 +233,12 @@ def synth_line(proj_dir, act, index, who, text, host=None, port=None,
             detail = e.read(300).decode("utf-8", "replace")
         except Exception:
             detail = ""
-        return False, "合成失败（HTTP %s）%s" % (e.code, detail), None
+        _hint = ""
+        _dl = detail.lower()
+        if e.code == 400 and ("gbk" in _dl or "codec" in _dl or "u301c" in _dl):
+            _hint = ("。参考音文件名或标注含特殊符号（如 〜），服务端 GBK "
+                     "编码失败 —— 请换一条文件名不含 〜～~!?、。・「」 的参考音")
+        return False, "合成失败（HTTP %s）%s%s" % (e.code, detail, _hint), None
     except Exception as e:
         return False, "合成请求失败：%s" % e, None
 
@@ -206,6 +256,7 @@ def synth_line(proj_dir, act, index, who, text, host=None, port=None,
     rel = os.path.relpath(path, str(proj_dir)).replace("\\", "/")
     info = {"path": rel, "dur": round(dur, 3), "file": path,
             "prompt_text": pt, "prompt_text_ok": pt_ok,
+            "prompt_text_fixed": int(_pt_fixed),
             "text_lang": lang, "prompt_lang": prompt_lang or ref_lang or lang,
             "ref_lang": ref_lang}
     msg = "已合成 %.2fs" % dur

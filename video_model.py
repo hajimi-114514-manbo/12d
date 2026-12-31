@@ -75,6 +75,54 @@ EPS = 0.005            # 重叠/边界判定容差（秒）
 MIN_DUR = 0.05         # clip 最短时长（秒）
 SNAP_STEP = 0.01       # 吸附/对齐精度（秒）
 
+# ══════════════════════════════════════════════════════════════════
+# 2026-12-25（踩坑记录 1.7）：相对素材路径的解析上下文
+# ══════════════════════════════════════════════════════════════════
+# 事故：dialogue[].voice.path 写成相对路径（vocal/a1_010_素世.wav）时，
+# video_export.mix_audio() 直接 os.path.isfile(vpath) 判 False 并**静默跳过**
+# → 成片只剩 BGM、一句人声都没有，也不报错（第 9 话 99 句全被跳过）。
+#
+# 现在：按路径读素材的出口（配音混音 / 口型包络 / 仅音轨导出 / 子进程）
+# 统一走 resolve_asset_path()：
+#   ① 原样存在（绝对路径 / 相对 cwd）→ 原样返回
+#   ② 相对路径 → 拼 proj_dir 或「当前工程目录上下文」
+#   ③ 都不存在 → 原样返回（调用方照旧走「找不到」分支 —— 但要记录，不再静默）
+# 上下文由工作台 load_dir / project.load / 导出参数 / 并行子进程写入。
+_PROJ_DIR_CTX = None
+
+
+def set_proj_context(proj_dir):
+    """设置「当前工程目录」（相对素材路径解析用）。传空 = 清除。"""
+    global _PROJ_DIR_CTX
+    _PROJ_DIR_CTX = str(proj_dir or "").strip() or None
+    return _PROJ_DIR_CTX
+
+
+def get_proj_context():
+    """取当前工程目录上下文（没设置过返回 None）。"""
+    return _PROJ_DIR_CTX
+
+
+def resolve_asset_path(path, proj_dir=None):
+    """相对素材路径解析：原样能读到就用原样，否则拼工程目录。
+
+    返回「应该拿来读」的路径（可能仍不存在 —— 由调用方处理/记录）。绝不抛。
+    """
+    p = str(path or "")
+    if not p:
+        return ""
+    with contextlib.suppress(OSError, ValueError):
+        if os.path.isfile(p):
+            return p
+    if not os.path.isabs(p):
+        base = str(proj_dir or _PROJ_DIR_CTX or "")
+        if base:
+            with contextlib.suppress(OSError, ValueError):
+                cand = os.path.normpath(os.path.join(base, p))
+                if os.path.isfile(cand):
+                    return cand
+    return p
+
 PROJECT_TYPE = "video_edit"
 # F2-L1（task-39 / v3.5）：工程版本 2 = 多幕（acts）。
 # 读入时 version<=1 自动迁移为单幕 v2 形态；内存里永远是 v2。
@@ -2120,8 +2168,15 @@ def _sanitize_effects(raw):
     所以按时刻存原指令，导出时按时刻 emit 回真实指令。
 
     校验：t 为有限浮点 >=0；cmd 必须是 str 且首 token 属于
-    `setTransform` / `setTempAnimation` / `setFocus`
+    `setTransform` / `setTempAnimation` / `setFocus` / `setLayer` / `setBlur`
     （白名单，防脏值被执行）。脏项丢弃。
+
+    ★ 2026-12-25：**白名单补 `setLayer` / `setBlur`**（第十话高潮特写：
+    图层前置 + 槽位附加虚化）。同 setFocus 的坑——load_dir / 重启时
+    sanitize 会把不在白名单里的指令整条丢掉（实测 89 条里 6 条 setLayer
+    + 10 条 setBlur 被删，只剩 73 条，预览/导出看不到图层与聚焦）。
+    setBlur 的参数体是 JSON 对象 `{"blur":9.0}`，与下方 body[0] in "{["
+    的对象/数组校验兼容。
 
     ★ 2026-12-20：**白名单补 `setFocus`**（镜头聚焦 / 景深）。
     原来只有 setTransform / setTempAnimation —— `focus.set` 写进
@@ -2140,7 +2195,8 @@ def _sanitize_effects(raw):
         if not s or ":" not in s: continue
         head, _, body = s.partition(":")
         head = head.strip()
-        if head not in ("setTransform", "setTempAnimation", "setFocus"): continue
+        if head not in ("setTransform", "setTempAnimation", "setFocus",
+                        "setLayer", "setBlur"): continue
         body = body.strip()
         # 参数体必须像样：setTransform 要求是 JSON 对象；
         # setTempAnimation 要求是 JSON 数组。空的/乱写的一律丢
@@ -3586,6 +3642,21 @@ def _sanitize_clip(c, seen_clip_ids):
         if _cdepv is not None and _cdepv == _cdepv:      # 排除 NaN
             out["depth"] = round(
                 0.0 if _cdepv < 0.0 else (1.0 if _cdepv > 1.0 else _cdepv), 4)
+    # ★ 2026-12-25：**follow_prev 透传**（BUG 修复，与上面 fade/alpha 同类坑）。
+    #
+    # 原来 `_sanitize_clip` 的 out 白名单里**没有 FOLLOW_KEY**（follow_prev）——
+    # 磁盘上写好的 `follow_prev: false` 一经过 sanitize_project（load_dir /
+    # open_project / 重启 Studio）就被抹掉。follow 缺键 = True（默认开启），
+    # 于是「显式关掉跟随」的 clip 全部悄悄变回跟随开：
+    # merge_layout_with_inherited 第③步「没有关键帧的通道整段用继承值」会把
+    # clip 布局钉死在**前一个 clip 末帧的位置**——实测 11话：立希 32.0s
+    # 入场 x=0.68，46.9s 起全部 clip 写的是 x=0.32，但 follow 开 + 无 keyframes
+    # => 整段继承 0.68，S2 里正好站在灯（x=0.68）身后被完全盖住，
+    # 表现为「立希不渲染」，且 frame_errors=0（无异常，纯数据语义）。
+    #
+    # 口径：只有显式 False 才写键；True/None 不写（缺省即 True，往返一致）。
+    if c.get(FOLLOW_KEY) is False:
+        out[FOLLOW_KEY] = False
     return out
 
 

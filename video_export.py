@@ -1495,6 +1495,313 @@ def _fig_slot_of_track(tr, lay=None):
     return "fig-center"
 
 
+# ================= 图层前置（setLayer）+ 槽位附加虚化（setBlur）=================
+#
+# 2026-12-25 新增（第十话高潮特写）：两条与 setFocus / setTempAnimation 同族的
+# 演出指令，写进 proj["effects"]，预览 / 导出共用 compose_frame 同一条语义。
+#
+#   setLayer:{"z":1} -target=fig-left
+#       图层前后：数值大的后画（盖在上面）。只对 FIG-* 轨生效，缺省 z=0
+#       （= 原来的列表序：后建的轨在上）。同 target 后一条覆盖前一条。
+#       用于「特写时把被特写的人提到最前」——不改轨道顺序、不拆 clip。
+#
+#   setBlur:{"blur":9.0} -target=fig-right
+#       给某个立绘槽位叠加额外的离焦虚化（像素半径，0=关闭）。与 setFocus
+#       的镜头景深**叠加**（合成半径 = hypot(景深模糊, 附加虚化)），只作用于
+#       该槽位、不动 camera scale/position（不引入 depth 的视差副作用）。
+#       用于「聚焦到特写对象、让同框的另一人退成虚化背景」。
+#
+# 两条都没有配置时零开销：_layer_z_at / _fig_blur_at 都先粗筛 "setLayer" /
+# "setBlur" 子串，没有就返回 {}，绘制顺序与模糊量逐像素等于原行为。
+_LAYER_PARSE_CACHE = {}
+_BLUR_PARSE_CACHE = {}
+
+
+def _parse_simple_target_cmd(cmd, head, num_keys, cache):
+    """`head:{json} -target=xx` → (target, {num_keys: float}) 或 None。"""
+    key = str(cmd or "")
+    hit = cache.get(key)
+    if hit is not None:
+        return hit if hit != "bad" else None
+    try:
+        h, rest = key.split(":", 1)
+        if h.strip() != head:
+            cache[key] = "bad"
+            return None
+        i = rest.find(" -")
+        js = rest[:i] if i >= 0 else rest.rstrip(";").strip()
+        d = json.loads(js)
+        if not isinstance(d, dict):
+            raise ValueError
+        target = ""
+        m = re.search(r"-target=(\S+)", rest)
+        if m:
+            target = m.group(1).rstrip(";").strip()
+        vals = {}
+        for nk in num_keys:
+            if nk in d and d[nk] is not None:
+                try:
+                    vals[nk] = float(d[nk])
+                except (TypeError, ValueError):
+                    pass
+        out = (target, vals)
+    except Exception:
+        cache[key] = "bad"
+        return None
+    if len(cache) > 256:
+        cache.clear()
+    cache[key] = out
+    return out
+
+
+def _layer_z_at(proj, t, aid=None):
+    """t 时刻生效的图层前后值 {槽位: z}（同 target 后一条覆盖前一条）。"""
+    try:
+        eff = proj.get("effects") or []
+    except Exception:
+        return {}
+    if not any(isinstance(e, dict) and "setLayer" in str(e.get("cmd") or "")
+               for e in eff):
+        return {}
+    out = {}
+    for ef in eff:
+        if not isinstance(ef, dict):
+            continue
+        c = ef.get("cmd")
+        if not isinstance(c, str) or "setLayer" not in c:
+            continue
+        pr = _parse_simple_target_cmd(c, "setLayer",
+                                      ("z", "order", "front", "auto"),
+                                      _LAYER_PARSE_CACHE)
+        if not pr or not pr[0]:
+            continue
+        try:
+            et = float(ef.get("t"))
+        except (TypeError, ValueError):
+            continue
+        if et > t + 1e-6:
+            continue
+        v = pr[1]
+        # ★ 2026-12-25：setLayer:{"auto":1} -target=stage —— 自动图层：
+        # 按「相机位置/运镜推近程度」自动决定谁在前（见 _tracks_draw_order）
+        if "auto" in v and not ("z" in v or "order" in v or "front" in v):
+            if v["auto"] >= 0.5:
+                out["__auto__"] = 1.0
+            else:
+                out.pop("__auto__", None)
+            continue
+        if "z" in v:
+            z = v["z"]
+        elif "order" in v:
+            z = v["order"]
+        else:
+            z = v.get("front", 1.0)
+        out[pr[0]] = z
+    return out
+
+
+def _fig_blur_at(proj, t, aid=None):
+    """t 时刻生效的槽位附加虚化 {槽位: px}；没有 setBlur 指令返回 {}。"""
+
+    try:
+        eff = proj.get("effects") or []
+    except Exception:
+        return {}
+    if not any(isinstance(e, dict) and "setBlur" in str(e.get("cmd") or "")
+               for e in eff):
+        return {}
+    out = {}
+    for ef in eff:
+        if not isinstance(ef, dict):
+            continue
+        c = ef.get("cmd")
+        if not isinstance(c, str) or "setBlur" not in c:
+            continue
+        pr = _parse_simple_target_cmd(c, "setBlur", ("blur",), _BLUR_PARSE_CACHE)
+        if not pr or not pr[0]:
+            continue
+        try:
+            et = float(ef.get("t"))
+        except (TypeError, ValueError):
+            continue
+        if et > t + 1e-6:
+            continue
+        out[pr[0]] = max(0.0, min(64.0, float(pr[1].get("blur", 0.0) or 0.0)))
+    return out
+
+
+def _tracks_draw_order(proj, t, aid, tracks, force_auto=False):
+    """按 setLayer 排好的绘制顺序（底→顶）。无 setLayer / 全为 0 时原样返回。
+
+    v2（2026-12-25）：支持 `setLayer:{"auto":1} -target=stage` 自动图层 ——
+    没被显式 z 指定的 FIG 槽位，z 取「该槽位此刻的画面视在大小」
+    （layout.scale × 当前运镜 scale，越大=离镜头越近=后画/压在上面）。
+    这样推进/推近某个人的镜头不用逐条手写 setLayer，谁被推到镜头前谁就在前。
+    注意：auto 只对「有活跃 fig 运镜」的帧起作用（没运镜时 z 取 layout 大小，
+    可能与原来列表序不同），不需要它的工程别写 auto 指令 = 逐像素不变。
+    """
+    zmap = _layer_z_at(proj, t, aid)
+    auto = ("__auto__" in zmap) or bool(force_auto)
+    if (not zmap and not auto) or not tracks:
+        return tracks
+    zmap = {k: v for k, v in zmap.items() if k != "__auto__"}
+    if auto:
+        # 只有「至少一条 FIG 轨此刻有运镜」才启用自动（否则完全走原顺序）
+        try:
+            auto = bool(camera_at(proj, t, aid))
+        except Exception:
+            auto = False
+    if not auto and not zmap:
+        return tracks
+    zs = [0.0] * len(tracks)
+    any_nz = False
+    acc = {}
+    for i, tr in enumerate(tracks):
+        if not isinstance(tr, dict) or tr.get("kind") != "video":
+            continue
+        if not str(tr.get("name") or "").startswith("FIG"):
+            continue
+        clip = _track_clip_at(tr, t)
+        if clip is None:
+            continue
+        slot = _fig_slot_of_track(tr, clip.get("layout"))
+        if slot in zmap:
+            z = float(zmap[slot] or 0.0)
+        elif auto:
+            try:
+                _lay, _, _ = V.layout_with_follow(tr, clip, t)
+                _sc = float((_lay.get("scale") or {}).get("x") or 1.0)
+            except Exception:
+                _sc = 1.0
+            try:
+                _cam = camera_at(proj, t, aid, slot=slot) or {}
+                _cs = float((_cam.get("scale") or {}).get("x") or 1.0)
+            except Exception:
+                _cs = 1.0
+            z = round(_sc * _cs, 4)
+        else:
+            z = 0.0
+        zs[i] = z
+        if abs(z) > 1e-9:
+            any_nz = True
+    if not any_nz:
+        return tracks
+    order = sorted(range(len(tracks)), key=lambda i: (zs[i], i))
+    return [tracks[i] for i in order]
+
+
+_AUTO_SCAN_CACHE = {}
+
+
+def _auto_cam_mode(proj, t, aid=None):
+    """t 时刻是否处于「相机自动图层/自动景深」模式（粘滞开关）。
+
+    开关由带 `"auto":1` 的 `setLayer` 或 `setFocus` 指令给出，
+    `"auto":0` 关闭；没提 auto 的普通 setFocus 不改变状态。
+    工程里一条带 auto 的都没有 -> 直接 False（零开销，老工程逐像素不变）。
+    """
+    try:
+        eff = proj.get("effects") or []
+    except Exception:
+        return False
+    sig = None
+    try:
+        sig = (id(proj), len(eff), round(float(t), 3),
+               id(eff[0]) if eff else 0)
+    except Exception:
+        sig = None
+    key = None
+    try:
+        key = (id(proj), len(eff), round(float(t), 3),
+               tuple(e.get("t") for e in eff[:2] if isinstance(e, dict)))
+    except Exception:
+        key = None
+    if key is not None:
+        hit = _AUTO_SCAN_CACHE.get(key)
+        if hit is not None and hit[0] is proj:
+            return hit[1]
+    if not any(isinstance(e, dict) and '"auto"' in str(e.get("cmd") or "")
+               for e in eff):
+        on = False
+    else:
+        on = False
+        for e in eff:
+            if not isinstance(e, dict):
+                continue
+            c = e.get("cmd")
+            if not isinstance(c, str) or '"auto"' not in c:
+                continue
+            try:
+                et = float(e.get("t"))
+            except (TypeError, ValueError):
+                continue
+            if et > t + 1e-6:
+                continue
+            try:
+                rest = c.split(":", 1)[1]
+                i = rest.find(" -")
+                js = rest[:i] if i >= 0 else rest.rstrip(";").strip()
+                d = json.loads(js)
+                if isinstance(d, dict) and "auto" in d:
+                    on = float(d.get("auto") or 0.0) >= 0.5
+            except Exception:
+                pass
+    if key is not None:
+        if len(_AUTO_SCAN_CACHE) > 16:
+            _AUTO_SCAN_CACHE.clear()
+        _AUTO_SCAN_CACHE[key] = (proj, on)
+    return on
+
+
+def _apparent_scales(proj, t, aid, tracks):
+    """各 FIG 槽位的「画面视在大小」= layout.scale.x × 该槽位当前运镜 scale.x。
+
+    2D 伪 3D 里谁被推得越大 = 离镜头越近：_tracks_draw_order 用它自动排
+    前后，自动景深用它算相对深度差（1 - s/Smax）。
+    """
+    out = {}
+    for tr in (tracks or []):
+        try:
+            if not isinstance(tr, dict) or tr.get("kind") != "video":
+                continue
+            if not str(tr.get("name") or "").startswith("FIG"):
+                continue
+            clip = _track_clip_at(tr, t)
+            if clip is None:
+                continue
+            slot = _fig_slot_of_track(tr, clip.get("layout"))
+            sc = 1.0
+            try:
+                _lay, _, _ = V.layout_with_follow(tr, clip, t)
+                sc = float((_lay.get("scale") or {}).get("x") or 1.0)
+            except Exception:
+                sc = 1.0
+            cs = 1.0
+            try:
+                _cam = camera_at(proj, t, aid, slot=slot) or {}
+                cs = float((_cam.get("scale") or {}).get("x") or 1.0)
+            except Exception:
+                cs = 1.0
+            out[slot] = max(1e-3, abs(sc * cs))
+        except Exception:
+            continue
+    return out
+
+
+def _auto_depth_blur(focus_state, depth, slot, app):
+    """相机自动景深：以「画面里最近（视在最大）的人」为焦点平面，
+    其余人按相对深度差 (1 - s/Smax) 得到离焦模糊 = aperture × gap × 12px。
+    """
+    try:
+        smax = max(app.values())
+        s = float(app.get(slot, smax))
+        gap = 1.0 - s / max(smax, 1e-6)
+        gap = max(0.0, min(0.9, gap))
+        return float(focus_state.get("aperture", 0.0)) * gap * 12.0
+    except Exception:
+        return 0.0
+
+
 def _bg_cam_of(proj, t, aid):
     """t 时刻作用于**背景**（bg-main）的运镜；没有则 None。
 
@@ -2408,7 +2715,27 @@ def layer_bounds(w, h, W, H, lay):
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def _affine_place_resized(base, w, h, lay, W, H, opaque=False):
+def _cover_needs_mirror(lay, w, h, W, H):
+    """背景层（cover）此刻是否需要「镜像续边」。
+
+    需要：有旋转（角部露出素材外）、或缩放<铺满基准（四边留空）、或
+    位移把素材外接框移出了画布（平移到头露边）。不需要时仍走原 bbox
+    裁剪路径（老工程逐像素不变，也省一次全画布 warp）。
+    """
+    try:
+        if not lay.get("cover"):
+            return False
+        rot = float(lay.get("rot") or 0.0)
+        sc = float(lay.get("scale") or 1.0)
+        if abs(rot) > 1e-9 or sc < 0.9999:
+            return True
+        x0, y0, x1, y1 = layer_bounds(w, h, W, H, lay)
+        return (x0 > 0.5 or y0 > 0.5 or x1 < W - 0.5 or y1 < H - 0.5)
+    except Exception:
+        return False
+
+
+def _affine_place_resized(base, w, h, lay, W, H, opaque=False, mirror=False):
     """把已 resize 到 `base` 的图层按 layout 以**亚像素精度**放到画布上。
 
     base 是 `cv2.resize(img, (nw, nh))` 的结果，nw/nh = round(w*s) /
@@ -2466,12 +2793,20 @@ def _affine_place_resized(base, w, h, lay, W, H, opaque=False):
     y1 = int(math.ceil(pts[:, 1].max()))
     x0, y0 = max(0, x0), max(0, y0)
     x1, y1 = min(W, x1), min(H, y1)
+    if mirror:
+        # 2026-12-25：镜像铺边 —— 背景层旋转/缩小时，画布上超出素材边界的
+        # 区域用边界镜像（REFLECT_101）续上，而不是被拉成条纹（REPLICATE）
+        # 或留黑。覆盖整张画布（x0..x1 直接取 0..W），因为旋转后的角部
+        # 缺口本来就在素材外接矩形之外。
+        x0, y0, x1, y1 = 0, 0, W, H
     if x1 <= x0 or y1 <= y0:
         return None
     bw, bh = x1 - x0, y1 - y0
     M = np.array([[A[0, 0], A[0, 1], t[0] - x0],
                   [A[1, 0], A[1, 1], t[1] - y0]], np.float32)
-    if opaque:
+    if mirror:
+        _bm, _bv = cv2.BORDER_REFLECT_101, None
+    elif opaque:
         _bm, _bv = cv2.BORDER_REPLICATE, None
     else:
         _bm, _bv = cv2.BORDER_CONSTANT, (0, 0, 0, 0)
@@ -2519,8 +2854,9 @@ def _paste_prep(img, lay, W, H):
     # ox = round(cx - nw/2) 就跟着在 960 / 959.5 / 960.5 之间来回摆。
     # 改走 `_affine_place_resized`（浮点缩放 + 亚像素平移 + 旋转）。
     _opaque_src = bool(img[..., 3].min() == 255)
+    _mir2 = _cover_needs_mirror(lay, w, h, W, H)
     _placed = _affine_place_resized(_merged, w, h, lay, W, H,
-                                    opaque=_opaque_src)
+                                    opaque=_opaque_src, mirror=_mir2)
     if _placed is None: return None
     _arr, dx0, dy0 = _placed
     sub_rgb = _arr[..., :3]
@@ -3835,8 +4171,9 @@ def paste_layer(canvas, img, lay):
         _rgba = np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)])
     else:
         _rgba = np.dstack([rgb, alpha])
+    _mir = _cover_needs_mirror(lay, w, h, W, H)
     _placed = _affine_place_resized(_rgba, w, h, lay, W, H,
-                                    opaque=(alpha is None))
+                                    opaque=(alpha is None), mirror=_mir)
     if _placed is None: return canvas
     _arr, dx0, dy0 = _placed
     _bh, _bw = _arr.shape[:2]
@@ -3924,7 +4261,11 @@ def _lip_seq_for(proj, clip, aid=None, track=None):
     for vc in voices:
         v_t = float(vc.get("t") or 0.0)
         offset = (start - v_t) + src_in
-        items.append((LS.envelope(vc.get("path"), ""), offset, gain))
+        # 2026-12-25（踩坑记录 1.7）：相对 voice.path 也要能读到音频
+        # （旧代码直接把相对路径交给 lip_sync.envelope -> isfile False ->
+        #  口型全无，和 mix_audio 同一类静默跳过）
+        items.append((LS.envelope(VM.resolve_asset_path(vc.get("path")), ""),
+                      offset, gain))
         sig.append((str(vc.get("id") or ""), round(offset, 3),
                     str(vc.get("path") or "")))
 
@@ -4114,6 +4455,16 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
     另：image 源的背景贴层加了静态缓存（`_paste_bg_layer`），同工程逐帧
     导出只算一次 resize+blend。"""
     H, W = int(proj["height"]), int(proj["width"])
+    # ★ 2026-12-25：景深模糊总开关（用户：「给景深模糊整个开关,不用一直开着模糊」）
+    #
+    # proj["dof_blur"]=False 时关掉**全部三类**景深模糊：
+    #   ① setFocus 聚焦离焦模糊（blur_for）
+    #   ② setBlur 槽位附加虚化（_fig_blur_at）
+    #   ③ 相机自动景深（_auto_depth_blur）
+    # 但**不动**景深视差（perspective_layout 近大远小）和运镜（_camera_lift）
+    # —— 开关只管「糊不糊」，不管「近大远小/镜头动不动」。
+    # 缺省 True：老工程不传字段 = 一切照旧，逐像素不变。
+    _dof_on = bool(proj.get("dof_blur", True))
     # v3.10.5：总计时探针。实测发现 wait_both+sub = 87ms 而 compose 总 169ms，
     # 中间 82ms 没有任何埋点覆盖 —— 必须先定位它，否则优化方向全凭猜。
     _t_all0 = time.perf_counter() if _PROF_ON else None
@@ -4163,7 +4514,11 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
         _cam_any0 = camera_at(proj, t, aid)
         # ★ 2026-12-17：本帧聚焦状态（工程里没有 setFocus 时为 None，零开销）
         _focus0 = _focus_state_at(proj, t, aid)
-        for tr in V._tracks_of(proj, aid):      # 列表序 = 底→顶（后加的在上）
+        _slot_blur0 = _fig_blur_at(proj, t, aid)   # setBlur：槽位附加虚化（无则 {}）
+        _auto0 = _auto_cam_mode(proj, t, aid)      # 相机自动图层/自动景深（粘滞开关）
+        _trs0 = V._tracks_of(proj, aid)
+        _app0 = _apparent_scales(proj, t, aid, _trs0) if _auto0 else None
+        for tr in _tracks_draw_order(proj, t, aid, _trs0, force_auto=_auto0):
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
             if clip is None: continue
@@ -4318,16 +4673,39 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
             #
             # `_focus0` 为 None（工程里没有 setFocus）时零开销；
             # 轨道没设 depth 时 blur_for 返回 0 —— 老工程逐像素不变。
-            if _focus0 is not None and _depth0 is not None:
+            _fb0 = 0.0
+            if _dof_on and _focus0 is not None and _depth0 is not None:
                 try:
                     import focus as _FOC
-                    _fb = _FOC.blur_for(_depth0, _focus0.get("focus", 0.0),
-                                        _focus0.get("aperture", 0.0))
-                    if _fb > 0.05:
-                        _lay0 = dict(_lay0)
-                        _lay0["focus_blur"] = _fb
+                    _fb0 = _FOC.blur_for(_depth0, _focus0.get("focus", 0.0),
+                                         _focus0.get("aperture", 0.0))
+                except Exception:
+                    _fb0 = 0.0
+            if _dof_on and _is_fig0 and _slot_blur0:
+                try:
+                    _eb0 = float(_slot_blur0.get(
+                        _fig_slot_of_track(tr, clip.get("layout")), 0.0) or 0.0)
+                    if _eb0 > 0.05:
+                        _fb0 = math.hypot(_fb0, _eb0)
                 except Exception:
                     pass
+            if _dof_on and _auto0 and _is_fig0 and _focus0 is not None and _app0:
+                # 相机自动景深：焦点落到最近的人，其余按相对视在大小离焦
+                try:
+                    _focA = float(_focus0.get("focus", 0.0))
+                    _wA = max(0.0, min(1.0, (_focA - 0.30) / 0.45))
+                    _wA = _wA * _wA * (3.0 - 2.0 * _wA)
+                    if _wA > 0.0:
+                        _fbA = _auto_depth_blur(
+                            _focus0, _depth0,
+                            _fig_slot_of_track(tr, clip.get("layout")),
+                            _app0)
+                        _fb0 = (1.0 - _wA) * _fb0 + _wA * _fbA
+                except Exception:
+                    pass
+            if _fb0 > 0.05:
+                _lay0 = dict(_lay0)
+                _lay0["focus_blur"] = _fb0
             paste_layer(canvas, img, _lay0)
     else:
         # ---- v3.5.6 分层合成（滤镜按 target 作用层）----
@@ -4352,7 +4730,11 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
         _cam_bg2 = _bg_cam_of(proj, t, aid)
         # ★ 聚焦状态（与无滤镜路径同一口径，两条路径必须一致）
         _focus2 = _focus_state_at(proj, t, aid)
-        for tr in V._tracks_of(proj, aid):
+        _slot_blur2 = _fig_blur_at(proj, t, aid)   # setBlur：槽位附加虚化（无则 {}）
+        _auto2 = _auto_cam_mode(proj, t, aid)
+        _trs2 = V._tracks_of(proj, aid)
+        _app2 = _apparent_scales(proj, t, aid, _trs2) if _auto2 else None
+        for tr in _tracks_draw_order(proj, t, aid, _trs2, force_auto=_auto2):
             if tr.get("kind") != "video" or tr.get("hidden"): continue
             clip = _track_clip_at(tr, t)
             if clip is None: continue
@@ -4383,17 +4765,39 @@ def compose_frame(proj, t, src_get, canvas=None, aid=None, subtitle=True):
                 # 两条路径必须一致，否则「预览有/导出没有」这类问题会重演。
                 lay = _camera_lift(_cam_bg2, lay, W, H, depth=_depth2)
             # ★ 镜头聚焦：本层离焦时记下模糊半径，交给 _paste_prep
-            if _focus2 is not None and _depth2 is not None:
+            _fb2 = 0.0
+            if _dof_on and _focus2 is not None and _depth2 is not None:
                 try:
                     import focus as _FOC3
                     _fb2 = _FOC3.blur_for(_depth2,
                                           _focus2.get("focus", 0.0),
                                           _focus2.get("aperture", 0.0))
-                    if _fb2 > 0.05:
-                        lay = dict(lay)
-                        lay["focus_blur"] = _fb2
+                except Exception:
+                    _fb2 = 0.0
+            if _dof_on and is_fig and _slot_blur2:
+                try:
+                    _eb2 = float(_slot_blur2.get(
+                        _fig_slot_of_track(tr, clip.get("layout")), 0.0) or 0.0)
+                    if _eb2 > 0.05:
+                        _fb2 = math.hypot(_fb2, _eb2)
                 except Exception:
                     pass
+            if _dof_on and _auto2 and is_fig and _focus2 is not None and _app2:
+                try:
+                    _focB = float(_focus2.get("focus", 0.0))
+                    _wB = max(0.0, min(1.0, (_focB - 0.30) / 0.45))
+                    _wB = _wB * _wB * (3.0 - 2.0 * _wB)
+                    if _wB > 0.0:
+                        _fbB = _auto_depth_blur(
+                            _focus2, _depth2,
+                            _fig_slot_of_track(tr, clip.get("layout")),
+                            _app2)
+                        _fb2 = (1.0 - _wB) * _fb2 + _wB * _fbB
+                except Exception:
+                    pass
+            if _fb2 > 0.05:
+                lay = dict(lay)
+                lay["focus_blur"] = _fb2
             try:
                 # v3.8.2：**整段持取帧锁**（见 _FRAME_STATE_LOCK 的说明）。
                 # 分层路径与无滤镜路径是同一套取帧语义，竞态也一模一样。
@@ -5743,8 +6147,16 @@ def proj_uses_pan(proj, aid=None):
     return False
 
 
-def mix_audio(proj, sr=44100, aid=None, channels=1, time_range=None):
+def mix_audio(proj, sr=44100, aid=None, channels=1, time_range=None,
+              proj_dir=None):
     """整工程混音 -> int16 ndarray（时长=project_duration）。无音频返回 None。
+
+    2026-12-25（踩坑记录 1.7）：新增 `proj_dir`。
+    dialogue[].voice.path 允许写相对路径（真实工程里出现过
+    `vocal/a1_010_素世.wav`，旧代码 `os.path.isfile(vpath)` 直接判 False
+    并**静默跳过** -> 99 句配音全部没进成片、只剩 BGM）。
+    现在相对路径按 `proj_dir`（缺省取 video_model 的工程目录上下文）解析，
+    解析后仍不存在则记进 `voice_mix_errors()`（不再静默）。
 
     v3.11.2：`channels` 参数。
       · 1（默认）-> 一维 int16 单声道，**逐样本与旧版一致**（零回归）
@@ -6031,8 +6443,12 @@ def mix_audio(proj, sr=44100, aid=None, channels=1, time_range=None):
     _voice_mix_errors = []
     for vc in _vcs:
         try:
-            vpath = str(vc.get("path") or "")
+            _vraw = str(vc.get("path") or "")
+            vpath = V.resolve_asset_path(_vraw, proj_dir) if _vraw else ""
             if not vpath or not os.path.isfile(vpath):
+                if _vraw:
+                    _voice_mix_errors.append((
+                        _vraw, "配音文件不存在：%s" % (vpath or _vraw)))
                 continue
             vt = float(vc.get("t") or 0.0)
             vd = float(vc.get("dur") or 0.0)
@@ -6050,6 +6466,20 @@ def mix_audio(proj, sr=44100, aid=None, channels=1, time_range=None):
                 idx = np.clip(idx, 0, len(samples) - 1)
                 samples = samples[idx]
             at = int(round(max(0.0, vt) * sr))
+            # ★ 2026-12-31：区间导出（time_range）时配音也要**整体前移**到
+            #   区间起点。上面轨道 clip 分支（约 6305 行）有这个处理，
+            #   dialogue[].voice 分支漏了。
+            #
+            # 后果（13话独奏段实测）：导 [141.57, 393.70) 区间时，
+            #   t=141.06 的独奏人声被写进段内 141.06s 处 ——
+            #   段前 141 秒只剩伴奏（电平正好等于伴奏单轨），
+            #   且人声相对画面偏晚 0.5s、尾巴被截。
+            if _seg is not None:
+                at -= int(round(_seg[0] * sr))
+            if at < 0:
+                # 配音在区间之前已开始：丢掉已播部分（与轨道分支口径一致）
+                samples = samples[min(-at, len(samples)):]
+                at = 0
             if at >= total:
                 continue
             # 时长以 voice.dur（合成后实测）为准；文件比它短就按文件长度
@@ -6117,7 +6547,8 @@ def write_wav(path, samples, sr=44100):
 
 
 # ---------------- 仅音轨导出 / SRT 字幕导出（v3.6.2） ----------------
-def export_audio_only(proj, path, sr=44100, fmt=None, aid=None):
+def export_audio_only(proj, path, sr=44100, fmt=None, aid=None,
+                      proj_dir=None):
     """只导出整工程混音，不做任何视频合成。
 
     复用 mix_audio()（已按 clip 语义切片、修过 BGM 串音），所以产物与
@@ -6131,7 +6562,8 @@ def export_audio_only(proj, path, sr=44100, fmt=None, aid=None):
     """
     # v3.11.2：工程里用了声道 -> 立体声混音；否则保持单声道（零回归）
     _ch = 2 if proj_uses_pan(proj, aid) else 1
-    samples = mix_audio(proj, sr=sr, aid=aid, channels=_ch)
+    samples = mix_audio(proj, sr=sr, aid=aid, channels=_ch,
+                        proj_dir=proj_dir)
     if samples is None or not len(samples): return False, "工程里没有可用的音频轨（或全部静音）", path
     ext = os.path.splitext(str(path))[1].lower()
     want = (fmt or ext.lstrip(".") or "wav").lower()
@@ -6314,10 +6746,13 @@ try:
         def __init__(self, proj, out_path, preview_scale=1.0, fps=None,
                      quality=None, workers=None, l2d_animate=None, parent=None,
                      codec=None, aid=None, segment_sec=None,
-                     time_range=None, with_audio=True, burn_subtitle=True):
+                     time_range=None, with_audio=True, burn_subtitle=True,
+                     proj_dir=None):
             super().__init__(parent)
             self.proj = proj
             self.path = out_path
+            # 2026-12-25（踩坑记录 1.7）：工程目录 —— 相对 voice.path 解析用
+            self.proj_dir = str(proj_dir or "") or None
             # v3.8.3 分段导出：>0 时按 N 秒一段切片写到
             # <out_dir>/_segments/，再合并。None/0 = 老行为（单文件直出）。
             # 为什么加这个：剧本创作会话实测——17:55 的片子导 100 分钟，
@@ -6942,7 +7377,8 @@ try:
                         _ach = 2 if proj_uses_pan(self.proj, self.aid) else 1
                         _audio = (mix_audio(self.proj, 44100, self.aid,
                                             channels=_ach,
-                                            time_range=self.time_range)
+                                            time_range=self.time_range,
+                                            proj_dir=self.proj_dir)
                                   if self.with_audio else None)
                         _wavp = None
                         if _audio is not None and np.any(_audio):
@@ -7005,7 +7441,8 @@ try:
                 # + 音频 16 分钟 -> ffmpeg `-shortest` 选错流 -> 合流失败、
                 # 输出无声视频）。
                 audio = (mix_audio(self.proj, 44100, self.aid,
-                                   time_range=self.time_range)
+                                   time_range=self.time_range,
+                                   proj_dir=getattr(self, "proj_dir", None))
                          if self.with_audio else None)
                 if audio is None or not np.any(audio):
                     self._emit_done(True, self.path)

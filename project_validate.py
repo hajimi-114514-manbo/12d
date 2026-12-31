@@ -480,7 +480,7 @@ def check_visual(V, proj, aid, bag, dur, wb=None, samples=8):
 #  ⑤ 音频
 # ══════════════════════════════════════════════════════════════════
 
-def check_audio(V, proj, aid, bag, dur):
+def check_audio(V, proj, aid, bag, dur, proj_dir=None):
     """无配音台词 / 削波 / 静音 / 超出时长 / 混音失败。"""
     dlg = [d for d in (proj.get("dialogue") or []) if isinstance(d, dict)]
     bag.mark("音频", max(1, len(dlg)))
@@ -491,7 +491,9 @@ def check_audio(V, proj, aid, bag, dur):
             unvoiced.append(i)
             continue
         p = str(vc.get("path") or "")
-        if not os.path.isfile(p):
+        # 2026-12-25（踩坑记录 1.7）：相对 voice.path 需按工程目录解析
+        p_abs = V.resolve_asset_path(p, proj_dir)
+        if not os.path.isfile(p_abs):
             bag.add("音频", "VOICE_FILE_MISSING", ERR,
                     "dialogue[%d]" % i,
                     "配音文件不存在: %s" % os.path.basename(p),
@@ -659,7 +661,8 @@ def validate(wb, proj, aid=None, cats=None, samples=8, render=True,
                          wb=wb if render else None, samples=samples)
     if "音频" in want:
         with contextlib.suppress(Exception):
-            check_audio(V, proj, aid, bag, dur)
+            check_audio(V, proj, aid, bag, dur,
+                        proj_dir=getattr(wb, "proj_dir", None))
     if "导出" in want:
         with contextlib.suppress(Exception):
             check_export(V, proj, aid, bag, dur, out_dir=out_dir)

@@ -30,7 +30,9 @@ def main():
     app.processEvents()
     wb = VW.VideoWorkbench(host)
     app.processEvents()
-    if not wb.load_dir(r"D:\work\puppet\muppet_studio\projects\8话"):
+    _proj8 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "projects", "8话")
+    if not wb.load_dir(_proj8):
         print("加载失败")
         return 1
     app.processEvents()

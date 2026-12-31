@@ -972,6 +972,15 @@ class Expression {
       if (x >= 1.0) {
         this.fading = false;
         this._snap = null;
+        // ★ 2026-12-25：遗留项（calc:"neutral"）淡回中性后必须把控制权
+        //   交还动作曲线。否则切到空表情（default）后这些参数会被永久
+        //   锁成中性值，覆盖后续动作自带的面部参数（实测 serious01 ->
+        //   default 后 surprised01 的 MOUTH_FORM_01=-0.33 被锁成 0）。
+        for (const id of Object.keys(this._targets)) {
+          if (this._targets[id] && this._targets[id].calc === 'neutral') {
+            delete this._targets[id];
+          }
+        }
       }
     }
     for (const p of Object.values(this._targets)) {

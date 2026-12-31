@@ -17,6 +17,7 @@
 """
 import json
 import os
+import sys
 import queue
 import re
 import threading
@@ -432,6 +433,9 @@ def _cmd_project_load(wb, args):
                 _c.clear()
         wb.proj = proj
         wb.proj_dir = d
+        with contextlib.suppress(Exception):
+            # 2026-12-25（踩坑记录 1.7）：相对 voice.path 的解析基准
+            V.set_proj_context(d)
         wb._loading = True
         try:
             wb._apply_project(None)
@@ -3395,6 +3399,26 @@ def _cmd_project_repair_apply(wb, args):
                 ET.rollback(wb, operation_id=txn)
         res["operation_id"] = txn
 
+    # v4.0.1（踩坑记录 1.2）：修复结果**默认落盘**。
+    # 旧实现只改内存 —— validate 看着 warnings 少了，重启 Studio 全回来；
+    # 回包里也没提示要自己补 project.save。现在默认保存（args.save=false
+    # 可关闭），并把保存结果写进回包。
+    if changed > 0:
+        _do_save = args.get("save")
+        _do_save = True if _do_save is None else bool(_do_save)
+        _saved = False
+        if _do_save:
+            try:
+                _saved = bool(wb.save_project(force=True))
+                _smsg = "已保存到磁盘" if _saved else "保存失败（save_project 返回 False）"
+            except Exception as _se:
+                _smsg = "保存异常：%r" % (_se,)
+        else:
+            _smsg = "未保存（save=false；改动仅在内存，需 project.save 才落盘）"
+        res["saved"] = _saved
+        res["save_note"] = _smsg
+        if not _saved:
+            res["summary"] = (str(res.get("summary") or "") + "；" + _smsg).strip("；")
     return True, res.get("summary") or "修复完成", res
 
 
@@ -4306,7 +4330,10 @@ def _cmd_project_summary(wb, args):
             src = c.get("source") or {}
             p = str(src.get("path") or "")
             if p and not p.startswith("color:"):
-                if not (os.path.isfile(p) or os.path.isdir(p)):
+                # 2026-12-25（踩坑记录 1.7）：相对路径按工程目录解析
+                p_abs = V.resolve_asset_path(
+                    p, getattr(wb, "proj_dir", None))
+                if not (os.path.isfile(p_abs) or os.path.isdir(p_abs)):
                     missing_src.append(p)
             if isinstance(c.get("filter"), dict) and c["filter"]:
                 n_filt += 1
@@ -4478,10 +4505,13 @@ def _cmd_dialogue_inspect(wb, args):
         }
         if has_voice:
             vpath = str(d["voice"].get("path"))
+            # 2026-12-25（踩坑记录 1.7）：相对 voice.path 也要按工程目录判存在
+            vpath_abs = V.resolve_asset_path(
+                vpath, getattr(wb, "proj_dir", None))
             item["voice"] = {
                 "file": os.path.basename(vpath.rstrip("\\/")),
                 "dur": round(float(d["voice"].get("dur") or 0.0), 3),
-                "exists": os.path.isfile(vpath),
+                "exists": os.path.isfile(vpath_abs),
             }
             # 口型：谁绑了这个 voice
             vid = str((vc or {}).get("id") or "")
@@ -7235,6 +7265,46 @@ def _cmd_export_run(wb, args):
                     return False, "scale 必须是数字（0.1~1.0）", None
                 if not (0.1 <= _scale_v <= 1.0):
                     return False, "scale 只支持 0.1~1.0（1.0 = 跟工程分辨率）", None
+            # v4.0.1（踩坑记录 2.4）：`export.run` 也认 width/height（与
+            # export.parallel 参数集对齐）。旧版这里没有这两个键：
+            # 传了要么静默按 scale=1.0 导全尺寸、要么（更老版本 `**args`
+            # 直传）整个进程退出。现在按工程宽高等比换算成 scale，
+            # 非等比/越界明确报错而不是静默。
+            _wh_w = args.get("width")
+            _wh_h = args.get("height")
+            if _wh_w is not None or _wh_h is not None:
+                try:
+                    _prj_w = float((getattr(wb, "proj", None) or {}).get("width") or 1920)
+                    _prj_h = float((getattr(wb, "proj", None) or {}).get("height") or 1080)
+                    if _wh_w is not None and _wh_h is not None:
+                        _ow, _oh = float(_wh_w), float(_wh_h)
+                    elif _wh_w is not None:
+                        _ow = float(_wh_w)
+                        _oh = _prj_h * (_ow / _prj_w)
+                    else:
+                        _oh = float(_wh_h)
+                        _ow = _prj_w * (_oh / _prj_h)
+                    if _ow <= 0 or _oh <= 0:
+                        return False, "width/height 必须为正数", None
+                    _sx, _sy = _ow / _prj_w, _oh / _prj_h
+                    if abs(_sx - _sy) > max(0.005, 0.01 * max(_sx, _sy)):
+                        return False, ("export.run 只支持等比缩放（要 %gx%g，"
+                                       "推出的宽高比与工程 %gx%g 不一致）。"
+                                       "非等比输出请改用 export.parallel"
+                                       "（它支持独立的 width/height）"
+                                       % (_ow, _oh, _prj_w, _prj_h)), None
+                    if _scale_raw is not None and abs(float(_scale_v) - _sx) > 0.01:
+                        return False, ("width/height 推出的缩放 %.4f 与显式 "
+                                       "scale %.4f 冲突，只传一种即可"
+                                       % (_sx, _scale_v)), None
+                    _scale_v = round(_sx, 4)
+                    if not (0.1 <= _scale_v <= 1.0):
+                        return False, ("export.run 的缩放只支持 0.1~1.0"
+                                       "（width/height 推出 %.4f）；"
+                                       "要放大输出请用 export.parallel"
+                                       % _scale_v), None
+                except (TypeError, ValueError):
+                    return False, "width/height 必须是数字", None
             # ★ P2：登记到 job_registry，让 job.list / job.logs 能看到
             #
             # 单进程导出的真实进度在 `video_export.export_progress()` 的快照里
@@ -7343,10 +7413,36 @@ def _cmd_export_stop(wb, args):
     没有可停止的异步任务。
     """
     worker = getattr(wb, "_export_worker", None)
-    if worker is None:
-        return True, "当前没有正在进行的视频导出", {"stopped": False,
-                                                    "reason": "no_worker"}
-    if not worker.isRunning():
+    _running = worker is not None and worker.isRunning()
+    if not _running:
+        # v4.0.1（踩坑记录 2.7）：并行导出（export.parallel / 多进程）没有
+        # wb._export_worker —— 走 export_parallel 的取消登记（主循环轮询
+        # cancel 事件后杀子进程退出，不再「杀掉立刻补位」）。
+        with contextlib.suppress(Exception):
+            import export_parallel as _EP
+            if _EP.active_paths():
+                _want = float(args.get("timeout") or 5.0)
+                _want = max(0.0, min(60.0, _want))
+                _hit = _EP.cancel_active(args.get("path") or None)
+                if _hit:
+                    if not args.get("wait"):
+                        return True, "已请求停止并行导出（%s）" % "、".join(_hit), {
+                            "stopped": True, "requested": True,
+                            "parallel": True, "paths": _hit}
+                    _t0p = time.monotonic()
+                    while _EP.active_paths() and (time.monotonic() - _t0p) < _want:
+                        time.sleep(0.1)
+                    if _EP.active_paths():
+                        return True, ("已请求停止，但 %.0f 秒内并行导出仍未退出"
+                                      % _want), {
+                            "stopped": False, "requested": True,
+                            "parallel": True, "paths": _hit,
+                            "remaining": _EP.active_paths(), "reason": "timeout"}
+                    return True, "已停止并行导出（%s）" % "、".join(_hit), {
+                        "stopped": True, "parallel": True, "paths": _hit}
+        if worker is None:
+            return True, "当前没有正在进行的视频导出", {"stopped": False,
+                                                        "reason": "no_worker"}
         return True, "视频导出已结束，没有正在运行的导出", {"stopped": False,
                                                             "reason": "not_running"}
     path = str(getattr(worker, "path", "") or "")
@@ -7659,7 +7755,13 @@ def _cmd_export_resume(wb, args):
         try:
             _cur_sig = _SEG.proj_hash(getattr(wb, "proj", None) or {},
                                       getattr(wb, "_cur_aid", None))
-            _ok_sig, _why = mf.check_project(_cur_sig)
+            # v4.0.1（踩坑记录 2.6）：续传检验传**manifest 自己的**
+            # range_sig / render_sig —— resume 的本义是「按记录里的区间和
+            # 配置续传」，传空区间会被判成「本次全片」而拒绝区间导出的段
+            # （旧段数据完全有效却被拒，提示还叫人重导）。
+            _meta_r = str(meta.get("range_sig") or "")
+            _meta_rs = str(meta.get("render_sig") or "")
+            _ok_sig, _why = mf.check_project(_cur_sig, _meta_r, _meta_rs)
             if not _ok_sig:
                 return False, (
                     "%s\n\n请用 export.run 重新导出（会自动清掉旧段）。"
@@ -7694,20 +7796,45 @@ def _cmd_export_resume(wb, args):
         # manifest 没记就按 dir 推一个
         out_path = _os.path.join(d or _os.path.dirname(segdir), "resume.mp4")
 
+    # v4.0.1（踩坑记录 2.6）：按 manifest 记录的 range_sig（"起帧:+帧数"）
+    # 还原导出区间 —— 区间导出中断后 resume 也能直接续，不用手动填
+    # from_sec/to_sec；全片 manifest（range_sig 空）则 time_range=None。
+    _tr_resume = None
+    _rng_txt = ""
+    _m_rng = str(meta.get("range_sig") or "")
+    if _m_rng and ":" in _m_rng:
+        try:
+            _a0, _b0 = _m_rng.split(":", 1)
+            _f0r, _nr = int(_a0), int(str(_b0).lstrip("+"))
+            _fpsr = float(meta.get("fps") or 0) or 30.0
+            if _nr > 0 and _f0r >= 0:
+                _tr_resume = (_f0r / _fpsr, (_f0r + _nr) / _fpsr)
+                _rng_txt = "（区间 %.2f~%.2fs）" % _tr_resume
+        except (TypeError, ValueError):
+            _tr_resume = None
+
     anim = args.get("animate")
     if anim is None:
         anim = True
     try:
-        wb._start_export(out_path, 1.0, args.get("fps"), args.get("workers"),
-                         bool(anim), segment_sec=seg_sec)
+        try:
+            wb._start_export(out_path, 1.0, args.get("fps"),
+                             args.get("workers"), bool(anim),
+                             segment_sec=seg_sec, time_range=_tr_resume)
+        except TypeError:
+            # 老签名没有 time_range（防御）
+            wb._start_export(out_path, 1.0, args.get("fps"),
+                             args.get("workers"), bool(anim),
+                             segment_sec=seg_sec)
     except Exception as e:
         return False, "续传启动失败：%s" % e, None
 
-    return True, ("继续导出：跳过已完成的 %d 段，还要导 %d 段（共 %d 段）"
-                  % (done_n, len(pend), total_n)), {
+    return True, ("继续导出%s：跳过已完成的 %d 段，还要导 %d 段（共 %d 段）"
+                  % (_rng_txt, done_n, len(pend), total_n)), {
         "async": True, "path": out_path,
         "skipped": done_n, "pending": len(pend), "total": total_n,
         "segment_sec": seg_sec, "manifest": mp,
+        "time_range": list(_tr_resume) if _tr_resume else None,
         "next_parts": [i for i, _s, _c in pend[:5]]}
 
 
@@ -7995,7 +8122,8 @@ def _cmd_export_parallel(wb, args):
                 proj_path=proj_snapshot, aid=aid, animate=bool(anim),
                 workers=workers, scale=scale, parallel=_parallel_eff,
                 timeout_per_part=7200, on_progress=_on_prog,
-                time_range=_tr)     # v3.10.2：只导指定秒数区间
+                time_range=_tr,     # v3.10.2：只导指定秒数区间
+                proj_dir=getattr(wb, "proj_dir", None))
             box["done"] = (ok, msg, info)
             _JR.finish(_jid, bool(ok), str(msg))
             _JR.log(_jid, "结束：%s" % ("成功" if ok else "失败"),
@@ -8108,6 +8236,72 @@ def _cmd_project_save(wb, args):
     }
 
 
+def _cmd_project_dof_blur(wb, args):
+    """project.dof_blur {on?}：景深模糊**总开关**。
+
+    ★ 2026-12-25（用户：「给景深模糊整个开关,不用一直开着模糊」）：
+
+    - 不带 on（或缺省）→ 只查询当前状态，不改工程。
+    - on=true  → 开启：移除 proj["dof_blur"] 字段（JSON 回到老工程形态）。
+    - on=false → 关闭：proj["dof_blur"]=False，合成时**全部三类**景深
+      模糊短路——① setFocus 聚焦离焦、② setBlur 槽位虚化、③ 相机自动
+      景深；但景深视差（近大远小）与运镜不受影响。
+    - 只改内存工程；要落盘请接着 project.save。
+    - 缺省 True：没写字段的老工程一切照旧。
+    """
+    proj = getattr(wb, "proj", None)
+    if proj is None:
+        return False, "当前没有打开的工程", None
+    if "on" in args:
+        try:
+            if bool(args.get("on")):
+                proj.pop("dof_blur", None)
+            else:
+                proj["dof_blur"] = False
+            # 触发预览重绘（脏标记），让开关立即在预览里可见
+            for m in ("mark_dirty", "invalidate", "update", "repaint"):
+                f = getattr(wb, m, None)
+                if callable(f):
+                    try:
+                        f()
+                        break
+                    except Exception:
+                        continue
+        except Exception as e:
+            return False, "切换景深模糊开关失败: %s" % e, None
+    on = bool(proj.get("dof_blur", True))
+    return True, "景深模糊已%s" % ("开启" if on else "关闭"), {
+        "dof_blur": on,
+        "hint": ("" if on else "导出前如需恢复模糊，project.dof_blur {\"on\":true}"),
+    }
+
+
+def _cmd_preview_frame_errors(wb, args):
+    """preview.frame_errors：读**取帧失败**累计表（只读诊断）。
+
+    compose_frame 每轨取帧失败会被 try/except 吞掉继续合成（导出/预览
+    不中断），明细记录在 video_export._FRAME_ERRS 里。这条命令把它读
+    出来给 Agent 看 —— 「某条立绘轨突然不渲染」这类问题的第一手证据。
+
+    返回 rows: [{n, clip, kind, path, err, where}]，
+    按次数降序。n=0 不存在（只在有失败时有行）。
+    """
+    try:
+        import video_export as VE
+        rows = VE.frame_errors()
+    except Exception as e:
+        return False, "读取取帧失败表出错: %s" % e, None
+    limit = args.get("limit")
+    try:
+        limit = int(limit) if limit else 50
+    except Exception:
+        limit = 50
+    return True, ("%d 条取帧失败记录" % len(rows)) if rows else "无取帧失败", {
+        "rows": rows[:max(1, limit)],
+        "total": len(rows),
+    }
+
+
 def _cmd_history(wb, args):
     """撤销/重做。args: action=undo|redo。"""
     a = str(args.get("action") or "undo")
@@ -8202,6 +8396,7 @@ _HANDLERS = {
     "preview.contact_sheet": _cmd_preview_contact_sheet,
 
     "preview.frame": _cmd_preview_frame,
+    "preview.frame_errors": _cmd_preview_frame_errors,
     "preview.compare": _cmd_preview_compare,
     "preview.range": _cmd_preview_range,
     # v3.11.14：编辑事务与计划（阶段 4）
@@ -8277,6 +8472,7 @@ _HANDLERS = {
     # v3.8.3：时间轴与背景切换一致性检查（纯只读）
     "project.audit_timeline": _cmd_project_audit_timeline,
     "project.save": _cmd_project_save,
+    "project.dof_blur": _cmd_project_dof_blur,
     # ---- v3.8.3 全权掌控：重启与选工程 ----
     "app.open_project": _cmd_app_open_project,
     "app.restart": _cmd_app_restart,

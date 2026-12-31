@@ -20,7 +20,7 @@ const { StateController } = require('./state_controller.js');
 const { Animator } = require('./animator.js');
 
 // ★ v3.11.1：live2d.min.js 路径**不再硬编码**（原先写死开发机绝对路径
-//    `D:\work\puppet\webgal_games\asset_library\lib\live2d.min.js`，
+//    `D:\work\muppet\webgal_games\asset_library\lib\live2d.min.js`，
 //    换台机器就直接 ENOENT，node 后端整个不可用）。
 //
 // 解析顺序（高 -> 低），与 Python 侧 _find_sdk() 一致：

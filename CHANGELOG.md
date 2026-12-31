@@ -7,6 +7,187 @@
 
 ---
 
+## v4.0.2（2027-01-01）：景深模糊总开关 + setLayer/setBlur 演出指令 + 自动图层/自动景深 + S2 立希不渲染真根因 + 踩坑修复包
+
+> 本版**合并原「v4.0.1 工作区补充」与「v4.0.2 未发版」两组条目**（均为 2026-12-25 工作区改动），
+> 并补入同期已进工作区、但此前未写入 CHANGELOG 的改动：`setLayer` / `setBlur` 演出指令、
+> 自动图层 / 相机自动景深、背景层镜像续边、Node 表情「遗留项 neutral」淡回交还、
+> 区间导出配音前移（2026-12-31）。整包安装（`patches` 为空）；
+> `VERSION` 由 4.0.0 → 4.0.2，跨过未单独发版的 4.0.1。
+
+### `project.dof_blur` 景深模糊总开关
+
+- 用户需求：「给景深模糊整个开关,不用一直开着模糊」。
+- `video_export.compose_frame` 开头读 `proj["dof_blur"]`（缺省 True，
+  老工程无字段 = 一切照旧）；为 False 时两条合成路径（无滤镜逐轨叠加 /
+  分层）同时短路**三类**模糊：setFocus 聚焦离焦（blur_for）、setBlur
+  槽位附加虚化（_fig_blur_at）、相机自动景深（_auto_depth_blur）。
+- **不动**景深视差（perspective_layout 近大远小）与运镜（_camera_lift）——
+  开关只管「糊不糊」，不管「近大远小/镜头动不动」。
+- 桥接命令 `project.dof_blur {on}`：不给 on 只查询；on=false 写
+  `proj["dof_blur"]=False`，on=true 移除字段（JSON 回老工程形态）。
+  只改内存，落盘走 `project.save`。
+
+### `setLayer` / `setBlur` 演出指令（2026-12-25，第十话高潮特写）
+
+两条与 setFocus / setTempAnimation 同族、写进 `proj["effects"]` 的指令，
+预览 / 导出共用 `compose_frame` 同一条语义（两条合成路径同时接入）：
+
+- `setLayer:{"z":1} -target=fig-left` —— **图层前后**：数值大的后画（盖在上面）。
+  只对 `FIG-*` 轨生效，缺省 z=0（= 原来的列表序：后建的轨在上）；同 target
+  后一条覆盖前一条。用于「特写时把被特写的人提到最前」——不改轨道顺序、不拆 clip。
+- `setBlur:{"blur":9.0} -target=fig-right` —— **槽位附加虚化**：给某个立绘槽位
+  叠加额外的离焦虚化（像素半径，0=关闭）。与 setFocus 的镜头景深**叠加**
+  （合成半径 = `hypot(景深模糊, 附加虚化)`），只作用于该槽位、不动 camera
+  scale/position（不引入 depth 的视差副作用）。用于「聚焦到特写对象、让同框的
+  另一人退成虚化背景」。
+- **自动图层** `setLayer:{"auto":1} -target=stage`：没被显式 z 指定的 FIG 槽位，
+  z 取「该槽位此刻的画面视在大小」= `layout.scale.x × 当前运镜 scale.x`
+  （越大 = 离镜头越近 = 后画/压在上面）。只在「至少一条 FIG 轨此刻有运镜」的帧生效；
+  推进/推近某个人的镜头不用逐条手写 setLayer。
+- **相机自动景深** `setFocus:{...,"auto":1}`：`_auto_cam_mode` 粘滞开关
+  （`"auto":0` 关闭；没提 auto 的普通 setFocus 不改变状态）。焦点落到画面里最近的
+  人（视在最大），其余按相对深度差 `1 - s/Smax` 得到离焦模糊
+  `aperture × gap × 12px`；`focus` 在 0.30~0.75 之间与固定焦点按平滑权重混合。
+- 实现：`video_export._parse_simple_target_cmd` / `_layer_z_at` / `_fig_blur_at` /
+  `_tracks_draw_order` / `_auto_cam_mode` / `_apparent_scales` / `_auto_depth_blur`。
+  两条指令都没配置时零开销（先粗筛 `"setLayer"` / `"setBlur"` 子串即返回），
+  老工程逐像素不变。
+- **`video_model._sanitize_effects` 白名单补 `setLayer` / `setBlur`**（同 setFocus
+  的坑）：不在白名单里的指令一经过 sanitize（load_dir / 重启）就被整条丢掉；
+  实测 89 条里 6 条 setLayer + 10 条 setBlur 被删、只剩 73 条，预览/导出看不到
+  图层与聚焦。补白名单后 save/load 往返保留。
+
+### 背景层镜像续边（`_cover_needs_mirror`）
+
+- 背景 cover 层在**有旋转**（角部露出素材外）、**缩放 < 铺满基准**（四边留空）、
+  或**位移把素材外接框移出画布**（平移到头露边）时，角部/边缘会露出素材外空白。
+  现在 `paste_layer` 先判 `_cover_needs_mirror`，需要时 `_affine_place_resized(...,
+  mirror=True)` 走镜像续边。
+- 不需要时仍走原 bbox 裁剪路径（老工程逐像素不变，也省一次全画布 warp）。
+
+### `preview.frame_errors` 取帧失败诊断命令
+
+- `compose_frame` 每轨取帧失败被 try/except 吞掉继续合成的明细
+  （`video_export._FRAME_ERRS`），此前 GUI 进程里**没有任何命令能读**。
+- 新增只读命令 `preview.frame_errors`（limit 可选），返回
+  `{n, clip, kind, path, err, where}` 按次数降序；
+  `where` 标明 `compose/plain` / `compose/layered`。进程内累计、重启清零。
+- 用途：「某条立绘轨突然不渲染」类问题的第一手证据。
+
+### ★ `_sanitize_clip` 丢 `follow_prev` —— 「S2 立希不渲染」真根因（同日修复）
+
+- **现象**：11话 S2（121.3–504.1s）FIG-taki 轨完全不渲染，static/animated
+  两种预览路径都复现，但 `frame_errors=0`（无异常）；离线用同一份
+  `video_project.json` 直接跑 `compose_frame` 却完全正常。
+- **根因链**：`video_model._sanitize_clip` 的 out 白名单里**没有
+  FOLLOW_KEY（follow_prev）**——磁盘写好的 `follow_prev: false` 一经过
+  `sanitize_project`（load_dir / open_project / 重启 Studio）就被抹掉。
+  follow **缺键 = True（默认开启）**，于是全部 FIG clip 悄悄变回跟随开。
+  `merge_layout_with_inherited` 第③步「**没有关键帧的通道整段用继承值**」
+  把立希所有 clip 的 x 钉死在前一个 clip 末帧位置（入场 0.68），
+  S2 里正好站在灯（x=0.68）身后被完全盖住 → 表现为「不渲染」。
+  与 2026-12-19 修过的「fade_out_ms 被 sanitize 抹掉」同一类坑。
+- **修复**：`_sanitize_clip` 末尾透传——只有显式 `False` 才写键
+  （True/None 不写，缺省即 True，save/load 往返一致）。
+- **诊断路径存档**（给以后同类问题）：①`preview.frame_errors` 排除取帧异常
+  → ②离线 `compose_frame`（同代码、磁盘 JSON）对照，若离线正常则问题在
+  GUI 进程内的数据状态 → ③`project.save` 到临时目录把 GUI 内存工程
+  dump 出来 diff → ④`figure.curves` 直接看 GUI 认算的布局曲线。
+  本次靠 ②③ 定位：GUI 内存里 follow_prev 全部丢失。
+- 另：`_cmd_track_list` 返回的 clip 视图**不含** follow_prev / alpha_keyframes
+  等字段（白名单序列化）——以后用它排查时会「看起来像丢了」，实际是视图丢字段，
+  要用 `project.save` dump 才是内存真相。
+
+### 同日：目录改名残留修复
+
+- `puppet` → `muppet` 改名后 5 处硬编码旧路径失效，导致预览立绘全变
+  灰色剪影占位卡：`node_l2d_renderer.py`（`_find_sdk` 兜底 + `ready()`
+  的 SDK 存在性检查——后者是直接根因）、`l2d_renderer.py`（node_available
+  兜底）、`app_control.py`（_AI_TALK_DIR）、`command_palette.py` 与
+  `l2d_native/node/renderer.js`（注释）。全部改 `D:\work\muppet`，重启后
+  立绘恢复。
+
+### Node 表情「遗留项 neutral」淡回后交还动作曲线（`animator.js`，2026-12-25）
+
+- **现象**：切到空表情（default）后，此前 `calc:"neutral"` 的遗留控制项被永久
+  锁成中性值，覆盖后续动作自带的面部参数（实测 serious01 → default 后
+  surprised01 的 `MOUTH_FORM_01=-0.33` 被锁成 0）。
+- **修复**：`Expression` 淡出结束（`x >= 1.0`）时，把 `this._targets` 里
+  `calc === 'neutral'` 的遗留项删除，控制权交还动作曲线。
+
+### 区间导出（`time_range`）配音整体前移（2026-12-31，13话独奏段实测）
+
+- `video_export.mix_audio` 的 `dialogue[].voice` 分支漏了区间起点偏移
+  （轨道 clip 分支有、voice 分支没有）。导 `[141.57, 393.70)` 时 `t=141.06`
+  的独奏人声被写进段内 141.06s 处 → 段前 141 秒只剩伴奏（电平正好等于伴奏单轨），
+  且人声相对画面偏晚 0.5s、尾巴被截。
+- **修复**：与轨道分支同口径——`at -= 区间起点`；配音在区间之前已开始的，
+  丢掉已播部分（`samples[min(-at, len)]`，`at = 0`）。
+
+---
+
+### 踩坑记录 bug 集中修复包（原 v4.0.1 工作区补充，已并入 v4.0.2）
+
+> 按《木偶工作室_踩坑记录.md》逐条修代码（2026-12-25）。
+> 改动文件：`video_model.py` / `video_export.py` / `video_workbench.py` / `export_parallel.py` /
+> `remote_control.py` / `webgal_import.py` / `voice_synth.py` / `stage_view.py` /
+> `lip_commands.py` / `project_validate.py`（前 7 个改动前备份为 `*.bak_before_caikengfix_20261225`）。
+
+#### 一、相对 `voice.path` 解析（踩坑 1.7，根因修复）
+
+- `video_model.py` 新增 `set_proj_context()/get_proj_context()/resolve_asset_path(path, proj_dir=None)`：
+  原样存在就原样用，相对路径拼工程目录（或当前工程上下文），仍不存在则原样返回由调用方记录。
+- `video_export.mix_audio(..., proj_dir=None)` / `export_audio_only(..., proj_dir=None)` /
+  `VideoExportWorker(..., proj_dir=None)`：voice 读取统一走 `resolve_asset_path`；
+  解析后仍不存在的每条写入 `voice_mix_errors()`（不再静默跳过）。
+- `_lip_seq_for` 的 `LS.envelope()`、`export_parallel` 子进程真实音轨混音、工作台 `_mix_*` 后台预览混音
+  全部按工程目录解析；工作台 `load_dir` 等 6 处加载路径与 `project.load` 写入 `V.set_proj_context`；
+  `export.parallel` 子进程 payload 带 `proj_dir` 并在子进程 `main()` 里设置上下文；
+  `export_parallel.run_parallel(..., proj_dir=None)` 与 `remote_control` 的 `export.run` / `export.parallel` 透传。
+- 同族读取点一并修：`lip_commands` 语音存在校验、`project_validate.check_audio`、`project.summary` 缺素材、`dialogue.inspect` 的 `exists`。
+
+#### 二、导出命令一致性（2.4 / 2.6 / 2.7 / 3.3）
+
+- `export.run` 现在认 `width`/`height`（等比换算成 `scale`；只给一边按比例补另一边；
+  非等比 / 越界 / 与显式 `scale` 冲突时明确报错，不再静默或崩进程）。
+- `export.resume` 用 manifest 自己的 `range_sig`/`render_sig` 做一致性校验（不再把区间段误判为重导），
+  按 `range_sig` 还原 `time_range` 传给 `_start_export`，返回里带 `time_range`。
+- `export.stop` 可取消并行导出：`export_parallel` 新增 `_ACTIVE` 登记 + `cancel_active()/active_paths()`，
+  主循环轮询取消事件后杀子进程并返回 `cancelled:true`（不再被杀后立刻补位）；
+  `export.stop` 在没有 worker 时自动尝试取消并行任务，`wait` 时等到退出或超时。
+- `export.parallel` 开工前清掉 `_segments` 里残留的 `_prog_*.txt`（不再把上一轮帧数当本轮进度）。
+
+#### 三、「跟随」统一入口（2.9）
+
+- `stage_view._rect_widget` 原 `lay = dict(_inh["layout"])` 整块替换（丢本 clip 的 layout 关键帧），
+  改走 `V.layout_with_follow(_tr, c, t)`，与导出 / 实时预览同一口径。
+
+#### 四、WebGAL 导入健壮性（3.1 / 3.2）
+
+- `webgal_import._resolve` 统一反斜杠转正斜杠，`changeBg:D:\...` 不再静默失效。
+- `do_change_bg` 幂等：同一 BG 轨当前 clip 同 start 同资源（含 `color:black` 这类）时直接 return，
+  重复 `changeBg` 不再破坏后续 BG 收尾。
+- 背景素材不存在、`add_clip` 上轨失败（`_new_clip`）警告带上「第 N 条语句」；缺素材不再静默写空路径。
+
+#### 五、配音合成（4.1 / 4.2）
+
+- `voice_synth.synth_line` 请求体 `text_split_method` 由写死 `cut5` 改为 `cut0`（整句交给模型，不硬切）。
+- 新增 `_gbk_safe_prompt()`：`prompt_text` 里 GBK 编不了的字符（如 `〜` U+301C）换成安全近似/删除，
+  返回 `prompt_text_fixed`；HTTP 400 且详情含 gbk/codec/u301c 时给出换参考音的明确提示。
+
+#### 六、修复落盘（1.2）
+
+- `project.repair_apply` 有改动时默认 `wb.save_project(force=True)` 落盘（`save:false` 可关），
+  回包新增 `saved` / `save_note`，修复不再只改内存。
+
+#### 验证
+
+- `D:/Python312/python.exe -m py_compile` 全部改动文件通过。
+- 相关 pytest 建议**逐文件**跑（同进程多文件会各自 `QApplication(sys.argv)` 触发 shiboken 单例冲突，如
+  `tests/test_import_edge.py`）：重点 `test_follow_semantics.py`、`test_follow_prev.py`、`test_preview_follow.py`、
+  `test_kf_channel_merge.py`、`test_lip_commands.py`、`test_project_validate.py`、`test_vocal_export.py`、`test_repair.py`。
+
 
 ## v4.0.0（2026-12-24）主题：**品牌改名「木偶制作 / Muppet」+ 动作渐变修复 + 预览提速 + 3D 视差 + C++ 内核链路**
 
