@@ -861,9 +861,12 @@ class _FxRow(CardWidget):
     """
 
     def __init__(self, text, sub="", on_remove=None, parent=None,
-                 tooltip=""):
+                 tooltip="", on_click=None):
         super().__init__(parent)
         self.on_remove = on_remove
+        self.on_click = on_click
+        if on_click is not None:
+            self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(38)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 4, 4, 4)
@@ -887,6 +890,15 @@ class _FxRow(CardWidget):
         lay.addWidget(self.btn_del)
         if tooltip:
             self.setToolTip(tooltip)
+
+    def mousePressEvent(self, ev):
+        if self.on_click is not None and ev.button() == Qt.LeftButton:
+            pos = ev.position().toPoint() if hasattr(ev, "position") else ev.pos()
+            if not self.btn_del.geometry().contains(pos):
+                self.on_click()
+                ev.accept()
+                return
+        super().mousePressEvent(ev)
 
     def _remove(self):
         if self.on_remove:
@@ -1914,6 +1926,13 @@ class VideoWorkbench(QWidget):
         self.fx_count_lbl.setStyleSheet("color:%s;" % TH.t("text_dim"))
         _fx_title.addWidget(self.fx_count_lbl)
         rl.addLayout(_fx_title)
+
+        self.fx_filter_cb = ComboBox(right)
+        self.fx_filter_cb.addItems(["全部", "镜头动画", "滤镜", "聚焦", "虚化", "其他"])
+        self.fx_filter_cb.setCurrentIndex(0)
+        self.fx_filter_cb.setToolTip("按类型筛选已应用的特效；点击条目可跳转到对应时间")
+        self.fx_filter_cb.currentIndexChanged.connect(self._on_fx_filter_changed)
+        rl.addWidget(self.fx_filter_cb)
 
         self.fx_empty_lbl = CaptionLabel("当前工程没有特效，也没有片段带滤镜",
                                          right)
@@ -4381,6 +4400,23 @@ class VideoWorkbench(QWidget):
                  duration=2000)
 
     # ---------- 已应用的滤镜 / 特效（删除管理） ----------
+    def _fx_effect_kind(self, ef):
+        cmd = str((ef or {}).get("cmd") or "")
+        head = cmd.split(":", 1)[0].strip() if ":" in cmd else cmd[:16]
+        if head == "setTempAnimation":
+            return "镜头动画"
+        if head == "setTransform":
+            return "滤镜"
+        if head == "setFocus":
+            return "聚焦"
+        if head == "setBlur":
+            return "虚化"
+        return "其他"
+
+    def _on_fx_filter_changed(self, *_args):
+        self._fx_panel_sig = None
+        self._refresh_fx_panel()
+
     def _fx_effect_label(self, ef):
         """把一条 effects 指令折成便于阅读的「名字 + 关键参数」摘要。"""
         import re as _re
@@ -4397,22 +4433,40 @@ class VideoWorkbench(QWidget):
         m = _re.search(r"[{\(\[](.+?)[\}\)\]]", cmd, _re.S)
         if m:
             body = m.group(1)
-            keys = _re.findall(r'"([A-Za-z]+)"\s*:', body)
-            show = [k for k in keys
-                    if k in ("brightness", "contrast", "saturation", "gamma",
-                             "bevel", "bloom", "blur", "oldFilm", "glitchFilm",
-                             "rgbFilm", "dotFilm", "scale", "shakePower",
-                             "position", "alpha", "colorRed")]
-            params = ", ".join(show[:4])
+            if head == "setFocus":
+                fm = _re.search(r'"focus"\s*:\s*([0-9.\-]+)', body)
+                am = _re.search(r'"aperture"\s*:\s*([0-9.\-]+)', body)
+                ps = []
+                if fm:
+                    ps.append("focus=%s" % fm.group(1))
+                if am:
+                    ps.append("ap=%s" % am.group(1))
+                params = ", ".join(ps)
+            elif head == "setBlur":
+                bm = _re.search(r'"blur"\s*:\s*([0-9.\-]+)', body)
+                if bm:
+                    params = "blur=%s" % bm.group(1)
+            else:
+                keys = _re.findall(r'"([A-Za-z]+)"\s*:', body)
+                show = [k for k in keys
+                        if k in ("brightness", "contrast", "saturation", "gamma",
+                                 "bevel", "bloom", "blur", "oldFilm", "glitchFilm",
+                                 "rgbFilm", "dotFilm", "scale", "shakePower",
+                                 "position", "alpha", "colorRed")]
+                params = ", ".join(show[:4])
         if head == "setTempAnimation":
             kind = "镜头动画"
         elif head == "setTransform":
             kind = "滤镜"
+        elif head == "setFocus":
+            kind = "镜头聚焦"
+        elif head == "setBlur":
+            kind = "槽位虚化"
         else:
             kind = head
         tgt_txt = {"bg-main": "背景", "fig-center": "立绘中",
-                   "fig-left": "立绘左", "fig-right": "立绘右"}.get(
-                       target, target)
+                   "fig-left": "立绘左", "fig-right": "立绘右",
+                   "stage": "舞台"}.get(target, target)
         parts = [kind]
         if tgt_txt:
             parts.append(tgt_txt)
@@ -4435,6 +4489,8 @@ class VideoWorkbench(QWidget):
             return
         aid = getattr(self, "_cur_aid", None)
         effects = list(V.act_view(self.proj, aid).get("effects") or [])
+        cur_filter = (self.fx_filter_cb.currentText()
+                      if hasattr(self, "fx_filter_cb") else "全部")
         # 片段上的滤镜
         clips_with_filter = []
         for tr in V._tracks_of(self.proj, aid):
@@ -4446,6 +4502,7 @@ class VideoWorkbench(QWidget):
         # ---- 内容签名：变了才重建（幂等短路，最大收益点）----
         try:
             sig = (
+                cur_filter,
                 len(effects),
                 tuple(str(ef.get("cmd") or "")[:80] for ef in effects),
                 tuple((str(c.get("id")), tuple(sorted(f.keys())))
@@ -4470,23 +4527,44 @@ class VideoWorkbench(QWidget):
 
         n_eff = len(effects)
         n_flt = len(clips_with_filter)
-        self.fx_count_lbl.setText("特效 %d · 滤镜 %d" % (n_eff, n_flt))
+        filtered_effects = [
+            (idx, ef) for idx, ef in enumerate(effects)
+            if cur_filter == "全部" or self._fx_effect_kind(ef) == cur_filter
+        ]
+        self.fx_count_lbl.setText(
+            "特效 %d · 滤镜 %d" % (n_eff, n_flt) if cur_filter == "全部"
+            else "显示 %d/%d · 滤镜 %d" % (len(filtered_effects), n_eff, n_flt)
+        )
         empty = (n_eff == 0 and n_flt == 0)
         self.fx_empty_lbl.setVisible(empty)
-        self.fx_rows_host.setVisible(n_eff > 0)
+        self.fx_rows_host.setVisible(len(filtered_effects) > 0)
         self.flt_rows_host.setVisible(n_flt > 0)
         self.btn_clear_effects.setEnabled(n_eff > 0)
         self.btn_clear_filters.setEnabled(n_flt > 0)
 
-        # ---- 特效行 ----
-        for idx, ef in enumerate(effects):
+        # ---- 特效行（上限 120，避免几百个控件拖慢 UI）----
+        _FX_CAP = 120
+        for idx, ef in filtered_effects[:_FX_CAP]:
             title, sub = self._fx_effect_label(ef)
             cmd = str(ef.get("cmd") or "")
+            try:
+                _et = float(ef.get("t") or 0.0)
+            except (TypeError, ValueError):
+                _et = 0.0
             row = _FxRow(title, sub,
                          on_remove=(lambda i=idx: self._remove_effect(i)),
+                         on_click=(lambda tt=_et: self.seek(tt)),
                          parent=self.fx_rows_host,
-                         tooltip=cmd[:300])
+                         tooltip=(cmd[:300] + "\n（点击跳转时间轴）"))
             self.fx_rows_lay.addWidget(row)
+        if len(filtered_effects) > _FX_CAP:
+            cap_lbl = CaptionLabel(
+                "仅显示前 %d / %d 条，请按类型筛选查看其余条目"
+                % (_FX_CAP, len(filtered_effects)),
+                self.fx_rows_host)
+            cap_lbl.setStyleSheet("color:%s;font-size:10px;" % TH.t("text_dim"))
+            cap_lbl.setWordWrap(True)
+            self.fx_rows_lay.addWidget(cap_lbl)
 
         # ---- 滤镜行 ----
         for tr, c, f in clips_with_filter:
@@ -4499,11 +4577,14 @@ class VideoWorkbench(QWidget):
             src = (c.get("source") or {})
             nm = os.path.basename(str(src.get("path") or "").rstrip("\\/")) \
                 or str(c.get("id") or "")
-            sub = "%s · %.2fs" % (nm[:18], float(c.get("start") or 0.0))
+            _ct = float(c.get("start") or 0.0)
+            sub = "%s · %.2fs" % (nm[:18], _ct)
             row = _FxRow("滤镜 · " + (", ".join(keys[:5]) or "（空）"), sub,
                          on_remove=(lambda cid=c.get("id"):
                                     self._remove_clip_filter(cid)),
-                         parent=self.flt_rows_host)
+                         on_click=(lambda tt=_ct: self.seek(tt)),
+                         parent=self.flt_rows_host,
+                         tooltip="点击跳转到片段起点")
             self.flt_rows_lay.addWidget(row)
 
     def _remove_effect(self, idx):
@@ -7255,7 +7336,24 @@ class VideoWorkbench(QWidget):
                                   # 音量必须进指纹：否则改完音量预览还是旧缓存
                                   round(float(c.get("gain")
                                               if c.get("gain") is not None
-                                              else 1.0), 3)))
+                                              else 1.0), 3),
+                                  bool(tr.get("hidden"))))
+            # ★ 2027-01-01：dialogue[].voice 也必须进指纹（含 mute/mtime/size）
+            # 否则增删/重配/静音台词配音后，实时预览仍会播旧缓存。
+            _pdir = getattr(self, "proj_dir", None)
+            _aid = getattr(self, "_cur_aid", None)
+            for vc in V.voice_clips(self.proj, _aid):
+                _vp = V.resolve_asset_path(vc.get("path") or "", _pdir)
+                _mt = _sz = 0
+                with contextlib.suppress(OSError):
+                    if _vp and os.path.isfile(_vp):
+                        _st = os.stat(_vp)
+                        _mt = int(_st.st_mtime)
+                        _sz = int(_st.st_size)
+                parts.append(("voice", str(vc.get("path") or ""),
+                              round(float(vc.get("t") or 0.0), 3),
+                              round(float(vc.get("dur") or 0.0), 3),
+                              bool(vc.get("mute")), _mt, _sz))
             blob = _json.dumps(parts, sort_keys=True, ensure_ascii=False)
             return hashlib.md5(blob.encode("utf-8")).hexdigest()
         except Exception:
@@ -8741,6 +8839,37 @@ class VideoWorkbench(QWidget):
     # （figure_* 助手保留在 video_model，供未来纯信息展示用）。
 
     # ================= 导出 =================
+    def _preflight_confirm(self, time_range=None, with_audio=True):
+        """导出前资产完整性预检；发现缺失时弹窗让用户决定取消修复还是继续。"""
+        try:
+            chk = VE.preflight_check_project(
+                self.proj,
+                aid=getattr(self, "_cur_aid", None),
+                time_range=time_range,
+                with_audio=with_audio,
+                proj_dir=getattr(self, "proj_dir", None),
+            )
+        except Exception:
+            return True
+        if chk.get("ok", True):
+            return True
+        miss = chk.get("missing") or []
+        lines = []
+        for item in miss[:6]:
+            lines.append("· [%s] %s：%s" % (
+                item.get("kind", "asset"),
+                item.get("track", ""),
+                item.get("path", ""),
+            ))
+        if len(miss) > 6:
+            lines.append("…… 另有 %d 项缺失" % (len(miss) - 6))
+        body = ("导出前检测到以下 %d 项素材缺失，继续导出可能出现占位卡或无声：\n\n%s\n\n是否仍要继续导出？"
+                % (len(miss), "\n".join(lines)))
+        box = MessageBox("导出前资产预检告警", body, self)
+        box.yesButton.setText("仍然继续导出")
+        box.cancelButton.setText("取消并先修复")
+        return bool(box.exec())
+
     def _open_export_dialog(self):
         dlg = _ExportDialog(self, self.proj)
         if dlg.exec():
@@ -8749,11 +8878,23 @@ class VideoWorkbench(QWidget):
             if kind in ("audio", "srt"):
                 self._export_sidecar(kind, dlg.sidecar_path())
                 return
+            rng = dlg.export_range()
+            with_audio = dlg.export_with_audio()
+            if kind == "storyboard":
+                if not self._preflight_confirm(time_range=rng, with_audio=False):
+                    return
+                self._export_storyboard(dlg.sidecar_path(), time_range=rng)
+                return
             # v3.5.8：自定义帧率非法时阻止导出
             if not dlg._fps_valid():
                 TOAST.toast_warn(self, "帧率无效", "帧率需为 1-120 的整数，请修正后再导出", duration=4000)
                 return
+            if not self._preflight_confirm(
+                    time_range=rng,
+                    with_audio=(with_audio if kind != "fig_alpha" else False)):
+                return
             path, scale, fps, workers, animate, codec = dlg.result_values()
+            quality = dlg.quality_value()
             # ★ v3.11.7：应用「渲染后端」选择（必须在起导出之前）
             with contextlib.suppress(Exception):
                 _bname = dlg.l2d_backend_value()
@@ -8765,25 +8906,33 @@ class VideoWorkbench(QWidget):
                 if not _okb:
                     TOAST.toast_warn(self, "渲染后端未保存", _msgb,
                                      duration=4000)
-            # v3.8.6：并行进程数。1 = 老的单进程路径（逐位复现、排错用）；
-            # >=2 = 多进程分段并行（各自独立 WebEngine，实测 4 进程 3.8x）。
-            #
-            # **为什么默认 4**：2026-12-07 实测（anon 单立绘，60 帧/进程）
-            #   1 进程 11.1 fps / 2 进程 24.4 fps / 4 进程 42.5 fps
-            # 而老的 workers=4 多线程是 0.29 秒/帧（3.4 fps）—— 多线程是负优化。
+            if kind == "fig_alpha":
+                self._start_export(
+                    dlg.sidecar_path(), scale, fps, workers, animate,
+                    codec="png_alpha", quality=quality,
+                    time_range=rng, with_audio=False,
+                    layer_mode="fig_alpha")
+                return
+            if kind == "layered":
+                self._start_export_layered(
+                    dlg.sidecar_path(), scale, fps, workers, animate,
+                    codec=codec, quality=quality,
+                    time_range=rng, with_audio=with_audio)
+                return
             procs = dlg.procs_value()
             if procs > 1:
                 # 多进程路径：走 export_parallel（阻塞，所以要起线程）
                 self._start_export_parallel(
                     path, scale, fps, workers, animate,
                     procs=procs,
-                    time_range=dlg.export_range(),
-                    with_audio=dlg.export_with_audio())
+                    time_range=rng,
+                    with_audio=with_audio)
                 return
-            # v3.8.7：带上时间段与音轨选项
+            # v3.8.7：带上时间段与音轨选项 + GPU 编码画质档
             self._start_export(path, scale, fps, workers, animate, codec,
-                               time_range=dlg.export_range(),
-                               with_audio=dlg.export_with_audio())
+                               quality=quality,
+                               time_range=rng,
+                               with_audio=with_audio)
 
     def _apply_l2d_backend_choice(self, name=None):
         """把「渲染后端」下拉框的选择落到环境变量 + 重建渲染器。
@@ -8954,9 +9103,70 @@ class VideoWorkbench(QWidget):
         else:
             TOAST.toast_warn(self, "未导出", msg, duration=5000)
 
+    def _export_storyboard(self, path, time_range=None):
+        """导出分镜长图 PNG（按台词自动抽帧拼接）。"""
+        if not path:
+            TOAST.toast_warn(self, "路径为空", "请先填写保存路径")
+            return
+        self.stop_play()
+        self.act_export.setEnabled(False)
+        self.act_export.setText("生成分镜长图…")
+        QApplication.processEvents()
+        self._pv_l2d_close()
+        try:
+            VE.l2d_begin(self.proj, fps=30, workers=1, animate=False)
+            ok, msg, _n = VE.export_storyboard(
+                self.proj, path,
+                aid=getattr(self, "_cur_aid", None),
+                time_range=time_range,
+                proj_dir=getattr(self, "proj_dir", None),
+            )
+        except Exception as e:
+            ok, msg = False, "分镜长图导出失败：%s" % e
+        finally:
+            self.act_export.setEnabled(True)
+            self.act_export.setText("导出")
+        if ok:
+            TOAST.toast_ok(self, "导出完成", "%s\n%s" % (msg, path), duration=5000)
+            with contextlib.suppress(Exception):
+                os.startfile(os.path.dirname(os.path.abspath(path)))
+        else:
+            TOAST.toast_warn(self, "未导出", msg, duration=5000)
+
+    def _start_export_layered(self, path, scale, fps=None, workers=None,
+                              animate=None, codec=None, quality="balanced",
+                              time_range=None, with_audio=True):
+        """单遍异步分层导出（背景 MP4 + 透明立绘 MOV + 透明字幕 MOV + 音轨 + SRT）。"""
+        self.stop_play()
+        self.act_export.setEnabled(False)
+        self.act_export.setText("准备分层导出…")
+        QApplication.processEvents()
+        if animate is None:
+            animate = True
+        self._pv_l2d_close()
+        _l2d_cert = VE.l2d_begin(self.proj, fps=fps, workers=workers,
+                                 animate=bool(animate))
+        self._export_animate = bool(_l2d_cert.get("animate"))
+        self._export_t0 = time.monotonic()
+        self._export_last_t = self._export_t0
+        self._export_last_pct = 0
+        self._export_rates = []
+        self._export_worker = VE.LayeredExportWorker(
+            self.proj, path, preview_scale=scale, fps=fps, quality=quality,
+            workers=workers, l2d_animate=self._export_animate,
+            codec=codec, alpha_codec="png_alpha",
+            aid=getattr(self, "_cur_aid", None),
+            time_range=time_range, with_audio=with_audio,
+            include_sub=True, zip_output=str(path).lower().endswith(".zip"),
+            proj_dir=getattr(self, "proj_dir", None), parent=self,
+        )
+        self._export_worker.progress.connect(self._export_progress)
+        self._export_worker.done.connect(self._export_done)
+        self._export_worker.start()
+
     def _start_export(self, path, scale, fps=None, workers=None, animate=None,
                       codec=None, segment_sec=0.0, time_range=None,
-                      with_audio=True):
+                      with_audio=True, quality=None, layer_mode="composite"):
         self.stop_play()
         self.act_export.setEnabled(False)
         # v3.5.11：L2D 立绘预渲染（**必须在主线程做**——渲染依赖
@@ -9046,7 +9256,8 @@ class VideoWorkbench(QWidget):
         self._export_last_pct = 0
         self._export_rates = []
         self._export_worker = VE.VideoExportWorker(self.proj, path, scale,
-                                                   fps=fps, workers=workers,
+                                                   fps=fps, quality=quality,
+                                                   workers=workers,
                                                    l2d_animate=self._export_animate,
                                                    codec=codec,
                                                    aid=getattr(self, "_cur_aid", None),
@@ -9054,7 +9265,8 @@ class VideoWorkbench(QWidget):
                                                    segment_sec=segment_sec,
                                                    time_range=time_range,
                                                    with_audio=with_audio,
-                                                   proj_dir=getattr(self, "proj_dir", None))
+                                                   proj_dir=getattr(self, "proj_dir", None),
+                                                   layer_mode=layer_mode)
         self._export_worker.progress.connect(self._export_progress)
         self._export_worker.done.connect(self._export_done)
         self._export_worker.start()
@@ -9157,11 +9369,19 @@ class _ExportDialog(MessageBoxBase):
         rk = QHBoxLayout()
         rk.addWidget(CaptionLabel("导出内容"))
         self.cmb_kind = ComboBox()
-        self.cmb_kind.addItems(["视频（MP4）", "仅音轨（WAV/M4A）",
-                                "字幕（SRT）"])
-        # 默认值来自联动表：kind -> 索引 0/1/2
-        _ki = {"video": 0, "audio": 1, "srt": 2}.get(
-            str(_ed.get("kind") or "video"), 0)
+        self.cmb_kind.addItems([
+            "视频（MP4）",
+            "仅音轨（WAV/M4A）",
+            "字幕（SRT）",
+            "透明立绘视频（MOV Alpha）",
+            "分层素材包（背景+透明立绘+透明字幕 ZIP）",
+            "分镜长图（PNG）",
+        ])
+        # 默认值来自联动表：kind -> 索引 0..5
+        _ki = {
+            "video": 0, "audio": 1, "srt": 2,
+            "fig_alpha": 3, "layered": 4, "storyboard": 5,
+        }.get(str(_ed.get("kind") or "video"), 0)
         self.cmb_kind.setCurrentIndex(_ki)
         rk.addWidget(self.cmb_kind, 1)
         self.viewLayout.addLayout(rk)
@@ -9435,37 +9655,53 @@ class _ExportDialog(MessageBoxBase):
                                      % TH.t("text_dim"))
         _vb.addWidget(self.anim_hint)
 
-        # 编码档（v3.7.5）：编码是「定格导出」的最大头（实测 1080p 全片
-        # 编码占 61%），H.264 比现状 MPEG-4 Part 2 快 42%，代价是体积
-        # +280%。默认仍是「兼容（小体积）」，不偷偷换用户的成片规格。
+        # 编码档（含 GPU NVENC 硬件编码 + CPU 回退）
         r6 = QHBoxLayout()
         r6.addWidget(CaptionLabel("编码"))
         self.cmb_enc = ComboBox()
         self._enc_opts = []
         try:
             import video_export as _VE2
-            avail = _VE2.video_encoder_options()
-            for cc, label in _VE2.VIDEO_ENCODERS:
-                if cc in avail:
-                    self._enc_opts.append((cc, label))
+            self._enc_opts = list(_VE2.all_video_encoder_options())
         except Exception:
             self._enc_opts = [("mp4v", "兼容（小体积）")]
         if not self._enc_opts:
             self._enc_opts = [("mp4v", "兼容（小体积）")]
         self.cmb_enc.addItems([lbl for _cc, lbl in self._enc_opts])
-        # 默认值来自联动表：codec（None=兼容档 mp4v / "avc1"=快速档）
+        # 默认值来自联动表：若未指定且本机支持 GPU NVENC，默认选第一项（h264_nvenc）
         with contextlib.suppress(Exception):
             _cv = _ed.get("codec")
-            _want = str(_cv).lower() if _cv else "mp4v"
-            for _i, (_cc, _lbl) in enumerate(self._enc_opts):
-                if str(_cc).lower() == _want:
-                    self.cmb_enc.setCurrentIndex(_i)
-                    break
+            if _cv:
+                _want = str(_cv).lower()
+                for _i, (_cc, _lbl) in enumerate(self._enc_opts):
+                    if str(_cc).lower() == _want:
+                        self.cmb_enc.setCurrentIndex(_i)
+                        break
         r6.addWidget(self.cmb_enc, 1)
         _vb.addLayout(r6)
+
+        # 画质/码率档（NVENC CQ 档位 + 体积预估联动）
+        r6b = QHBoxLayout()
+        r6b.addWidget(CaptionLabel("画质档位"))
+        self.cmb_quality = ComboBox()
+        try:
+            import video_export as _VEQ
+            self._qual_opts = [(k, lbl) for k, lbl, _cq, _mb in _VEQ.EXPORT_QUALITY_PRESETS]
+        except Exception:
+            self._qual_opts = [("balanced", "均衡（推荐，CQ 22）")]
+        self.cmb_quality.addItems([lbl for _k, lbl in self._qual_opts])
+        with contextlib.suppress(Exception):
+            _qv = str(_ed.get("quality") or "balanced").lower()
+            for _i, (_qk, _ql) in enumerate(self._qual_opts):
+                if _qk == _qv:
+                    self.cmb_quality.setCurrentIndex(_i)
+                    break
+        r6b.addWidget(self.cmb_quality, 1)
+        _vb.addLayout(r6b)
+
         self.enc_hint = CaptionLabel(
-            "编码只影响成片体积与导出速度，不影响画面内容。"
-            "「快速（H.264）」实测快约 42%，但文件约大 3 倍。", self)
+            "GPU 硬件编码（H.264/HEVC NVENC）通过 FFmpeg 管道直出，速度更快且体积可控；"
+            "无 NVIDIA 显卡时自动退回 CPU 编码。", self)
         self.enc_hint.setWordWrap(True)
         self.enc_hint.setStyleSheet("color:%s; font-size:11px;"
                                     % TH.t("text_dim"))
@@ -9554,6 +9790,8 @@ class _ExportDialog(MessageBoxBase):
         self.cmb_fps.currentIndexChanged.connect(self._on_fps_changed)
         self.cmb_workers.currentIndexChanged.connect(self._refresh_estimate)
         self.cmb_anim.currentIndexChanged.connect(self._refresh_estimate)
+        self.cmb_enc.currentIndexChanged.connect(self._refresh_estimate)
+        self.cmb_quality.currentIndexChanged.connect(self._refresh_estimate)
         self.cmb_kind.currentIndexChanged.connect(self._on_kind_changed)
         self._refresh_estimate()
 
@@ -9561,13 +9799,21 @@ class _ExportDialog(MessageBoxBase):
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(480)
 
-    # ---- v3.6.2：导出内容（视频 / 仅音轨 / SRT） ----
-    _KINDS = ("video", "audio", "srt")
-    _KIND_EXT = {"video": ".mp4", "audio": ".wav", "srt": ".srt"}
+    # ---- 导出内容（视频 / 仅音轨 / SRT / 透明立绘 / 分层包 / 分镜长图） ----
+    _KINDS = ("video", "audio", "srt", "fig_alpha", "layered", "storyboard")
+    _KIND_EXT = {
+        "video": ".mp4",
+        "audio": ".wav",
+        "srt": ".srt",
+        "fig_alpha": ".mov",
+        "layered": ".zip",
+        "storyboard": ".png",
+    }
 
     def export_kind(self):
         try:
-            return self._KINDS[max(0, min(2, self.cmb_kind.currentIndex()))]
+            return self._KINDS[max(0, min(len(self._KINDS) - 1,
+                                          self.cmb_kind.currentIndex()))]
         except Exception:
             return "video"
 
@@ -9588,15 +9834,14 @@ class _ExportDialog(MessageBoxBase):
 
     def _on_kind_changed(self):
         kind = self.export_kind()
-        is_video = (kind == "video")
+        is_video = kind in ("video", "fig_alpha", "layered")
         # 视频专属参数整块显隐（分辨率/帧率/线程/立绘动画）
         self.video_box.setVisible(is_video)
         # 扩展名跟着换，但保留用户已改过的目录与文件名主体。
-        # 空输入不动——否则 splitext("")[0] + ext 会凭空造出 ".wav"
         cur = (self.ed_path.text() or "").strip()
         if cur:
             stem = os.path.splitext(cur)[0]
-            if stem:                      # 只有 ".mp4" 这种纯扩展名也别造空主体
+            if stem:
                 self.ed_path.setText(stem + self._KIND_EXT[kind])
         if is_video:
             self._refresh_estimate()
@@ -9605,6 +9850,10 @@ class _ExportDialog(MessageBoxBase):
                 "只导出整工程混音，不做画面合成（秒级完成）。"
                 "与「导出视频」里的音轨逐样本一致；隐藏轨不参与。"
                 "改扩展名为 .m4a 可走 ffmpeg 编码，不可用时自动回落 WAV。")
+        elif kind == "storyboard":
+            self.est_lbl.setText(
+                "按台词中点自动抽帧拼接分镜长图 PNG（无台词按等间隔抽帧），"
+                "附带时间戳与角色台词条，适合快速审片与分镜复盘。")
         else:
             self.est_lbl.setText(
                 "导出 SRT 字幕（UTF-8 BOM）。时间口径与画面烧录一致："
@@ -9683,9 +9932,24 @@ class _ExportDialog(MessageBoxBase):
                 # 也不要 ETA 一路往后跳。
                 ms_per *= 2.0
             minutes = frames * ms_per / 60000.0
+            tw = max(2, int(round(int(p.get("width", 1920)) * sc / 2)) * 2)
+            kind = self.export_kind()
+            cc = "png_alpha" if kind == "fig_alpha" else self._encoder_value()
+            q = self.quality_value()
+            est_mb = None
+            with contextlib.suppress(Exception):
+                est_mb = VE.estimate_export_size_mb(
+                    dur, tw, th, fps, codec=cc, quality=q,
+                    with_audio=(not self.chk_noaudio.isChecked()
+                                if hasattr(self, "chk_noaudio") else True))
+                if kind == "layered":
+                    est_mb = round(est_mb + VE.estimate_export_size_mb(
+                        dur, tw, th, fps, codec="png_alpha",
+                        with_audio=False), 1)
+            sz_txt = (" · 预估体积约 %.1f MB" % est_mb) if est_mb is not None else ""
             self.est_lbl.setText(
-                "预计约 %.1f 分钟（%d 帧）· %s · 粗略预估，实际随素材复杂度浮动"
-                % (minutes, frames,
+                "预计约 %.1f 分钟（%d 帧）%s · %s · 粗略预估"
+                % (minutes, frames, sz_txt,
                    "含立绘逐帧动画" if animate else "立绘定格（快）"))
         except Exception:
             self.est_lbl.setText("耗时预估：— · 粗略预估，实际随素材复杂度浮动")
@@ -9705,12 +9969,20 @@ class _ExportDialog(MessageBoxBase):
             return True
 
     def _encoder_value(self):
-        """当前所选编码档的 fourcc（默认 mp4v）。"""
+        """当前所选编码档的 fourcc / 管道编码名（默认优先 NVENC 或 mp4v）。"""
         try:
             i = max(0, min(len(self._enc_opts) - 1, self.cmb_enc.currentIndex()))
             return self._enc_opts[i][0]
         except Exception:
             return "mp4v"
+
+    def quality_value(self):
+        """当前所选画质档位名（balanced/high/max/small）。"""
+        try:
+            i = max(0, min(len(self._qual_opts) - 1, self.cmb_quality.currentIndex()))
+            return self._qual_opts[i][0]
+        except Exception:
+            return "balanced"
 
     def result_values(self):
         scale = self._RES_SCALES[max(0, self.cmb_out.currentIndex())]

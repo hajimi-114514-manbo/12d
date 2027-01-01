@@ -1177,6 +1177,7 @@ def voice_clips(proj, aid=None):
             "role": str(it.get("who") or ""),
             "text": str(v.get("text") or it.get("text") or ""),
             "detach": detach,
+            "mute": bool(v.get("mute") is True),
             "src_index": i,
         })
     out.sort(key=lambda c: (c["t"], c["src_index"]))
@@ -1261,6 +1262,76 @@ def voice_remove(proj, index, aid=None):
         return False, "该台词没有语音"
     it.pop("voice", None)
     return True, "已删除该段语音（台词保留）"
+
+
+def voice_set_mute(proj, index, mute, aid=None):
+    """开关第 index 条台词的静音口型（mute=True 时不出声但仍驱动口型）。"""
+    view = act_view(proj, aid)
+    dl = view.get("dialogue")
+    if not isinstance(dl, list) or not (0 <= index < len(dl)):
+        return False, "台词下标越界"
+    it = dl[index]
+    v = it.get("voice") if isinstance(it, dict) else None
+    if not isinstance(v, dict) or not v.get("path"):
+        return False, "该台词没有语音"
+    if mute:
+        v["mute"] = True
+        return True, "已设为静音口型（仅动嘴不出声）"
+    v.pop("mute", None)
+    return True, "已取消静音口型（恢复出声）"
+
+
+def move_track(proj, track_id, delta=None, to_index=None, aid=None):
+    """调整轨道在当前幕 tracks 中的叠放顺序（靠前=底层，靠后=顶层）。
+
+    delta: -1 上移（靠底层）/ +1 下移（靠顶层）
+    to_index: 直接指定目标索引（优先于 delta）
+    返回 (ok, msg, new_index)。
+    """
+    if track_id == VOICE_TRACK_ID:
+        return False, "语音轨是台词的投影，不能调整顺序", -1
+    tr = find_track(proj, track_id, aid)
+    if tr is None:
+        return False, "轨道不存在: %s" % track_id, -1
+    tracks = _tracks_of(proj, aid)
+    try:
+        cur_i = tracks.index(tr)
+    except ValueError:
+        return False, "轨道不在当前幕", -1
+    if to_index is not None:
+        try:
+            tgt = int(to_index)
+        except (TypeError, ValueError):
+            return False, "to_index 必须是整数", cur_i
+    elif delta is not None:
+        try:
+            tgt = cur_i + int(delta)
+        except (TypeError, ValueError):
+            return False, "delta 必须是整数", cur_i
+    else:
+        return False, "需要传 delta 或 to_index", cur_i
+    tgt = max(0, min(len(tracks) - 1, tgt))
+    if tgt == cur_i:
+        return True, "轨道已在目标位置（%d）" % cur_i, cur_i
+    tracks.pop(cur_i)
+    tracks.insert(tgt, tr)
+    return True, "已移动轨道「%s」: %d -> %d" % (
+        tr.get("name") or track_id, cur_i, tgt), tgt
+
+
+def clear_clip_fades(proj, clip_id, aid=None):
+    """清除片段上全部淡入淡出与透明度设置（alpha_keyframes/fade_in_ms/fade_out_ms/alpha）。"""
+    tr, c = find_clip(proj, clip_id, aid)
+    if tr is None or c is None:
+        return False, "片段不存在: %s" % clip_id
+    removed = []
+    for k in ("alpha_keyframes", "fade_in_ms", "fade_out_ms", "alpha"):
+        if k in c:
+            c.pop(k, None)
+            removed.append(k)
+    if not removed:
+        return True, "该片段没有淡入淡出设置"
+    return True, "已清除淡入淡出（%s）" % ", ".join(removed)
 
 
 def act_ids(proj):
@@ -2253,6 +2324,8 @@ def _sanitize_voice(raw):
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v
+    if raw.get("mute") is True:
+        out["mute"] = True
     # detach：只有显式 True 才脱离。脏值一律当 False（保守：保持跟台词）
     if raw.get("detach") is True:
         out["detach"] = True

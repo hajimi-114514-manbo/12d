@@ -327,6 +327,9 @@ def voice_clips_for_render(proj, aid=None, proj_dir=""):
         if text and len(text) > 10:
             text = text[:10] + "…"
         label = ("%s：%s" % (role, text)) if role else text
+        is_mute = bool(c.get("mute"))
+        if is_mute:
+            label = "[静音] " + (label or "口型驱动")
         out.append({
             "id": c["id"],
             "start": c["t"],
@@ -334,6 +337,7 @@ def voice_clips_for_render(proj, aid=None, proj_dir=""):
             "source": src,
             "voice_projection": True,
             "detach": c.get("detach", False),
+            "mute": is_mute,
             "src_index": c.get("src_index", -1),
             "_label": label,
         })
@@ -1427,6 +1431,43 @@ class ClipTimelinePanel(QWidget):
             self.refresh()
         return ok, msg
 
+    def move_track(self, track_id, delta):
+        """上移/下移轨道叠放顺序（delta=-1 靠底层 / +1 靠顶层）。"""
+        ok, msg, _ni = VM.move_track(
+            self.proj, track_id, delta=delta, aid=getattr(self, "_aid", None))
+        if ok:
+            self.edit_committed.emit()
+            self.refresh()
+        return ok, msg
+
+    def voice_toggle_mute_selected(self):
+        """切换选中语音段的静音口型状态（仅动嘴不出声）。"""
+        idx = self.selected_voice_index()
+        if idx < 0:
+            return False, "先选中一段语音"
+        aid = getattr(self, "_aid", None)
+        dl = VM.act_view(self.proj, aid).get("dialogue") or []
+        cur = False
+        if 0 <= idx < len(dl) and isinstance(dl[idx].get("voice"), dict):
+            cur = bool(dl[idx]["voice"].get("mute") is True)
+        ok, msg = VM.voice_set_mute(self.proj, idx, not cur, aid=aid)
+        if ok:
+            self.edit_committed.emit()
+            self.refresh()
+        return ok, msg
+
+    def clear_selected_fades(self):
+        """清除选中片段上的淡入淡出设置（alpha_keyframes / fade_in_ms / fade_out_ms）。"""
+        cid = self._sel
+        if not cid:
+            return False, "先选中一个片段"
+        ok, msg = VM.clear_clip_fades(
+            self.proj, cid, aid=getattr(self, "_aid", None))
+        if ok:
+            self.edit_committed.emit()
+            self.refresh()
+        return ok, msg
+
     def snap_guide_x(self):
         """当前吸附辅助线 x（area 坐标），无则 None。"""
         d = getattr(self.area, "_drag", None)
@@ -2044,8 +2085,11 @@ class _ClipArea(QWidget):
         """右键菜单：clip 上 = 复制/粘贴/删除；头列 = 轨道复制/删除；
         语音 clip 额外给「删除语音」（台词保留）。"""
         from PySide6.QtWidgets import QMenu
-        x, y = ev.position().x(), ev.position().y() \
-            if hasattr(ev, "position") else float(ev.y())
+        if hasattr(ev, "position"):
+            _pos = ev.position()
+            x, y = float(_pos.x()), float(_pos.y())
+        else:
+            x, y = float(ev.x()), float(ev.y())
         p = self.panel
         menu = QMenu(self)
 
@@ -2059,10 +2103,17 @@ class _ClipArea(QWidget):
                 a = menu.addAction("语音轨由台词生成，无轨道操作")
                 a.setEnabled(False)
             else:
+                a_up = menu.addAction("上移轨道（叠到下层）")
+                a_dn = menu.addAction("下移轨道（叠到上层）")
+                menu.addSeparator()
                 a_dup = menu.addAction("复制轨道")
                 a_del = menu.addAction("删除轨道")
                 act = menu.exec(ev.globalPos())
-                if act == a_dup:
+                if act == a_up:
+                    p.move_track(tr["id"], -1)
+                elif act == a_dn:
+                    p.move_track(tr["id"], +1)
+                elif act == a_dup:
                     p.duplicate_track(tr["id"])
                 elif act == a_del:
                     p.remove_track(tr["id"])
@@ -2077,6 +2128,10 @@ class _ClipArea(QWidget):
         a_paste.setEnabled(bool(p._clipboard))
         menu.addSeparator()
         if is_voice:
+            _is_mute = bool(hit[1].get("mute"))
+            a_vmute = menu.addAction(
+                "取消静音口型（恢复出声）" if _is_mute
+                else "静音口型（仅动嘴不出声）")
             a_vdel = menu.addAction("删除语音（台词保留）")
             a_del = menu.addAction("删除")
             a_del.setEnabled(False)   # 投影 clip 走上面的专用项
@@ -2085,9 +2140,13 @@ class _ClipArea(QWidget):
                 p.copy_selected()
             elif act == a_paste:
                 p.paste_at_playhead()
+            elif act == a_vmute:
+                p.voice_toggle_mute_selected()
             elif act == a_vdel:
                 p.voice_delete_selected()
             return
+        a_clrfade = menu.addAction("清除淡入淡出（alpha / fade）")
+        a_clrfade.setEnabled(hit is not None)
         a_del = menu.addAction("删除（Del）")
         a_del.setEnabled(bool(p._sels) or p._sel is not None)
         act = menu.exec(ev.globalPos())
@@ -2095,6 +2154,8 @@ class _ClipArea(QWidget):
             p.copy_selected()
         elif act == a_paste:
             p.paste_at_playhead()
+        elif act == a_clrfade:
+            p.clear_selected_fades()
         elif act == a_del:
             p.remove_selected()
 
@@ -2362,8 +2423,30 @@ class _ClipArea(QWidget):
         fm2 = p.fontMetrics()
         p.setPen(QPen(C_TEXT_HI))
         label = str(tr.get("name") or tr.get("id") or "")
-        p.drawText(QRectF(8, y0, NAME_W - 58, rh), Qt.AlignVCenter | Qt.AlignLeft,
-                   fm2.elidedText(label, Qt.ElideRight, NAME_W - 62))
+        _dep = tr.get("depth")
+        if _dep is not None and rh >= 28:
+            try:
+                _dep_txt = "d=%.2f" % float(_dep)
+            except (TypeError, ValueError):
+                _dep_txt = ""
+            p.drawText(QRectF(8, y0 + 2, NAME_W - 58, rh * 0.52),
+                       Qt.AlignVCenter | Qt.AlignLeft,
+                       fm2.elidedText(label, Qt.ElideRight, NAME_W - 62))
+            if _dep_txt:
+                df = QFont(f)
+                df.setPixelSize(max(8, int(round(9 * s))))
+                p.setFont(df)
+                dc = QColor(C_TEXT)
+                dc.setAlpha(180)
+                p.setPen(QPen(dc))
+                p.drawText(QRectF(8, y0 + rh * 0.5, NAME_W - 58, rh * 0.44),
+                           Qt.AlignVCenter | Qt.AlignLeft, _dep_txt)
+                p.setFont(f)
+                p.setPen(QPen(C_TEXT_HI))
+        else:
+            p.drawText(QRectF(8, y0, NAME_W - 58, rh),
+                       Qt.AlignVCenter | Qt.AlignLeft,
+                       fm2.elidedText(label, Qt.ElideRight, NAME_W - 62))
         r_eye, r_lock = self._icon_rects(y0, rh)
         # v3.4.7：emoji（👁🔒）换成矢量自绘——不依赖系统 emoji 字体，
         # 状态对比更清晰；hover 行画淡色圆角底 + 图标提亮。

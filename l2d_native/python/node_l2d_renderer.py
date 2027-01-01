@@ -654,9 +654,19 @@ eloads=114 / renders=117 —— 几乎每帧都重载，
             if img.ndim != 3 or img.shape[2] < 4:
                 return False
             a = img[..., 3]
-            px = int(a.shape[0]) * int(a.shape[1])
+            h, w = a.shape[0], a.shape[1]
+            px = int(h) * int(w)
             if px <= 0:
                 return False
+            # 快路径：大图先 1/16 抽样（省去 1920x1080 全图扫描）；
+            # 抽样落在阈值附近（< 2*MIN_OPAQUE_RATIO）时回退全图精确判定。
+            if h >= 32 and w >= 32:
+                a_sub = a[::4, ::4]
+                sub_px = int(a_sub.shape[0]) * int(a_sub.shape[1])
+                if sub_px > 0:
+                    sub_ratio = int((a_sub > 8).sum()) / float(sub_px)
+                    if sub_ratio >= self.MIN_OPAQUE_RATIO * 2.0:
+                        return True
             opaque = int((a > 8).sum())
             ratio = opaque / float(px)
             if ratio >= self.MIN_OPAQUE_RATIO:

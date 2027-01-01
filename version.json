@@ -1,6 +1,15 @@
 {
-  "version": "4.0.2",
-  "installer_sha256": "4969fdce7b504a3e3c336900fad1232502e1f5e4c61cc7101a1707b4a9cf96de",
-  "patches": [],
-  "notes": "v4.0.2：景深模糊总开关（project.dof_blur）、setLayer/setBlur 演出指令 + 自动图层/相机自动景深、背景层镜像续边、区间导出配音前移；修复 follow_prev 经 sanitize 丢失导致的立绘不渲染、Node 表情 neutral 残留、相对 voice.path 静默跳过、export.run 尺寸/续传/停止、WebGAL 导入、配音合成等问题。整包安装。"
+ "version": "4.0.3",
+ "installer_sha256": "7b7090552a1eb3e2a35c46ad15d4f8c4709cb824c05d18abfc5929d739e357fd",
+ "patches": [
+  {
+   "from": "4.0.2",
+   "to": "4.0.3",
+   "file": "MuppetStudio-Update-v4.0.3-from-v4.0.2.zip",
+   "sha256": "cf1032e81ec238f2d08ec6b0e0f94882b4747983764b0647fa804759254e2e1e",
+   "size": 834373,
+   "files": 12
+  }
+ ],
+ "notes": "v4.0.3：电影感滤镜 CPU/CUDA 管线对齐 WebGAL PIXI 1.21（gamma 方向、Rec.709 饱和、预乘外发光、真 alpha Screen bevel、Kawase 分档 bloom、GPU 同式镜像），17 套预设逐字同步 docx 1.21；修复第六/七话旧路径全黑；新增淡入淡出校验、dialogue/effects/track 桥接命令与 Node 立绘快路径。v4.0.2 用户可用增量包升级。"
 }

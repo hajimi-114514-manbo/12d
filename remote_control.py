@@ -6332,6 +6332,242 @@ def _cmd_track_add(wb, args):
     return True, "已建轨 %s（%s）" % (name, tid), {"track_id": tid, "name": name}
 
 
+def _cmd_dialogue_edit(wb, args):
+    """dialogue.edit{index, text?, who?, t?, dur?, voice_mute?} -> 编辑已有台词。"""
+    V = _vm()
+    aid = getattr(wb, "_cur_aid", None)
+    view = V.act_view(wb.proj, aid)
+    dl = view.get("dialogue")
+    if not isinstance(dl, list):
+        return False, "工程没有台词表", None
+    try:
+        idx = int(args.get("index"))
+    except (TypeError, ValueError):
+        return False, "需要整数 index", None
+    if not (0 <= idx < len(dl)):
+        return False, "index 越界（共 %d 条）" % len(dl), None
+    it = dl[idx]
+    if not isinstance(it, dict):
+        return False, "dialogue[%d] 不是对象" % idx, None
+    changed = []
+    if "text" in args and args["text"] is not None:
+        it["text"] = str(args["text"])
+        changed.append("text")
+    if "who" in args and args["who"] is not None:
+        it["who"] = str(args["who"])
+        changed.append("who")
+    if "t" in args and args["t"] is not None:
+        try:
+            it["t"] = round(max(0.0, float(args["t"])), 3)
+            changed.append("t")
+        except (TypeError, ValueError):
+            return False, "t 必须是数字", None
+    if "dur" in args and args["dur"] is not None:
+        try:
+            it["dur"] = round(max(0.0, float(args["dur"])), 3)
+            changed.append("dur")
+        except (TypeError, ValueError):
+            return False, "dur 必须是数字", None
+    if "voice_mute" in args and args["voice_mute"] is not None:
+        ok_m, msg_m = V.voice_set_mute(wb.proj, idx, bool(args["voice_mute"]), aid)
+        if not ok_m:
+            return False, msg_m, None
+        changed.append("voice.mute")
+    if not changed:
+        return False, "没有提供任何要修改的字段", None
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+    with contextlib.suppress(Exception):
+        wb.render_frame(wb._t)
+    return True, "已修改 dialogue[%d]（%s）" % (idx, ", ".join(changed)), {
+        "index": idx,
+        "entry": dict(it),
+    }
+
+
+def _cmd_dialogue_remove(wb, args):
+    """dialogue.remove{index} -> 删除指定下标的台词。"""
+    V = _vm()
+    aid = getattr(wb, "_cur_aid", None)
+    view = V.act_view(wb.proj, aid)
+    dl = view.get("dialogue")
+    if not isinstance(dl, list):
+        return False, "工程没有台词表", None
+    try:
+        idx = int(args.get("index"))
+    except (TypeError, ValueError):
+        return False, "需要整数 index", None
+    if not (0 <= idx < len(dl)):
+        return False, "index 越界（共 %d 条）" % len(dl), None
+    removed = dl.pop(idx)
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+    with contextlib.suppress(Exception):
+        wb.render_frame(wb._t)
+    return True, "已删除 dialogue[%d]" % idx, {"index": idx, "removed": removed}
+
+
+def _cmd_effects_list(wb, args):
+    """effects.list{kind?, target?, from_sec?, to_sec?, limit?} -> 查询 effects 列表。"""
+    import re as _re
+    V = _vm()
+    aid = getattr(wb, "_cur_aid", None)
+    effects = list(V.act_view(wb.proj, aid).get("effects") or [])
+    want_kind = str(args.get("kind") or "").strip().lower()
+    want_tgt = str(args.get("target") or "").strip().lower()
+    f0 = args.get("from_sec")
+    f1 = args.get("to_sec")
+    try:
+        t_lo = float(f0) if f0 is not None else None
+        t_hi = float(f1) if f1 is not None else None
+    except (TypeError, ValueError):
+        return False, "from_sec/to_sec 必须是数字", None
+    try:
+        limit = int(args.get("limit") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    rows = []
+    for idx, ef in enumerate(effects):
+        if not isinstance(ef, dict):
+            continue
+        cmd = str(ef.get("cmd") or "")
+        et = float(ef.get("t") or 0.0)
+        head = cmd.split(":", 1)[0].strip() if ":" in cmd else cmd[:20]
+        tm = _re.search(r"-target=(\S+?)(?:\s|;|$)", cmd)
+        tgt = tm.group(1) if tm else ""
+        if want_kind and want_kind not in head.lower():
+            continue
+        if want_tgt and want_tgt != tgt.lower():
+            continue
+        if t_lo is not None and et < t_lo - 1e-6:
+            continue
+        if t_hi is not None and et > t_hi + 1e-6:
+            continue
+        rows.append({"index": idx, "t": round(et, 3), "kind": head, "target": tgt, "cmd": cmd})
+    total_matched = len(rows)
+    if limit > 0:
+        rows = rows[:limit]
+    return True, "共 %d 条 effects（命中 %d 条）" % (len(effects), total_matched), {
+        "total": len(effects),
+        "matched": total_matched,
+        "items": rows,
+    }
+
+
+def _cmd_effects_remove(wb, args):
+    """effects.remove{index? | indices? | kind?, target?, from_sec?, to_sec?} -> 精准删除特效。"""
+    import re as _re
+    V = _vm()
+    aid = getattr(wb, "_cur_aid", None)
+    view = V.act_view(wb.proj, aid)
+    effects = view.get("effects")
+    if not isinstance(effects, list):
+        return False, "工程没有 effects", None
+    del_idxs = set()
+    if args.get("index") is not None:
+        try:
+            idx = int(args["index"])
+        except (TypeError, ValueError):
+            return False, "index 必须是整数", None
+        if not (0 <= idx < len(effects)):
+            return False, "index 越界（共 %d 条）" % len(effects), None
+        del_idxs.add(idx)
+    elif args.get("indices") is not None:
+        raw = args["indices"]
+        if not isinstance(raw, list):
+            return False, "indices 必须是整数数组", None
+        for r in raw:
+            try:
+                ii = int(r)
+            except (TypeError, ValueError):
+                return False, "indices 项必须是整数", None
+            if 0 <= ii < len(effects):
+                del_idxs.add(ii)
+    else:
+        want_kind = str(args.get("kind") or "").strip().lower()
+        want_tgt = str(args.get("target") or "").strip().lower()
+        f0 = args.get("from_sec")
+        f1 = args.get("to_sec")
+        if not want_kind and not want_tgt and f0 is None and f1 is None:
+            return False, "必须指定 index、indices，或至少一个筛选条件（kind/target/from_sec/to_sec）", None
+        try:
+            t_lo = float(f0) if f0 is not None else None
+            t_hi = float(f1) if f1 is not None else None
+        except (TypeError, ValueError):
+            return False, "from_sec/to_sec 必须是数字", None
+        for idx, ef in enumerate(effects):
+            if not isinstance(ef, dict):
+                continue
+            cmd = str(ef.get("cmd") or "")
+            et = float(ef.get("t") or 0.0)
+            head = cmd.split(":", 1)[0].strip() if ":" in cmd else cmd[:20]
+            tm = _re.search(r"-target=(\S+?)(?:\s|;|$)", cmd)
+            tgt = tm.group(1) if tm else ""
+            if want_kind and want_kind not in head.lower():
+                continue
+            if want_tgt and want_tgt != tgt.lower():
+                continue
+            if t_lo is not None and et < t_lo - 1e-6:
+                continue
+            if t_hi is not None and et > t_hi + 1e-6:
+                continue
+            del_idxs.add(idx)
+    if not del_idxs:
+        return True, "未匹配到要删除的特效", {"removed": 0, "remaining": len(effects)}
+    view["effects"] = [ef for i, ef in enumerate(effects) if i not in del_idxs]
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb._refresh_fx_panel()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+    with contextlib.suppress(Exception):
+        wb.render_frame(wb._t)
+    return True, "已删除 %d 条特效（剩余 %d 条）" % (len(del_idxs), len(view["effects"])), {
+        "removed": len(del_idxs),
+        "remaining": len(view["effects"]),
+    }
+
+
+def _cmd_track_move(wb, args):
+    """track.move{track, delta? | to_index?} -> 调整轨道叠放顺序（靠前=底层）。"""
+    V = _vm()
+    aid = getattr(wb, "_cur_aid", None)
+    want = str(args.get("track") or "").strip()
+    if not want:
+        return False, "需要 track（轨道 id 或名称）", None
+    tracks = V._tracks_of(wb.proj, aid)
+    tid = None
+    for tr in tracks:
+        if tr.get("id") == want or tr.get("name") == want:
+            tid = tr.get("id")
+            break
+    if not tid:
+        return False, "找不到轨道: %s" % want, None
+    ok, msg, new_i = V.move_track(
+        wb.proj, tid,
+        delta=args.get("delta"),
+        to_index=args.get("to_index"),
+        aid=aid,
+    )
+    if not ok:
+        return False, msg, None
+    with contextlib.suppress(Exception):
+        wb.push_history()
+    with contextlib.suppress(Exception):
+        wb._after_edit()
+    with contextlib.suppress(Exception):
+        wb.timeline.refresh()
+    with contextlib.suppress(Exception):
+        wb.render_frame(wb._t)
+    order = [t.get("name") or t.get("id") for t in V._tracks_of(wb.proj, aid)]
+    return True, msg, {"track_id": tid, "new_index": new_i, "order": order}
+
+
 def _cmd_track_list(wb, args):
     """列出当前幕的轨道与 clip（AI 编排前先查）。"""
     V = _vm()
@@ -8443,6 +8679,11 @@ _HANDLERS = {
     # ---- v3.6.2 第二批：轨道/剪辑/滤镜/特效/转场/导出/存档/历史/播放 ----
     "track.add": _cmd_track_add,
     "track.list": _cmd_track_list,
+    "track.move": _cmd_track_move,
+    "dialogue.edit": _cmd_dialogue_edit,
+    "dialogue.remove": _cmd_dialogue_remove,
+    "effects.list": _cmd_effects_list,
+    "effects.remove": _cmd_effects_remove,
     "clip.add": _cmd_clip_add,
     "clip.move": _cmd_clip_move,
     "clip.trim": _cmd_clip_trim,

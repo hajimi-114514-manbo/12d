@@ -7,6 +7,58 @@
 
 ---
 
+## v4.0.3（2027-01-01）：电影感滤镜对齐 WebGAL PIXI 1.21 + 预设库逐字同步 + 第六/七话旧路径修复 + 工作台与校验增强
+
+> 本版把导出滤镜管线（CPU / CUDA 双路）与 WebGAL PIXI 真实 Shader 算法对齐，
+> 逐字同步 1.21 文档 17 套配方；同时修复第六话、第七话因素材目录改名导致的全黑问题，
+> 并合入 v4.0.2 之后工作区的校验、桥接与 UX 增强。增量包从 v4.0.2 升级，
+> 亦可整包安装。
+
+### 1. 电影感滤镜算法对齐 PIXI（`video_export.py` / `export_gpu.py`）
+
+- **`gamma` 方向与调色顺序修正**：改为 PIXI `AdjustmentFilter` 同式
+  `pow(rgb, 1/gamma) -> sepia -> saturation(Rec.709: 0.2125/0.7154/0.0721) -> contrast -> colorRGB -> brightness`，
+  合并为单次 3×3 仿射矩阵 + 256 级 LUT；修复此前 `gamma=0.5` 把暗部提灰的方向错误。
+- **Bloom 语义与立绘预乘外发光**：`bloomThreshold` 默认 0.0、`bloomBrightness` 默认 1.0 且乘底图；
+  亮区提取改用 `(max+min)*0.5`；Kawase 等效高斯按 `bloomBlur` 分档降采样（`bb<3` 不降采样，
+  保住低模糊预设锐度）；新增 `_fx_bloom_rgba`，在预乘空间计算光晕并抬高轮廓外 alpha；
+  两处 `_PAD` 随 `bloomBlur` 动态外扩，消除外发光硬切边。
+- **Bevel 算法重写**：立绘改真 alpha 偏移采样 + `clip((a-light)*bevel,0,1)` + Screen 滤色混合、
+  无暗边，`bevelRotation` 默认 0°；背景全不透明时用亮度梯度正向亮边 + 温和 Screen，零暗边。
+- **执行顺序统一**：`pixelSize -> color -> bevel -> bloom -> noise/oldFilm/glitch/dot/rgb -> blur -> vignetting -> alpha`，
+  拆出 `_fx_chain_pre_bevel` / `_fx_chain_post_bloom`，保持 `_fx_bevel` 单次调用（单测 monkey-patch 兼容）。
+- **GPU 同式镜像**：`export_gpu.py` 同步全部算子与阶段边界量化，8 组代表滤镜 CPU vs GPU PSNR
+  50.81～69.54 dB，14话 1080p 真实帧 5 组 50.68～54.70 dB。
+
+### 2. 预设库逐字同步（`film_filters.py`）
+
+- 按《webgal电影感滤镜1.21（新增多种低模糊滤镜）》原文修正 13 处 bevel 参数与 4 套低模糊预设
+  （`室内暖光` / `清爽室内白天` / `夜晚室内白光` / `白天室外晴天`），保留全部既有 `name`；
+  两份黄昏配方与既有别名参数一致，按 `_pick()` 设计去重为别名（`also` 仍可查），
+  同步更新 `tests/test_filter_kinds.py` 的条目数断言。
+
+### 3. 第六话 / 第七话全黑修复
+
+- 根因：两话 `video_project.json` 中素材路径仍指向已改名的 `D:\work\puppet\...`
+  （第六话 301 处、第七话 270 处），导致背景、BGM、Live2D 模型全部取帧失败。
+- 处理：备份后全量重映射到 `D:\work\muppet\...`，工作台重载后 `missing_assets` 均归零；
+  两话均完整导出验证：第六话 16932 帧 / 190.33 MB，第七话 18121 帧 / 203.86 MB（含 136 个带滤镜片段），
+  渲染泵零失败、成片抽帧画面正常。
+
+### 4. 工作台与校验增强
+
+- `project_validate.py`：新增淡入淡出越界、双重淡入淡出、组内重播淡入等alpha/淡出规则检查。
+- `remote_control.py`：新增 `dialogue.edit` / `dialogue.remove` / `effects.list` / `effects.remove` / `track.move` 桥接命令。
+- `l2d_native/python/node_l2d_renderer.py`：大图不透明判定加 1/16 抽样快路径。
+- `clip_timeline.py`、`video_model.py`、`video_workbench.py`、`templates/webgal/motion_table.json`：
+  工作台 UX 与默认后端配置同步。
+
+### 验收
+
+- 发版前数据体检 `tests/test_project_ids.py` 与 9 项滤镜回归全部通过。
+
+---
+
 ## v4.0.2（2027-01-01）：景深模糊总开关 + setLayer/setBlur 演出指令 + 自动图层/自动景深 + S2 立希不渲染真根因 + 踩坑修复包
 
 > 本版**合并原「v4.0.1 工作区补充」与「v4.0.2 未发版」两组条目**（均为 2026-12-25 工作区改动），

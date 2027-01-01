@@ -369,6 +369,112 @@ def check_animation(V, proj, aid, bag):
                     bag.add("动画", "KF_SINGLE", INFO, c.get("id"),
                             "只有 1 帧关键帧（等于静态值，不会动）",
                             "再加一帧或删掉")
+    # 淡入淡出越界 / 双重淡入淡出 / 组内重播淡入
+    for tr in V._tracks_of(proj, aid):
+        tn = str(tr.get("name") or "?")
+        is_fig = tn.upper().startswith("FIG")
+        clips_sorted = sorted(
+            [c for c in (tr.get("clips") or []) if isinstance(c, dict)],
+            key=lambda x: float(x.get("start") or 0.0),
+        )
+        for idx_c, c in enumerate(clips_sorted):
+            cid = str(c.get("id") or "?")
+            loc = "%s / %s" % (tn, cid)
+            dur_ms = float(c.get("dur") or 0.0) * 1000.0
+            akfs = c.get("alpha_keyframes")
+            fi = float(c.get("fade_in_ms") or 0.0)
+            fo = float(c.get("fade_out_ms") or 0.0)
+            if isinstance(akfs, list) and akfs:
+                bad_ts = []
+                for kf in akfs:
+                    if not isinstance(kf, dict):
+                        continue
+                    try:
+                        kt = float(kf.get("t"))
+                    except (TypeError, ValueError):
+                        continue
+                    if kt > dur_ms + 50.0 or kt < -1.0:
+                        bad_ts.append(round(kt, 1))
+                if bad_ts:
+                    bag.add("动画", "ALPHA_KF_OUT_OF_RANGE", WARN, loc,
+                            "alpha_keyframes 越界 %s（片段时长 %.0fms）"
+                            % (bad_ts, dur_ms),
+                            "裁齐 alpha_keyframes 至片段时长内")
+                if fi > 0 or fo > 0:
+                    bag.add("动画", "FADE_CONFLICT", WARN, loc,
+                            "同时存在 alpha_keyframes 与 fade_in_ms/fade_out_ms（%.0f/%.0fms）"
+                            % (fi, fo),
+                            "保留一套淡入淡出设置，清除另一套")
+            if is_fig and fi > 0 and idx_c > 0:
+                prev = clips_sorted[idx_c - 1]
+                p_end = float(prev.get("start") or 0.0) + float(prev.get("dur") or 0.0)
+                c_start = float(c.get("start") or 0.0)
+                pl = prev.get("layout") or {}
+                cl = c.get("layout") or {}
+                if (abs(p_end - c_start) <= 0.5
+                        and abs(float(pl.get("x", 0.5)) - float(cl.get("x", 0.5))) < 0.05
+                        and abs(float(pl.get("scale", 1.0)) - float(cl.get("scale", 1.0))) < 0.05):
+                    bag.add("动画", "FADE_CONFLICT", WARN, loc,
+                            "与前段 %s 同位置衔接却设置 fade_in_ms=%.0fms，会出现半透明闪烁"
+                            % (prev.get("id") or "?", fi),
+                            "清除中间段 fade_in_ms 或改用 alpha_keyframes")
+
+    # bg-main 运镜缩放 < 1.0 与中段跳变检查
+    with contextlib.suppress(Exception):
+        import re as _re
+        bg_cuts = set()
+        for tr in V._tracks_of(proj, aid):
+            if str(tr.get("name") or "").upper().startswith("BG"):
+                for c in (tr.get("clips") or []):
+                    if isinstance(c, dict):
+                        bg_cuts.add(round(float(c.get("start") or 0.0), 3))
+        bg_anims = []
+        for ef in (V.act_view(proj, aid).get("effects") or []):
+            if not isinstance(ef, dict):
+                continue
+            cmd = str(ef.get("cmd") or "")
+            if not cmd.startswith("setTempAnimation:"):
+                continue
+            if not _re.search(r"-target=bg-main\b", cmd):
+                continue
+            m = _re.match(r"setTempAnimation:(\[.*\])\s+-target=", cmd)
+            if not m:
+                continue
+            try:
+                arr = json.loads(m.group(1))
+            except Exception:
+                continue
+            if not isinstance(arr, list) or not arr:
+                continue
+            et = float(ef.get("t") or 0.0)
+            for kf in arr:
+                sc = kf.get("scale") or {}
+                sx = float(sc.get("x", 1.0))
+                sy = float(sc.get("y", 1.0))
+                if sx < 1.0 - 1e-4 or sy < 1.0 - 1e-4:
+                    bag.add("动画", "CAM_SCALE_UNDER_ONE", WARN,
+                            "bg-main @ t=%.2fs" % et,
+                            "bg-main 缩放 < 1.0（%.3f, %.3f）会露黑边" % (sx, sy),
+                            "将缩放下限抬至 >= 1.0")
+                    break
+            bg_anims.append((et, arr))
+        bg_anims.sort(key=lambda x: x[0])
+        for i in range(len(bg_anims) - 1):
+            _t0, a0 = bg_anims[i]
+            t1, a1 = bg_anims[i + 1]
+            p0 = a0[-1].get("position") or {}
+            s0 = a0[-1].get("scale") or {}
+            p1 = a1[0].get("position") or {}
+            s1 = a1[0].get("scale") or {}
+            if (abs(float(s0.get("x", 1.0)) - float(s1.get("x", 1.0))) > 0.01
+                    or abs(float(p0.get("x", 0.0)) - float(p1.get("x", 0.0))) > 2.0
+                    or abs(float(p0.get("y", 0.0)) - float(p1.get("y", 0.0))) > 2.0):
+                if not any(abs(t1 - ct) <= 0.1 for ct in bg_cuts):
+                    bag.add("动画", "CAM_SNAP_JUMP", INFO,
+                            "bg-main @ t=%.2fs" % t1,
+                            "bg-main 运镜起点与上一段终点不连续，可能出现画面跳变",
+                            "对齐相邻关键帧首尾位置与缩放")
+
     # 口型绑定有效性
     with contextlib.suppress(Exception):
         binds = V.lip_bindings(proj, aid) or {}
